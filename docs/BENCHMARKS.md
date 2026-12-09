@@ -21,6 +21,17 @@ The aligned runs passed full decode and matched the reference audio after decodi
 | Published NanoVSR 4× run | 1152×1920 | 5.71 s | 21.01 fps |
 | Standalone NanoVSR 2× smoke test | 576×960 | 5.54 s | 21.66 fps |
 
+The 384×640 optimization work was then measured here at the size the live bridge uses, a 288×480 base with NanoVSR 2×. MXFP8 needs Blackwell, so `--cache-backbone-mxfp8` and `--cache-refiner-mxfp8` abort on this card and the remaining gain comes from the channels-last VAE, NanoVSR strip tiling and the fused kernels.
+
+| Configuration on the 288×480 base | Warm | Throughput |
+| --- | ---: | ---: |
+| Before the optimization work | 5.69 s | 21.10 fps |
+| After it, BF16 projection cache | 4.92 s | 24.39 fps |
+| The same plus `--sage-attention all` | 4.87 s | 24.66 fps |
+| The same plus `--cache-refiner-bf16` | 5.05 s | 23.77 fps |
+
+That is 1.16× here against 2.37× on the RTX 5090, where MXFP8 carries most of the difference. SageAttention and a BF16 Refiner cache land within run-to-run noise on this card, so the bridge keeps `--cache-backbone-bf16` alone. Warm time splits 2.13 s backbone, 1.78 s Refiner, 0.39 s NanoVSR and 0.24 s LightVAE decode, and 24.39 fps clears the 24 fps delivery rate for the first time.
+
 Standalone CLI verification used the system FFmpeg and took 94.62 s total with `--benchmark`. It spent 72.90 s in model load calls and 6.95 s in MP4 mux and probe. The warm stages took 0.18 s for text, 0.09 s for audio, 0.02 s for initial portrait conditioning, 2.06 s for backbone, 2.50 s for Refiner and decode with feedback, and 0.70 s for NanoVSR. `--benchmark` runs stages twice, so the command wall time includes both passes. The emitted MP4 passed full decode at 576×960, 120 frames, 24 fps, and 5.000 s of 48 kHz audio. Workspace result files are under `locavatar/verify-4090` on the mounted drive.
 
 In a direct Chromium WebRTC session, Vosk recognized “Who are you?” and the worker generated a 96-frame reply with live audio and video tracks. The first window arrived in 4.31 s and generation took 7.48 s. The interval from the last detected speech to scheduled server playout was 7.16 s. Playback began with 49 frames generated and held zero frames waiting for later windows. These values are from one synthetic microphone fixture and give a reproducible interaction scenario with the bundled portrait.
@@ -35,6 +46,8 @@ The live bridge was then measured over its WebSocket path with a synthetic micro
 | Generated | 0.81 s | 4.83 s | 13 of 60 | 0 |
 
 Generated replies spent 3.1–3.9 s in the worker's first window. Later windows arrived every 0.36–0.41 s against a 0.5 s media window, so generation outpaced playback once it began. Interrupting a reply mid-render cancelled it within 1 s and restored the backbone weights in 1.25 s.
+
+After the optimization work the later windows arrive every 0.32–0.42 s and a 72-frame reply renders in 5.54 s instead of 5.99 s. The first window is unchanged at around 3.5 s: it waits for the backbone to run the whole clip and for the Refiner weights to reach the GPU, neither of which the kernel work addresses. Shortening it wants the two weight sets resident at once, which does not fit in 24 GB. With a hosted reasoning model answering in 5–8 s, the provider now costs more than the picture does.
 
 ## RTX 5090
 
