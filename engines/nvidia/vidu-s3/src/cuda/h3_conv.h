@@ -18,4 +18,5 @@ Tensor frame_groupnorm_silu(const Tensor& x,const Tensor& weight,const Tensor& b
 Tensor conv2d_zero_pad(const Tensor& x,const Tensor& weight,const Tensor& bias);
 Tensor conv3d_zero_pad(const Tensor& x,const Tensor& weight,const Tensor& bias);
 Tensor volume_groupnorm_silu(const Tensor& x,const Tensor& weight,const Tensor& bias,const Tensor& residual = {});
+void warm_cudnn();
 }

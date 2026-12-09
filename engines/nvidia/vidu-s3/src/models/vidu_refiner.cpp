@@ -78,6 +78,19 @@ struct RefProf {
     std::chrono::steady_clock::time_point mark = std::chrono::steady_clock::now();
     std::vector<const char*> names;
     std::vector<double> ms;
+    void begin(const std::vector<int>& devices) {
+        if (!on()) return;
+        int previous = 0;
+        cudaGetDevice(&previous);
+        for (int device : devices) {
+            if (cudaSetDevice(device) != cudaSuccess) continue;
+            cudaDeviceSynchronize();
+        }
+        cudaSetDevice(previous);
+        names.clear();
+        ms.clear();
+        mark = std::chrono::steady_clock::now();
+    }
     void lap(const std::vector<int>& devices, const char* name) {
         if (!on()) return;
         int previous = 0;
@@ -274,11 +287,25 @@ struct AvatarRefiner::Impl {
     std::vector<RefinerBlock> blocks;
     std::vector<int> block_device;
     Tensor previous_lr, dac_tail;
+    Tensor prefetched_state;
+    int64_t prefetched_start = -1;
     int64_t next_start = 0;
+    cudaEvent_t tail_event = nullptr;
+    int tail_event_device = -1;
 
     static int init_home_device(const std::vector<int>& devs) {
         check_cuda_ref(cudaSetDevice(devs.front()));
         return devs.front();
+    }
+
+    ~Impl() {
+        if (tail_event) {
+            int prev = 0;
+            cudaGetDevice(&prev);
+            cudaSetDevice(tail_event_device);
+            cudaEventDestroy(tail_event);
+            cudaSetDevice(prev);
+        }
     }
 
     Impl(h3::SafetensorsLoader& checkpoint, const nlohmann::json& config)
@@ -304,6 +331,11 @@ struct AvatarRefiner::Impl {
             block_device[index] = dev;
             check_cuda_ref(cudaSetDevice(dev));
             blocks.emplace_back(checkpoint, index, embedding_dev.at(dev), heads * 128, config.at("ffn_hidden_size"));
+        }
+        if (devices.size() > 1 && devices.back() != home_device) {
+            tail_event_device = devices.back();
+            check_cuda_ref(cudaSetDevice(tail_event_device));
+            check_cuda_ref(cudaEventCreateWithFlags(&tail_event, cudaEventDisableTiming));
         }
         check_cuda_ref(cudaSetDevice(home_device));
     }
@@ -331,7 +363,8 @@ Tensor AvatarRefiner::upscale(const Tensor& input) const {
     return impl_->upscaler.forward(input);
 }
 
-Tensor AvatarRefiner::velocity(const Tensor& state, const Tensor& audio) const {
+Tensor AvatarRefiner::velocity(const Tensor& state, const Tensor& audio,
+                               const std::function<void(const BusyQuery&)>& on_tail_launched) const {
     if (!valid_fp32(state) || state.ndim() != 5 || state.size(0) != 1 || state.size(1) != impl_->channels ||
         state.size(2) < 2 || state.size(2) > 4 || !valid_fp32(audio) || audio.ndim() != 2 ||
         audio.size(1) != impl_->dac_channels)
@@ -341,10 +374,9 @@ Tensor AvatarRefiner::velocity(const Tensor& state, const Tensor& audio) const {
     auto visual = impl_->video.forward(kernels::tokens(state));
     auto sound = impl_->audio.forward(kernels::to_bf16(audio));
     ref_prof().lap({impl_->home_device}, "embed");
-    const std::vector<int64_t> dimensions{impl_->heads, visual.size(0) + sound.size(0), 128};
+    const int visual_tokens = int(visual.size(0)), sound_tokens = int(sound.size(0));
+    const std::vector<int64_t> dimensions{impl_->heads, visual_tokens + sound_tokens, 128};
     const int height = state.size(3), width = state.size(4);
-    const auto video_rope0 = kernels::refiner_rope(visual.size(0), height, width, 1.f);
-    const auto audio_rope0 = kernels::refiner_rope(sound.size(0), 0, 0, impl_->inverse_interpolation);
     int active_dev = -1;
     Tensor query, key, value;
     std::pair<Tensor, Tensor> video_rope, audio_rope;
@@ -359,8 +391,8 @@ Tensor AvatarRefiner::velocity(const Tensor& state, const Tensor& audio) const {
             query = Tensor(dimensions, DataType::BF16, Backend::CUDA);
             key = Tensor(dimensions, DataType::BF16, Backend::CUDA);
             value = Tensor(dimensions, DataType::BF16, Backend::CUDA);
-            video_rope = {video_rope0.first.to_device(dev), video_rope0.second.to_device(dev)};
-            audio_rope = {audio_rope0.first.to_device(dev), audio_rope0.second.to_device(dev)};
+            video_rope = kernels::refiner_rope(visual_tokens, height, width, 1.f);
+            audio_rope = kernels::refiner_rope(sound_tokens, 0, 0, impl_->inverse_interpolation);
             active_dev = dev;
         }
         impl_->blocks[index].forward(visual, sound, query, key, value, height * width, video_rope, audio_rope,
@@ -368,6 +400,12 @@ Tensor AvatarRefiner::velocity(const Tensor& state, const Tensor& audio) const {
     }
     query = {}; key = {}; value = {};
     video_rope = {}; audio_rope = {};
+    if (on_tail_launched && active_dev != home && impl_->tail_event && active_dev == impl_->tail_event_device) {
+        check_cuda_ref(cudaSetDevice(active_dev));
+        check_cuda_ref(cudaEventRecord(impl_->tail_event, nullptr));
+        check_cuda_ref(cudaSetDevice(home));
+        on_tail_launched([ev = impl_->tail_event] { return cudaEventQuery(ev) == cudaErrorNotReady; });
+    }
     ref_prof().lap(impl_->devices, "blocks");
     check_cuda_ref(cudaSetDevice(home));
     if (visual.device() != home) visual = visual.to_device(home);
@@ -377,12 +415,16 @@ Tensor AvatarRefiner::velocity(const Tensor& state, const Tensor& audio) const {
 void AvatarRefiner::reset() {
     impl_->previous_lr = {};
     impl_->dac_tail = {};
+    impl_->prefetched_state = {};
+    impl_->prefetched_start = -1;
     impl_->next_start = 0;
 }
 
-Tensor AvatarRefiner::infer(const Tensor& video, const Tensor& audio, const Tensor& reference, int64_t start, int64_t seed) {
+Tensor AvatarRefiner::infer(const Tensor& video, const Tensor& audio, const Tensor& reference, int64_t start, int64_t seed,
+                            const PrefetchCallback& prefetch_next) {
     auto& model = *impl_;
     check_cuda_ref(cudaSetDevice(model.home_device));
+    ref_prof().begin({model.home_device});
     const bool first = model.next_start == 0;
     if (start != model.next_start || !valid_fp32(video) || video.ndim() != 5 ||
         video.size(0) != 1 || video.size(1) != model.channels)
@@ -397,23 +439,57 @@ Tensor AvatarRefiner::infer(const Tensor& video, const Tensor& audio, const Tens
         (!first && model.previous_lr.shape() != head_shape))
         throw std::invalid_argument("Invalid Vidu Refiner window geometry, reference or DAC samples");
 
-    Tensor window = video, sound = audio;
+    Tensor sound = audio;
     if (!first) {
-        const int64_t pitch = (frames + 1) * pixels;
-        window = Tensor({1, model.channels, frames + 1, height, width}, DataType::FP32, Backend::CUDA);
-        copy_rows(window, 0, pitch, model.previous_lr, 0, pixels, pixels, model.channels);
-        copy_rows(window, pixels, pitch, video, 0, frames * pixels, frames * pixels, model.channels);
         sound = Tensor({samples + 2, model.dac_channels}, DataType::FP32, Backend::CUDA);
         copy_rows(sound, 0, sound.numel(), model.dac_tail, 0, model.dac_tail.numel(), model.dac_tail.numel(), 1);
         copy_rows(sound, model.dac_tail.numel(), sound.numel(), audio, 0, audio.numel(), audio.numel(), 1);
     }
-    auto state = upscale(window);
+
+    const std::vector<int64_t> expected_hr_shape{1, model.channels, body + 1, 2 * height, 2 * width};
+    Tensor state;
+    if (!first && model.prefetched_start == start && model.prefetched_state.data() &&
+        model.prefetched_state.shape() == expected_hr_shape) {
+        state = std::move(model.prefetched_state);
+        model.prefetched_start = -1;
+    } else {
+        model.prefetched_state = {};
+        model.prefetched_start = -1;
+        Tensor window = video;
+        if (!first) {
+            const int64_t pitch = (frames + 1) * pixels;
+            window = Tensor({1, model.channels, frames + 1, height, width}, DataType::FP32, Backend::CUDA);
+            copy_rows(window, 0, pitch, model.previous_lr, 0, pixels, pixels, model.channels);
+            copy_rows(window, pixels, pitch, video, 0, frames * pixels, frames * pixels, model.channels);
+        }
+        state = upscale(window);
+    }
     ref_prof().lap({model.home_device}, "upscale");
+
     const int64_t hr_pixels = 4 * pixels, state_pitch = (body + 1) * hr_pixels;
     copy_rows(state, 0, state_pitch, reference, 0, hr_pixels, hr_pixels, model.channels);
     for (int64_t offset = 0; offset < body; ++offset)
         kernels::refiner_noise(state, offset + 1, frame_seed(seed, start + first + offset));
-    kernels::refiner_euler(state, velocity(state, sound));
+
+    Tensor next_head(head_shape, DataType::FP32, Backend::CUDA);
+    copy_rows(next_head, 0, pixels, video, (frames - 1) * pixels, frames * pixels, pixels, model.channels);
+
+    std::function<void(const BusyQuery&)> tail_hook;
+    if (prefetch_next) {
+        tail_hook = [&](const BusyQuery& is_busy) {
+            if (!is_busy()) return;
+            constexpr int next_frames = 3;
+            Tensor next_low({1, model.channels, next_frames, height, width}, DataType::FP32, Backend::CUDA);
+            if (!prefetch_next(is_busy, next_frames, int(height), int(width), next_low.data())) return;
+            const int64_t next_pitch = (next_frames + 1) * pixels;
+            Tensor next_window({1, model.channels, next_frames + 1, height, width}, DataType::FP32, Backend::CUDA);
+            copy_rows(next_window, 0, next_pitch, next_head, 0, pixels, pixels, model.channels);
+            copy_rows(next_window, pixels, next_pitch, next_low, 0, next_frames * pixels, next_frames * pixels, model.channels);
+            model.prefetched_state = upscale(next_window);
+            model.prefetched_start = start + frames;
+        };
+    }
+    kernels::refiner_euler(state, velocity(state, sound, tail_hook));
     ref_prof().lap({model.home_device}, "euler");
 
     if (!first) {
@@ -421,9 +497,7 @@ Tensor AvatarRefiner::infer(const Tensor& video, const Tensor& audio, const Tens
         copy_rows(output, 0, body * hr_pixels, state, hr_pixels, state_pitch, body * hr_pixels, model.channels);
         state = std::move(output);
     }
-    Tensor next_head(head_shape, DataType::FP32, Backend::CUDA);
     Tensor next_tail({2, model.dac_channels}, DataType::FP32, Backend::CUDA);
-    copy_rows(next_head, 0, pixels, video, (frames - 1) * pixels, frames * pixels, pixels, model.channels);
     copy_rows(next_tail, 0, next_tail.numel(), audio, (samples - 2) * model.dac_channels, audio.numel(), next_tail.numel(), 1);
     model.previous_lr = std::move(next_head);
     model.dac_tail = std::move(next_tail);

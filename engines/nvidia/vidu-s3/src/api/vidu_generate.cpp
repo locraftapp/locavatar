@@ -555,6 +555,23 @@ public:
         return true;
     }
 
+    template <typename Rep, typename Period>
+    bool try_pop_for(T& out, const std::chrono::duration<Rep, Period>& timeout) {
+        std::unique_lock<std::mutex> lock(mu_);
+        if (!cv_empty_.wait_for(lock, timeout, [&] { return closed_ || aborted_ || !queue_.empty(); }))
+            return false;
+        if (aborted_ || queue_.empty()) return false;
+        out = std::move(queue_.front());
+        queue_.pop_front();
+        cv_full_.notify_one();
+        return true;
+    }
+
+    bool empty_and_done() {
+        std::lock_guard<std::mutex> lock(mu_);
+        return aborted_ || (closed_ && queue_.empty());
+    }
+
     void close() {
         std::lock_guard<std::mutex> lock(mu_);
         closed_ = true;
@@ -792,20 +809,61 @@ PipelineResult run_pipeline_4gpu(const Options& args, const vidu::AvatarMiniBund
                 if (!q_bb_ref.pop(msg0)) { q_ref_sr.close(); return; }
                 auto low0 = msg0.cpu_bf16.to(at::Device(at::kCUDA, 2));
 
-                LatentMsg msg;
-                while (q_bb_ref.pop(msg)) {
-                    const int index = msg.index;
-                    auto low_i = msg.cpu_bf16.to(at::Device(at::kCUDA, 2));
-                    const auto input = (index == 1 ? at::cat({low0, low_i}, 2) : low_i).to(at::kFloat).contiguous();
+                struct PrefetchState {
+                    Channel<LatentMsg>* queue;
+                    std::optional<std::pair<int, Tensor>> next_chunk;
+                } pf{&q_bb_ref, std::nullopt};
+
+                auto prefetch_cb = [](void* ctx, vidu_refiner_busy_fn is_busy, void* busy_ctx,
+                                      int next_frames, int h, int w, void* dst_fp32_device) -> int {
+                    auto* state = static_cast<PrefetchState*>(ctx);
+                    c10::cuda::CUDAGuard guard(2);
+                    while (is_busy(busy_ctx)) {
+                        if (state->queue->empty_and_done()) return 0;
+                        LatentMsg next_msg;
+                        if (state->queue->try_pop_for(next_msg, std::chrono::microseconds(500))) {
+                            auto next_fp32 = next_msg.cpu_bf16.to(at::Device(at::kCUDA, 2)).to(at::kFloat).contiguous();
+                            const bool match = next_fp32.dim() == 5 && next_fp32.size(0) == 1 &&
+                                               next_fp32.size(1) == 48 && next_fp32.size(2) == next_frames &&
+                                               next_fp32.size(3) == h && next_fp32.size(4) == w;
+                            if (match) {
+                                cuda_check(cudaMemcpyAsync(dst_fp32_device, next_fp32.const_data_ptr(),
+                                                           next_fp32.nbytes(), cudaMemcpyDeviceToDevice, nullptr));
+                            }
+                            state->next_chunk.emplace(next_msg.index, std::move(next_fp32));
+                            return match ? 1 : 0;
+                        }
+                    }
+                    return 0;
+                };
+
+                while (true) {
+                    int index = 0;
+                    Tensor input;
+                    if (pf.next_chunk.has_value()) {
+                        index = pf.next_chunk->first;
+                        input = std::move(pf.next_chunk->second);
+                        pf.next_chunk.reset();
+                    } else {
+                        LatentMsg msg;
+                        if (!q_bb_ref.pop(msg)) break;
+                        index = msg.index;
+                        auto low_i = msg.cpu_bf16.to(at::Device(at::kCUDA, 2));
+                        input = (index == 1 ? at::cat({low0, low_i}, 2) : low_i).to(at::kFloat).contiguous();
+                    }
                     auto sound = dac_g2.narrow(2, head_tokens + (index - 1) * chunk_tokens, chunk_tokens)
                                        .squeeze(0).transpose(0, 1).contiguous();
                     const int frames = input.size(2);
 
                     auto t0 = Clock::now();
                     auto state = at::empty({1, 48, frames, 2 * bb_height, 2 * bb_width}, gpu(at::kFloat, 2));
-                    checked(vidu_refiner_infer(refiner_model.get(), input.const_data_ptr(), sound.const_data_ptr(),
-                                               anchor.const_data_ptr(), state.data_ptr(), frames, bb_height, bb_width,
-                                               chunk_tokens, start, args.seed), true);
+                    checked(vidu_refiner_infer_with_prefetch(
+                                refiner_model.get(), input.const_data_ptr(), sound.const_data_ptr(),
+                                anchor.const_data_ptr(), state.data_ptr(), frames, bb_height, bb_width,
+                                chunk_tokens, start, args.seed,
+                                index < total_chunks ? +prefetch_cb : nullptr,
+                                index < total_chunks ? &pf : nullptr),
+                            true);
                     auto latent = state.to(at::kBFloat16);
                     cuda_check(cudaSetDevice(2));
                     cuda_check(cudaStreamSynchronize(nullptr));

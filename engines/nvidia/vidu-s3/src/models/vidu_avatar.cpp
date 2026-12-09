@@ -150,6 +150,7 @@ LatentUpscaler::LatentUpscaler(h3::SafetensorsLoader& checkpoint, int channels, 
         before_.push_back(block("res_blocks", index));
         after_.push_back(block("post_upsample_res_blocks", index));
     }
+    h3::cuda::warm_cudnn();
 }
 
 Tensor LatentUpscaler::residual_block(const Tensor& input, const Block& block) const {

@@ -3,6 +3,7 @@
 #include "models/model_loader.h"
 
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -54,11 +55,17 @@ private:
 
 class AvatarRefiner {
 public:
+    using BusyQuery = std::function<bool()>;
+    using PrefetchCallback = std::function<bool(const BusyQuery& is_tail_busy, int next_frames,
+                                                int height, int width, void* dst_fp32_device)>;
+
     explicit AvatarRefiner(const std::filesystem::path& checkpoint_path);
     ~AvatarRefiner();
-    Tensor velocity(const Tensor& state, const Tensor& audio) const;
+    Tensor velocity(const Tensor& state, const Tensor& audio,
+                    const std::function<void(const BusyQuery&)>& on_tail_launched = {}) const;
     Tensor upscale(const Tensor& input) const;
-    Tensor infer(const Tensor& video, const Tensor& audio, const Tensor& reference, int64_t start, int64_t seed);
+    Tensor infer(const Tensor& video, const Tensor& audio, const Tensor& reference, int64_t start, int64_t seed,
+                 const PrefetchCallback& prefetch_next = {});
     void reset();
 
 private:

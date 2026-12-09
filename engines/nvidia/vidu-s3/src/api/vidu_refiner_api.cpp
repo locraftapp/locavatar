@@ -121,8 +121,10 @@ int vidu_refiner_upscale(void* model, const void* state, void* output, int frame
     }
 }
 
-int vidu_refiner_infer(void* model, const void* video, const void* audio, const void* reference, void* output,
-                       int frames, int height, int width, int samples, int64_t start, int64_t seed) {
+int vidu_refiner_infer_with_prefetch(
+    void* model, const void* video, const void* audio, const void* reference, void* output,
+    int frames, int height, int width, int samples, int64_t start, int64_t seed,
+    int (*prefetch_fn)(void*, int (*)(void*), void*, int, int, int, void*), void* prefetch_ctx) {
     try {
         if (!model || !video || !audio || !reference || !output || frames < 1 || frames > 4 || height < 1 ||
             width < 1 || int64_t(height) * width > INT32_MAX / (48 * 4 * 4) || samples < 8 || samples > 25)
@@ -130,7 +132,19 @@ int vidu_refiner_infer(void* model, const void* video, const void* audio, const 
         const auto low = from_device(video, {1, 48, frames, height, width});
         const auto sound = from_device(audio, {samples, 64});
         const auto head = from_device(reference, {1, 48, 1, 2 * height, 2 * width});
-        const auto refined = static_cast<vidu::AvatarRefiner*>(model)->infer(low, sound, head, start, seed);
+        vidu::AvatarRefiner::PrefetchCallback cb;
+        if (prefetch_fn) {
+            cb = [prefetch_fn, prefetch_ctx](const vidu::AvatarRefiner::BusyQuery& is_busy,
+                                             int next_frames, int h, int w, void* dst) -> bool {
+                auto trampoline = [](void* bctx) -> int {
+                    return (*static_cast<const vidu::AvatarRefiner::BusyQuery*>(bctx))() ? 1 : 0;
+                };
+                return prefetch_fn(prefetch_ctx, trampoline,
+                                   const_cast<vidu::AvatarRefiner::BusyQuery*>(&is_busy),
+                                   next_frames, h, w, dst) != 0;
+            };
+        }
+        const auto refined = static_cast<vidu::AvatarRefiner*>(model)->infer(low, sound, head, start, seed, cb);
         check(cudaMemcpyAsync(output, refined.data(), refined.size_bytes(), cudaMemcpyDeviceToDevice));
         check(cudaStreamSynchronize(nullptr));
         return 0;
@@ -138,6 +152,12 @@ int vidu_refiner_infer(void* model, const void* video, const void* audio, const 
         last_error = error.what();
         return 1;
     }
+}
+
+int vidu_refiner_infer(void* model, const void* video, const void* audio, const void* reference, void* output,
+                       int frames, int height, int width, int samples, int64_t start, int64_t seed) {
+    return vidu_refiner_infer_with_prefetch(model, video, audio, reference, output,
+                                            frames, height, width, samples, start, seed, nullptr, nullptr);
 }
 
 void vidu_refiner_reset(void* model) {

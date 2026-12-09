@@ -29,9 +29,17 @@ void vidu_backbone_reset(void* model);
 int vidu_backbone_infer(void* model, const void* video, const void* caption, const void* audio, void* output,
                        int height, int width, int caption_tokens, int prefill, const void* const* references,
                        const int* reference_grids, int reference_count);
+typedef int (*vidu_refiner_busy_fn)(void* busy_ctx);
+typedef int (*vidu_refiner_prefetch_fn)(void* ctx, vidu_refiner_busy_fn is_busy, void* busy_ctx,
+                                        int next_frames, int height, int width, void* dst_fp32_device);
+
 void* vidu_refiner_open(const char* root);
 void vidu_refiner_close(void* model);
 void vidu_refiner_reset(void* model);
 int vidu_refiner_infer(void* model, const void* video, const void* audio, const void* reference, void* output,
                       int frames, int height, int width, int samples, int64_t start, int64_t seed);
+int vidu_refiner_infer_with_prefetch(void* model, const void* video, const void* audio, const void* reference,
+                                     void* output, int frames, int height, int width, int samples,
+                                     int64_t start, int64_t seed,
+                                     vidu_refiner_prefetch_fn prefetch_fn, void* prefetch_ctx);
 }
