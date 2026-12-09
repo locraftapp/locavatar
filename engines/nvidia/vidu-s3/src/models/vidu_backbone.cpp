@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <fstream>
@@ -106,6 +107,25 @@ Tensor modifiers(h3::SafetensorsLoader& checkpoint, const std::string& name, con
     return kernels::to_bf16(kernels::modulation(value, gated)).reshape({value.numel() / hidden_size, hidden_size});
 }
 
+int sage_attn_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("VIDU_SAGE_ATTN");
+        return v ? std::atoi(v) : 0;
+    }();
+    return mode;
+}
+
+Tensor attend_kv(const Tensor& query, const Tensor& key, const Tensor& value, bool split_kv) {
+    if (sage_attn_mode() >= 2 && query.size(1) >= 128 && key.size(1) >= 256) {
+        return h3::cuda::sage_attention_rect_bf16_output(query, key, value);
+    }
+#ifdef LOCRAFT_VIDU_USE_ATEN
+    return backbone_aten::cudnn_attend(query, key, value);
+#else
+    return h3::cuda::flash_attention_rect_bf16_output(query, key, value, split_kv);
+#endif
+}
+
 Tensor attend(const Tensor& query, const std::vector<const Tensor*>& keys, const std::vector<const Tensor*>& values,
               bool split_kv, bool aligned_math) {
 #ifdef LOCRAFT_VIDU_USE_ATEN
@@ -113,7 +133,7 @@ Tensor attend(const Tensor& query, const std::vector<const Tensor*>& keys, const
 #endif
     const auto key = backbone::join_heads(keys);
     const auto value = backbone::join_heads(values);
-    return h3::cuda::flash_attention_rect_bf16_output(query, key, value, split_kv);
+    return attend_kv(query, key, value, split_kv);
 }
 
 Tensor scaled_rms(const Tensor& input, const Tensor& scale, bool aligned_math, const Tensor& residual = {}) {
@@ -130,16 +150,16 @@ struct ProjectionBranch {
     bool aligned_math;
 
     ProjectionBranch(h3::SafetensorsLoader& checkpoint, const std::string& prefix, const std::string& name,
-                     const Tensor& time, bool active)
-        : qkv(checkpoint, prefix + ".self_attention." + name + "_qkv"), aligned_math(time.backend() == Backend::CPU) {
+                     const Tensor& time, bool active, ProjectionCache cache, bool aligned_math)
+        : qkv(checkpoint, prefix + ".self_attention." + name + "_qkv", cache), aligned_math(aligned_math) {
         const auto norm = prefix + ".self_attention." + (name == "x" ? "" : name + "_");
         qnorm = weight(checkpoint, norm + "q_layernorm.weight", {head_dim});
         knorm = weight(checkpoint, norm + "k_layernorm.weight", {head_dim});
         params = modifiers(checkpoint, prefix + "." + name + "_adamod.modulate_proj", time, true);
         if (active) {
-            project = std::make_unique<PackedProjection>(checkpoint, prefix + ".self_attention." + name + "_proj");
-            fc1 = std::make_unique<PackedProjection>(checkpoint, prefix + "." + name + "_mlp.linear_fc1");
-            fc2 = std::make_unique<PackedProjection>(checkpoint, prefix + "." + name + "_mlp.linear_fc2");
+            project = std::make_unique<PackedProjection>(checkpoint, prefix + ".self_attention." + name + "_proj", cache);
+            fc1 = std::make_unique<PackedProjection>(checkpoint, prefix + "." + name + "_mlp.linear_fc1", cache);
+            fc2 = std::make_unique<PackedProjection>(checkpoint, prefix + "." + name + "_mlp.linear_fc2", cache);
         }
         const auto matches = [](const PackedProjection& projection, int input, int output) {
             return projection.is_int4() && projection.input_width() == input && projection.output_width() == output;
@@ -150,35 +170,53 @@ struct ProjectionBranch {
             throw std::runtime_error("Invalid Vidu backbone projection dimensions: " + prefix + "." + name);
     }
 
+    Tensor project_qkv(const Tensor& input, int step = 0) const {
+        const auto scale = params.slice_first_dim(step * 4, 1);
+        if (!aligned_math && qkv.is_mxfp8()) return qkv.forward_rms(input, scale);
+        return qkv.forward(scaled_rms(input, scale, aligned_math), aligned_math);
+    }
+
     QKV prepare(const Tensor& input, int step = 0) const {
-        auto packed = qkv.forward(scaled_rms(input, params.slice_first_dim(step * 4, 1), aligned_math), aligned_math);
+        auto packed = project_qkv(input, step);
 #ifdef LOCRAFT_VIDU_USE_ATEN
         if (aligned_math) return backbone_aten::unpack_qkv(packed, qnorm, knorm);
 #endif
         return backbone::unpack_qkv(packed, qnorm, knorm);
     }
 
-    Tensor update(const Tensor& input, const Tensor& attended, int step = 0) const {
-        auto residual = scaled_rms(project->forward(attended, aligned_math), params.slice_first_dim(step * 4 + 1, 1), aligned_math, input);
-        auto expanded = fc1->forward(scaled_rms(residual, params.slice_first_dim(step * 4 + 2, 1), aligned_math), aligned_math);
+    Tensor update(const Tensor& input, const Tensor& attended, int step = 0,
+                  Tensor* deferred_proj = nullptr, Tensor* deferred_res = nullptr) const {
+        Tensor residual, expanded;
+        if (!aligned_math && fc1->is_mxfp8()) {
+            std::tie(residual, expanded) = fc1->forward_rms_residual(
+                project->forward(attended, false), input,
+                params.slice_first_dim(step * 4 + 1, 1), params.slice_first_dim(step * 4 + 2, 1));
+        } else {
+            residual = scaled_rms(project->forward(attended, aligned_math), params.slice_first_dim(step * 4 + 1, 1), aligned_math, input);
+            const auto mlp_scale = params.slice_first_dim(step * 4 + 2, 1);
+            expanded = fc1->forward(scaled_rms(residual, mlp_scale, aligned_math), aligned_math);
+        }
+        Tensor projected;
+        if (!aligned_math && fc2->is_mxfp8()) {
+            projected = fc2->forward_swiglu(expanded);
+        } else {
 #ifdef LOCRAFT_VIDU_USE_ATEN
-        auto activated = aligned_math ? backbone_aten::swiglu(expanded) : kernels::swiglu(expanded);
+            auto activated = aligned_math ? backbone_aten::swiglu(expanded) : kernels::swiglu(expanded);
 #else
-        auto activated = kernels::swiglu(expanded);
+            auto activated = kernels::swiglu(expanded);
 #endif
-        auto projected = fc2->forward(activated, aligned_math);
+            projected = fc2->forward(activated, aligned_math);
+        }
+        if (deferred_proj && deferred_res) {
+            *deferred_proj = std::move(projected);
+            *deferred_res = std::move(residual);
+            return {};
+        }
         return scaled_rms(projected, params.slice_first_dim(step * 4 + 3, 1), aligned_math, residual);
-    }
-
-    void cache_bf16() {
-        qkv.cache_bf16();
-        project->cache_bf16();
-        fc1->cache_bf16();
-        fc2->cache_bf16();
     }
 };
 
-struct Conditions { KV caption, audio, references, history; };
+struct Conditions { KV caption, audio, references, history, static_kv; int static_len = 0; };
 struct LayerCache { KV video, audio; };
 using ChunkCache = std::vector<LayerCache>;
 
@@ -197,9 +235,11 @@ struct Layer {
     bool split_kv, aligned_math;
 
     Layer(h3::SafetensorsLoader& checkpoint, const std::string& prefix, const Tensor& time, bool last, int identities,
-          bool split_kv, bool aligned_math)
-        : video(checkpoint, prefix, "x", time, true), audio(checkpoint, prefix, "a", time.slice_first_dim(0, 1), !last),
-          caption(checkpoint, prefix, "c", time.slice_first_dim(0, 1), !last),
+          bool split_kv, bool aligned_math, ProjectionCache cache)
+        : video(checkpoint, prefix, "x", time, true, cache, aligned_math),
+          audio(checkpoint, prefix, "a", time.slice_first_dim(0, 1), !last,
+                cache == ProjectionCache::mxfp8 ? ProjectionCache::mxfp8 : ProjectionCache::packed, aligned_math),
+          caption(checkpoint, prefix, "c", time.slice_first_dim(0, 1), !last, ProjectionCache::packed, aligned_math),
           identity(weight(checkpoint, prefix + ".self_attention.r_embed.weight", {identities, head_dim})),
           split_kv(split_kv), aligned_math(aligned_math) {}
 
@@ -211,9 +251,9 @@ struct Layer {
 
     Conditions prepare(const KV& text, Tensor& sound, Tensor& refs, const std::vector<ChunkCache>& cache, int layer,
                        const Rope& audio_rope, const Rope& audio_history, const Rope* video_history,
-                       const Rope& reference_rope, KV& saved_audio) const {
+                       const Rope& reference_rope, KV& saved_audio, int cur_tokens) const {
         auto aqkv = audio.prepare(sound);
-        Conditions conditions{text, {backbone::rotate(aqkv.kv.key, audio_rope), aqkv.kv.value}, {}, {}};
+        Conditions conditions{text, {backbone::rotate(aqkv.kv.key, audio_rope), aqkv.kv.value}, {}, {}, {}, 0};
         saved_audio = aqkv.kv;
 
         if (video_history && !cache.empty()) conditions.history = {
@@ -239,12 +279,80 @@ struct Layer {
             if (audio.project) refs = video.update(refs, attend(backbone::rotate(rqkv.query, reference_rope, identity),
                                                                {&conditions.references.key}, {&conditions.references.value}, split_kv, aligned_math));
         }
+        // The packed static KV buffer is only consumed by the non-aligned fast path in
+        // forward(); building it here also clears the individual condition KVs, so doing
+        // it under aligned math would leave forward()'s fallback catting empty CPU tensors.
+        if (!aligned_math && (cache.empty() || conditions.history.key.data())) {
+            std::vector<const Tensor*> sk, sv;
+            if (conditions.references.key.data()) {
+                sk.push_back(&conditions.references.key);
+                sv.push_back(&conditions.references.value);
+            }
+            if (conditions.history.key.data()) {
+                sk.push_back(&conditions.history.key);
+                sv.push_back(&conditions.history.value);
+            }
+            sk.push_back(&conditions.audio.key);
+            sv.push_back(&conditions.audio.value);
+            sk.push_back(&conditions.caption.key);
+            sv.push_back(&conditions.caption.value);
+            int64_t static_len = 0;
+            for (const auto* part : sk) static_len += part->size(1);
+            const int heads = sk.front()->size(0);
+            const int64_t total_len = static_len + cur_tokens;
+            Tensor buf_k({heads, total_len, head_dim}, DataType::BF16, Backend::CUDA);
+            Tensor buf_v({heads, total_len, head_dim}, DataType::BF16, Backend::CUDA);
+            const size_t pitch = size_t(total_len) * head_dim * 2;
+            size_t off = 0;
+            for (size_t i = 0; i < sk.size(); ++i) {
+                const size_t bytes = size_t(sk[i]->size(1)) * head_dim * 2;
+                check(cudaMemcpy2DAsync(static_cast<char*>(buf_k.data()) + off, pitch, sk[i]->data(), bytes,
+                                        bytes, heads, cudaMemcpyDeviceToDevice));
+                check(cudaMemcpy2DAsync(static_cast<char*>(buf_v.data()) + off, pitch, sv[i]->data(), bytes,
+                                        bytes, heads, cudaMemcpyDeviceToDevice));
+                off += bytes;
+            }
+            conditions.static_kv = {std::move(buf_k), std::move(buf_v)};
+            conditions.static_len = static_cast<int>(static_len);
+            conditions.references = {};
+            conditions.history = {};
+            conditions.audio = {};
+            conditions.caption = {};
+        }
         return conditions;
     }
 
-    Tensor forward(const Tensor& tokens, int step, const Conditions& conditions, const std::vector<ChunkCache>& cache,
-                   int layer, const Rope& positions, const Rope& history, KV* saved, bool need_output) const {
-        auto qkv = video.prepare(tokens, step);
+    Tensor forward(const Tensor& tokens, int step, Conditions& conditions, const std::vector<ChunkCache>& cache,
+                   int layer, const Rope& positions, const Rope& history, KV* saved, bool need_output,
+                   Tensor* def_proj = nullptr, Tensor* def_res = nullptr, const Tensor* prev_mod3 = nullptr,
+                   bool defer_next = false) const {
+        if (!aligned_math && conditions.static_kv.key.data() && need_output) {
+            Tensor cur_tokens = tokens;
+            Tensor packed;
+            if (def_proj && def_proj->data() && def_res && prev_mod3 && video.qkv.is_mxfp8()) {
+                std::tie(cur_tokens, packed) = video.qkv.forward_rms_residual(
+                    *def_proj, *def_res, *prev_mod3, video.params.slice_first_dim(step * 4, 1));
+                *def_proj = {};
+                *def_res = {};
+            } else {
+                packed = video.project_qkv(cur_tokens, step);
+            }
+            auto query = backbone::unpack_rotate_qkv_into(
+                packed, video.qnorm, video.knorm, positions, identity,
+                conditions.static_kv.key, conditions.static_kv.value, conditions.static_len, saved);
+            auto attended = attend_kv(query, conditions.static_kv.key, conditions.static_kv.value, split_kv);
+            if (defer_next && def_proj && def_res && video.fc1 && video.fc1->is_mxfp8()) {
+                return video.update(cur_tokens, attended, step, def_proj, def_res);
+            }
+            return video.update(cur_tokens, attended, step);
+        }
+        Tensor cur_tokens = tokens;
+        if (def_proj && def_proj->data() && def_res && prev_mod3) {
+            cur_tokens = scaled_rms(*def_proj, *prev_mod3, aligned_math, *def_res);
+            *def_proj = {};
+            *def_res = {};
+        }
+        auto qkv = video.prepare(cur_tokens, step);
         if (saved) *saved = qkv.kv;
         if (!need_output) return {};
         const auto query = backbone::rotate(qkv.query, positions, identity);
@@ -264,7 +372,7 @@ struct Layer {
         }
         keys.insert(keys.end(), {&key, &conditions.audio.key, &conditions.caption.key});
         values.insert(values.end(), {&qkv.kv.value, &conditions.audio.value, &conditions.caption.value});
-        return video.update(tokens, attend(query, keys, values, split_kv, aligned_math), step);
+        return video.update(cur_tokens, attend(query, keys, values, split_kv, aligned_math), step);
     }
 };
 }
@@ -281,23 +389,22 @@ struct AvatarBackbone::Impl {
     size_t chunk_index = 0;
     int height = 0, width = 0;
 
-    Impl(h3::SafetensorsLoader& checkpoint, const nlohmann::json& config, bool split_kv, bool aligned_math, bool cache_bf16)
+    Impl(h3::SafetensorsLoader& checkpoint, const nlohmann::json& config, bool split_kv, bool aligned_math, ProjectionCache projection_cache)
         : video(checkpoint, "patch_embed", video_channels), audio(checkpoint, "a_embed", audio_width),
           caption(checkpoint, "c_embed.y_proj", caption_width, hidden_size),
           final(checkpoint, "final_layer.linear", hidden_size, video_channels), aligned_math(aligned_math),
           inverse_interpolation(1.0 / config.at("rope_interpolate_factor").get<double>()) {
-        const auto time = time_features(checkpoint, aligned_math);
+        const auto time = time_features(checkpoint, true);
         final_scale = modifiers(checkpoint, "final_layer.adaln_modulation.1", time, false);
         layers.reserve(depth);
         for (int index = 0; index < depth; ++index) {
             layers.emplace_back(checkpoint, "vidu_blocks." + std::to_string(index), time, index == depth - 1,
-                                config.at("reference_embeddings").get<int>(), split_kv, aligned_math);
+                                config.at("reference_embeddings").get<int>(), split_kv, aligned_math, projection_cache);
         }
-        if (cache_bf16) for (auto& layer : layers) layer.video.cache_bf16();
     }
 };
 
-AvatarBackbone::AvatarBackbone(const std::filesystem::path& checkpoint_path, bool split_kv, bool aligned_math, bool cache_bf16) {
+AvatarBackbone::AvatarBackbone(const std::filesystem::path& checkpoint_path, bool split_kv, bool aligned_math, ProjectionCache projection_cache) {
 #ifndef LOCRAFT_VIDU_USE_ATEN
     if (aligned_math) throw std::invalid_argument("Aligned Vidu backbone requires the LibTorch build");
 #endif
@@ -315,7 +422,7 @@ AvatarBackbone::AvatarBackbone(const std::filesystem::path& checkpoint_path, boo
     h3::SafetensorsLoader checkpoint;
     if (!checkpoint.load(checkpoint_path.string())) throw std::runtime_error("Cannot load Vidu backbone checkpoint");
     checkpoint.enable_mmap_cuda();
-    impl_ = std::make_unique<Impl>(checkpoint, config, split_kv, aligned_math, cache_bf16);
+    impl_ = std::make_unique<Impl>(checkpoint, config, split_kv, aligned_math, projection_cache);
 }
 
 AvatarBackbone::~AvatarBackbone() = default;
@@ -351,7 +458,7 @@ Tensor AvatarBackbone::infer(const Tensor& video, const Tensor& caption, const T
     }
     const auto positions = backbone::video_rope({{frames, height, width}}, history_frames);
     const auto history = history_frames ? backbone::video_rope({{history_frames, height, width}}, 0) : Rope{};
-    constexpr int64_t history_budget = 1LL << 30;
+    constexpr int64_t history_budget = 3LL << 30;
     const auto history_bytes = int64_t(history_frames) * height * width * hidden_size * depth * 4;
     const auto* cached_history = history_bytes <= history_budget ? &history : nullptr;
     const auto audio_positions = backbone::audio_rope(samples, history_samples, model.inverse_interpolation);
@@ -393,13 +500,21 @@ Tensor AvatarBackbone::infer(const Tensor& video, const Tensor& caption, const T
     for (int index = 0; index < depth; ++index) {
         conditions.push_back(model.layers[index].prepare(model.caption_cache[index], sound, refs, model.cache, index,
                                                          audio_positions, audio_history, cached_history, reference_rope,
-                                                         current[index].audio));
+                                                         current[index].audio, frames * height * width));
     }
     const auto forward = [&](const Tensor& state, int step, bool write) {
         auto value = model.video.forward(state, model.aligned_math);
+        Tensor def_proj, def_res;
         for (int index = 0; index < depth; ++index) {
+            const bool need_out = (step != 0 || index + 1 < depth);
+            const bool defer_next = (index + 1 < depth) && conditions[index + 1].static_kv.key.data() != nullptr && (step != 0 || index + 2 < depth);
+            Tensor prev_mod3;
+            if (index > 0 && def_proj.data()) {
+                prev_mod3 = model.layers[index - 1].video.params.slice_first_dim(step * 4 + 3, 1);
+            }
             value = model.layers[index].forward(value, step, conditions[index], model.cache, index, positions, history,
-                                                 write ? &current[index].video : nullptr, step != 0 || index + 1 < depth);
+                                                 write ? &current[index].video : nullptr, need_out,
+                                                 &def_proj, &def_res, prev_mod3.data() ? &prev_mod3 : nullptr, defer_next);
         }
         if (step == 0) return Tensor{};
         return model.final.forward(scaled_rms(value, model.final_scale.slice_first_dim(step, 1), model.aligned_math), model.aligned_math);

@@ -1,4 +1,5 @@
 #include "models/model_loader.h"
+#include "models/vidu_avatar.h"
 #include "models/vidu_conditioning_internal.h"
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAStream.h>
@@ -60,10 +61,32 @@ public:
             }
         }
         if (cache_bf16) {
+            const bool use_mxfp8 = vidu::mxfp8_supported();
             for (auto& [key, tensor] : values_) {
                 if (tensor.scalar_type() != at::kByte) continue;
                 if (!key.ends_with(".weight")) throw std::runtime_error("Invalid Vidu packed weight " + key);
-                tensor = unpack(tensor, at(key + "_scale"), key);
+                const auto& sc = at(key + "_scale");
+                const int rows = static_cast<int>(tensor.size(0));
+                const int cols = static_cast<int>(tensor.size(1) * 2);
+                if (use_mxfp8 && (cols % 128 == 0) && (rows % 16 == 0)) {
+                    const int scale_rows = ((rows + 15) / 16 * 16 + 127) / 128 * 128;
+                    const int groups = cols / 32;
+                    auto fp8 = at::empty({rows, cols}, gpu(at::kByte));
+                    auto mxs = at::empty({int64_t(scale_rows) * groups}, gpu(at::kByte));
+                    vidu::pack_int4_to_mxfp8_raw(
+                        tensor.data_ptr(), sc.data_ptr(), fp8.data_ptr(), mxs.data_ptr(),
+                        rows, cols, 128, c10::cuda::getCurrentCUDAStream().stream());
+                    mxfp8_weights_.emplace(key.substr(0, key.size() - 7), std::make_pair(std::move(fp8), std::move(mxs)));
+                    tensor = Tensor{};
+                } else {
+                    tensor = unpack(tensor, sc, key);
+                }
+            }
+            if (use_mxfp8) {
+                for (auto it = values_.begin(); it != values_.end(); ) {
+                    if (it->first.ends_with(".weight_scale") || !it->second.defined()) it = values_.erase(it);
+                    else ++it;
+                }
             }
         }
     }
@@ -75,6 +98,22 @@ public:
     }
 
     Tensor linear(const Tensor& input, const std::string& name, bool bias) const {
+        if (!bias) {
+            if (const auto it = mxfp8_weights_.find(name); it != mxfp8_weights_.end()) {
+                auto x = input.contiguous();
+                const int64_t width = x.size(-1);
+                const int64_t rows = x.numel() / width;
+                const int64_t cols = it->second.first.size(0);
+                auto shape = x.sizes().vec();
+                shape.back() = cols;
+                auto out = at::empty(shape, gpu(at::kBFloat16));
+                vidu::mxfp8_linear_raw(
+                    x.data_ptr(), static_cast<int>(rows), static_cast<int>(width),
+                    it->second.first.data_ptr(), it->second.second.data_ptr(), static_cast<int>(cols),
+                    out.data_ptr(), c10::cuda::getCurrentCUDAStream().stream());
+                return out;
+            }
+        }
         auto weight = at(name + ".weight");
         if (weight.scalar_type() == at::kByte) {
             weight = unpack(weight, at(name + ".weight_scale"), name);
@@ -94,6 +133,7 @@ private:
     }
 
     std::unordered_map<std::string, Tensor> values_;
+    std::unordered_map<std::string, std::pair<Tensor, Tensor>> mxfp8_weights_;
 };
 
 class T5Gemma {
@@ -109,6 +149,18 @@ public:
             throw std::invalid_argument("Unsupported Avatar Mini T5Gemma configuration");
         const auto exponent = at::arange(0, head_size, 2, at::TensorOptions().dtype(at::kInt)).to(at::kFloat) / head_size;
         frequency_ = (1.0 / at::pow(config_.at("rope_theta").get<double>(), exponent)).to(gpu(at::kFloat));
+        rms_eps_ = config_.at("rms_norm_eps").get<double>();
+        auto cache_norm = [&](const std::string& name) {
+            norm_weights_.emplace(name, (1.0 + weights_.at(name + ".weight").to(at::kFloat)).to(at::kBFloat16));
+        };
+        for (int layer = 0; layer < layers; ++layer) {
+            const auto name = "layers." + std::to_string(layer) + ".";
+            cache_norm(name + "pre_self_attn_layernorm");
+            cache_norm(name + "post_self_attn_layernorm");
+            cache_norm(name + "pre_feedforward_layernorm");
+            cache_norm(name + "post_feedforward_layernorm");
+        }
+        cache_norm("norm");
     }
 
     Tensor encode(const Tensor& ids, const Tensor& mask) const {
@@ -152,9 +204,7 @@ public:
 
 private:
     Tensor norm(const Tensor& input, const std::string& name) const {
-        const auto precise = input.to(at::kFloat);
-        auto unit = precise * at::rsqrt(precise.pow(2).mean(-1, true) + config_.at("rms_norm_eps").get<double>());
-        return (unit * (1.0 + weights_.at(name + ".weight").to(at::kFloat))).to(at::kBFloat16);
+        return at::rms_norm(input, {hidden_size}, norm_weights_.at(name), rms_eps_);
     }
 
     Tensor project(const Tensor& input, const std::string& name, int nr_heads) const {
@@ -170,6 +220,8 @@ private:
     json config_;
     Weights weights_;
     Tensor frequency_;
+    std::unordered_map<std::string, Tensor> norm_weights_;
+    double rms_eps_ = 1e-6;
 };
 
 class Wav2Vec2 {

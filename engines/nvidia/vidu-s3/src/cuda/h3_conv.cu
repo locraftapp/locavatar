@@ -2,8 +2,14 @@
 #include "kernels.h"
 #include <cudnn.h>
 #include <cuda_runtime.h>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <tuple>
+#include <vector>
 
 namespace h3::cuda {
 namespace {
@@ -159,13 +165,32 @@ static Tensor conv3d(const Tensor& x,const Tensor& w,const Tensor& bias,int st,i
     check(cudnnSetFilterNdDescriptor(d.w,CUDNN_DATA_FLOAT,CUDNN_TENSOR_NCHW,5,wd));
     check(cudnnSetConvolutionNdDescriptor(d.conv,3,pads,strides,dilations,CUDNN_CROSS_CORRELATION,CUDNN_DATA_FLOAT));
     check(cudnnSetConvolutionMathType(d.conv,std::string(linear_math_mode())=="fp32"?CUDNN_FMA_MATH:CUDNN_TENSOR_OP_MATH_ALLOW_CONVERSION));
-    cudnnConvolutionFwdAlgo_t algo=CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM;
-    int found=0;cudnnConvolutionFwdAlgoPerf_t candidates[8];
-    check(cudnnGetConvolutionForwardAlgorithm_v7(handle.h,d.x,d.w,d.conv,d.y,8,&found,candidates));
-    for(int i=0;i<found;++i)if(candidates[i].status==CUDNN_STATUS_SUCCESS&&candidates[i].memory<=256*1024*1024){algo=candidates[i].algo;break;}
-    size_t size=0;check(cudnnGetConvolutionForwardWorkspaceSize(handle.h,d.x,d.w,d.conv,d.y,algo,&size));
-    Tensor workspace({int64_t(size?size:1)},DataType::UINT8,Backend::CUDA);const float one=1,zero=0;
-    check(cudnnConvolutionForward(handle.h,&one,d.x,padded.data(),d.w,w.data(),d.conv,algo,workspace.data(),size,&zero,d.y,y.data()));
+    static thread_local std::map<std::tuple<int,int,int,int,int,int,int,int,int,int,int,int>, std::pair<cudnnConvolutionFwdAlgo_t, size_t>> conv3d_cache;
+    const auto key = std::make_tuple(n, ci, pt, ph, pw, co, kt, int(w.size(3)), int(w.size(4)), st, ss, pad);
+    cudnnConvolutionFwdAlgo_t algo = CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM;
+    size_t size = 0;
+    if (const auto it = conv3d_cache.find(key); it != conv3d_cache.end()) {
+        algo = it->second.first;
+        size = it->second.second;
+    } else {
+        int found = 0;
+        cudnnConvolutionFwdAlgoPerf_t candidates[8];
+        check(cudnnGetConvolutionForwardAlgorithm_v7(handle.h, d.x, d.w, d.conv, d.y, 8, &found, candidates));
+        for (int i = 0; i < found; ++i) {
+            if (candidates[i].status == CUDNN_STATUS_SUCCESS && candidates[i].memory <= 256 * 1024 * 1024) {
+                algo = candidates[i].algo;
+                break;
+            }
+        }
+        check(cudnnGetConvolutionForwardWorkspaceSize(handle.h, d.x, d.w, d.conv, d.y, algo, &size));
+        conv3d_cache.emplace(key, std::make_pair(algo, size));
+    }
+    static thread_local Tensor cached_ws;
+    if (size > 0 && (!cached_ws.data() || cached_ws.size_bytes() < size)) {
+        cached_ws = Tensor({int64_t(size)}, DataType::UINT8, Backend::CUDA);
+    }
+    const float one=1,zero=0;
+    check(cudnnConvolutionForward(handle.h,&one,d.x,padded.data(),d.w,w.data(),d.conv,algo,size?cached_ws.data():nullptr,size,&zero,d.y,y.data()));
     if(bias.data())add_bias<<<(y.numel()+255)/256,256>>>(static_cast<float*>(y.data()),static_cast<const float*>(bias.data()),y.numel(),co,ot*oh*ow);
     finish();return y;
 }
@@ -240,5 +265,266 @@ Tensor frame_groupnorm_silu(const Tensor& x,const Tensor& w,const Tensor& b) {
     if(x.ndim()!=5||x.size(1)%32||w.numel()!=x.size(1)||b.numel()!=x.size(1))throw std::invalid_argument("Invalid frame GroupNorm shape");
     Tensor y(x.shape(),DataType::FP32,Backend::CUDA);
     frame_norm_kernel<<<x.size(0)*x.size(2)*32,256>>>(static_cast<const float*>(x.data()),static_cast<const float*>(w.data()),static_cast<const float*>(b.data()),static_cast<float*>(y.data()),x.size(1),x.size(2),x.size(3)*x.size(4));finish();return y;
+}
+
+namespace {
+struct BackendDesc {
+    cudnnBackendDescriptor_t d = nullptr;
+    explicit BackendDesc(cudnnBackendDescriptorType_t type) {
+        if (cudnnBackendCreateDescriptor(type, &d) != CUDNN_STATUS_SUCCESS) d = nullptr;
+    }
+    BackendDesc(BackendDesc&& o) noexcept : d(o.d) { o.d = nullptr; }
+    BackendDesc(const BackendDesc&) = delete;
+    ~BackendDesc() { if (d) cudnnBackendDestroyDescriptor(d); }
+};
+
+struct FusedConvPlan {
+    cudnnBackendDescriptor_t plan = nullptr;
+    int64_t workspace_size = 0;
+    bool valid = false;
+    ~FusedConvPlan() { if (plan) cudnnBackendDestroyDescriptor(plan); }
+};
+
+bool make_tensor_desc(BackendDesc& desc, int64_t uid, cudnnDataType_t dtype,
+                      const int64_t dims[4], const int64_t strides[4], int64_t align, bool is_virtual) {
+    if (!desc.d) return false;
+    if (cudnnBackendSetAttribute(desc.d, CUDNN_ATTR_TENSOR_DATA_TYPE, CUDNN_TYPE_DATA_TYPE, 1, &dtype) != CUDNN_STATUS_SUCCESS) return false;
+    if (cudnnBackendSetAttribute(desc.d, CUDNN_ATTR_TENSOR_DIMENSIONS, CUDNN_TYPE_INT64, 4, dims) != CUDNN_STATUS_SUCCESS) return false;
+    if (cudnnBackendSetAttribute(desc.d, CUDNN_ATTR_TENSOR_STRIDES, CUDNN_TYPE_INT64, 4, strides) != CUDNN_STATUS_SUCCESS) return false;
+    if (cudnnBackendSetAttribute(desc.d, CUDNN_ATTR_TENSOR_UNIQUE_ID, CUDNN_TYPE_INT64, 1, &uid) != CUDNN_STATUS_SUCCESS) return false;
+    if (cudnnBackendSetAttribute(desc.d, CUDNN_ATTR_TENSOR_BYTE_ALIGNMENT, CUDNN_TYPE_INT64, 1, &align) != CUDNN_STATUS_SUCCESS) return false;
+    if (is_virtual) {
+        if (cudnnBackendSetAttribute(desc.d, CUDNN_ATTR_TENSOR_IS_VIRTUAL, CUDNN_TYPE_BOOLEAN, 1, &is_virtual) != CUDNN_STATUS_SUCCESS) return false;
+    }
+    return cudnnBackendFinalize(desc.d) == CUDNN_STATUS_SUCCESS;
+}
+
+#define FUSE_CHK(step, expr) do { \
+    cudnnStatus_t _st = (expr); \
+    if (_st != CUDNN_STATUS_SUCCESS) return out; \
+} while (0)
+
+std::unique_ptr<FusedConvPlan> build_fused_conv_plan(
+    cudnnHandle_t handle, const void* x_ptr, const void* w_ptr, const void* b_ptr, void* y_ptr,
+    int n, int ci, int co, int h, int wi, int kh, int kw, int pad, float slope, cudaStream_t stream) {
+    auto out = std::make_unique<FusedConvPlan>();
+    const int64_t x_dims[4] = {n, ci, h, wi};
+    const int64_t x_strides[4] = {int64_t(h) * wi * ci, 1, int64_t(wi) * ci, ci};
+    const int64_t w_dims[4] = {co, ci, kh, kw};
+    const int64_t w_strides[4] = {int64_t(kh) * kw * ci, 1, int64_t(kw) * ci, ci};
+    const int64_t b_dims[4] = {1, co, 1, 1};
+    const int64_t b_strides[4] = {co, 1, 1, 1};
+    const int64_t y_dims[4] = {n, co, h, wi};
+    const int64_t y_strides[4] = {int64_t(h) * wi * co, 1, int64_t(wi) * co, co};
+
+    BackendDesc x_desc(CUDNN_BACKEND_TENSOR_DESCRIPTOR), w_desc(CUDNN_BACKEND_TENSOR_DESCRIPTOR);
+    BackendDesc b_desc(CUDNN_BACKEND_TENSOR_DESCRIPTOR), y_desc(CUDNN_BACKEND_TENSOR_DESCRIPTOR);
+    BackendDesc c_out(CUDNN_BACKEND_TENSOR_DESCRIPTOR), b_out(CUDNN_BACKEND_TENSOR_DESCRIPTOR);
+    const int64_t x_align = (ci % 8 == 0) ? 16 : 2;
+    const int64_t y_align = (co % 8 == 0) ? 16 : 2;
+    if (!make_tensor_desc(x_desc, 1, CUDNN_DATA_HALF, x_dims, x_strides, x_align, false)) { FUSE_CHK("x_desc", CUDNN_STATUS_BAD_PARAM); }
+    if (!make_tensor_desc(w_desc, 2, CUDNN_DATA_HALF, w_dims, w_strides, x_align, false)) { FUSE_CHK("w_desc", CUDNN_STATUS_BAD_PARAM); }
+    if (!make_tensor_desc(b_desc, 3, CUDNN_DATA_HALF, b_dims, b_strides, y_align, false)) { FUSE_CHK("b_desc", CUDNN_STATUS_BAD_PARAM); }
+    if (!make_tensor_desc(y_desc, 4, CUDNN_DATA_HALF, y_dims, y_strides, y_align, false)) { FUSE_CHK("y_desc", CUDNN_STATUS_BAD_PARAM); }
+    if (!make_tensor_desc(c_out, 5, CUDNN_DATA_FLOAT, y_dims, y_strides, 16, true)) { FUSE_CHK("c_out", CUDNN_STATUS_BAD_PARAM); }
+    if (!make_tensor_desc(b_out, 6, CUDNN_DATA_FLOAT, y_dims, y_strides, 16, true)) { FUSE_CHK("b_out", CUDNN_STATUS_BAD_PARAM); }
+
+    BackendDesc conv_desc(CUDNN_BACKEND_CONVOLUTION_DESCRIPTOR);
+    const cudnnDataType_t comp = CUDNN_DATA_FLOAT;
+    const cudnnConvolutionMode_t mode = CUDNN_CROSS_CORRELATION;
+    const int64_t sdims = 2;
+    const int64_t pads[2] = {pad, pad}, strides[2] = {1, 1}, dilations[2] = {1, 1};
+    FUSE_CHK("conv_comp", cudnnBackendSetAttribute(conv_desc.d, CUDNN_ATTR_CONVOLUTION_COMP_TYPE, CUDNN_TYPE_DATA_TYPE, 1, &comp));
+    FUSE_CHK("conv_mode", cudnnBackendSetAttribute(conv_desc.d, CUDNN_ATTR_CONVOLUTION_CONV_MODE, CUDNN_TYPE_CONVOLUTION_MODE, 1, &mode));
+    FUSE_CHK("conv_sdims", cudnnBackendSetAttribute(conv_desc.d, CUDNN_ATTR_CONVOLUTION_SPATIAL_DIMS, CUDNN_TYPE_INT64, 1, &sdims));
+    FUSE_CHK("conv_pre", cudnnBackendSetAttribute(conv_desc.d, CUDNN_ATTR_CONVOLUTION_PRE_PADDINGS, CUDNN_TYPE_INT64, 2, pads));
+    FUSE_CHK("conv_post", cudnnBackendSetAttribute(conv_desc.d, CUDNN_ATTR_CONVOLUTION_POST_PADDINGS, CUDNN_TYPE_INT64, 2, pads));
+    FUSE_CHK("conv_str", cudnnBackendSetAttribute(conv_desc.d, CUDNN_ATTR_CONVOLUTION_FILTER_STRIDES, CUDNN_TYPE_INT64, 2, strides));
+    FUSE_CHK("conv_dil", cudnnBackendSetAttribute(conv_desc.d, CUDNN_ATTR_CONVOLUTION_DILATIONS, CUDNN_TYPE_INT64, 2, dilations));
+    FUSE_CHK("conv_fin", cudnnBackendFinalize(conv_desc.d));
+
+    BackendDesc op_conv(CUDNN_BACKEND_OPERATION_CONVOLUTION_FORWARD_DESCRIPTOR);
+    const float alpha = 1.f, beta = 0.f;
+    FUSE_CHK("oc_x", cudnnBackendSetAttribute(op_conv.d, CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_X, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &x_desc.d));
+    FUSE_CHK("oc_w", cudnnBackendSetAttribute(op_conv.d, CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_W, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &w_desc.d));
+    FUSE_CHK("oc_y", cudnnBackendSetAttribute(op_conv.d, CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_Y, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &c_out.d));
+    FUSE_CHK("oc_d", cudnnBackendSetAttribute(op_conv.d, CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_CONV_DESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &conv_desc.d));
+    FUSE_CHK("oc_a", cudnnBackendSetAttribute(op_conv.d, CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_ALPHA, CUDNN_TYPE_FLOAT, 1, &alpha));
+    FUSE_CHK("oc_b", cudnnBackendSetAttribute(op_conv.d, CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_BETA, CUDNN_TYPE_FLOAT, 1, &beta));
+    FUSE_CHK("oc_fin", cudnnBackendFinalize(op_conv.d));
+
+    BackendDesc add_desc(CUDNN_BACKEND_POINTWISE_DESCRIPTOR);
+    const cudnnPointwiseMode_t add_mode = CUDNN_POINTWISE_ADD;
+    FUSE_CHK("ad_m", cudnnBackendSetAttribute(add_desc.d, CUDNN_ATTR_POINTWISE_MODE, CUDNN_TYPE_POINTWISE_MODE, 1, &add_mode));
+    FUSE_CHK("ad_p", cudnnBackendSetAttribute(add_desc.d, CUDNN_ATTR_POINTWISE_MATH_PREC, CUDNN_TYPE_DATA_TYPE, 1, &comp));
+    FUSE_CHK("ad_fin", cudnnBackendFinalize(add_desc.d));
+
+    BackendDesc op_bias(CUDNN_BACKEND_OPERATION_POINTWISE_DESCRIPTOR);
+    FUSE_CHK("ob_d", cudnnBackendSetAttribute(op_bias.d, CUDNN_ATTR_OPERATION_POINTWISE_PW_DESCRIPTOR, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &add_desc.d));
+    FUSE_CHK("ob_x", cudnnBackendSetAttribute(op_bias.d, CUDNN_ATTR_OPERATION_POINTWISE_XDESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &c_out.d));
+    FUSE_CHK("ob_b", cudnnBackendSetAttribute(op_bias.d, CUDNN_ATTR_OPERATION_POINTWISE_BDESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &b_desc.d));
+    FUSE_CHK("ob_y", cudnnBackendSetAttribute(op_bias.d, CUDNN_ATTR_OPERATION_POINTWISE_YDESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &b_out.d));
+    FUSE_CHK("ob_fin", cudnnBackendFinalize(op_bias.d));
+
+    BackendDesc relu_desc(CUDNN_BACKEND_POINTWISE_DESCRIPTOR);
+    const cudnnPointwiseMode_t relu_mode = CUDNN_POINTWISE_RELU_FWD;
+    const float lower_clip = 0.f;
+    FUSE_CHK("rd_m", cudnnBackendSetAttribute(relu_desc.d, CUDNN_ATTR_POINTWISE_MODE, CUDNN_TYPE_POINTWISE_MODE, 1, &relu_mode));
+    FUSE_CHK("rd_p", cudnnBackendSetAttribute(relu_desc.d, CUDNN_ATTR_POINTWISE_MATH_PREC, CUDNN_TYPE_DATA_TYPE, 1, &comp));
+    FUSE_CHK("rd_lc", cudnnBackendSetAttribute(relu_desc.d, CUDNN_ATTR_POINTWISE_RELU_LOWER_CLIP, CUDNN_TYPE_FLOAT, 1, &lower_clip));
+    FUSE_CHK("rd_sl", cudnnBackendSetAttribute(relu_desc.d, CUDNN_ATTR_POINTWISE_RELU_LOWER_CLIP_SLOPE, CUDNN_TYPE_FLOAT, 1, &slope));
+    FUSE_CHK("rd_fin", cudnnBackendFinalize(relu_desc.d));
+
+    BackendDesc op_relu(CUDNN_BACKEND_OPERATION_POINTWISE_DESCRIPTOR);
+    FUSE_CHK("or_d", cudnnBackendSetAttribute(op_relu.d, CUDNN_ATTR_OPERATION_POINTWISE_PW_DESCRIPTOR, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &relu_desc.d));
+    FUSE_CHK("or_x", cudnnBackendSetAttribute(op_relu.d, CUDNN_ATTR_OPERATION_POINTWISE_XDESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &b_out.d));
+    FUSE_CHK("or_y", cudnnBackendSetAttribute(op_relu.d, CUDNN_ATTR_OPERATION_POINTWISE_YDESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &y_desc.d));
+    FUSE_CHK("or_fin", cudnnBackendFinalize(op_relu.d));
+
+    BackendDesc op_graph(CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR);
+    cudnnBackendDescriptor_t ops[3] = {op_conv.d, op_bias.d, op_relu.d};
+    FUSE_CHK("og_h", cudnnBackendSetAttribute(op_graph.d, CUDNN_ATTR_OPERATIONGRAPH_HANDLE, CUDNN_TYPE_HANDLE, 1, &handle));
+    FUSE_CHK("og_o", cudnnBackendSetAttribute(op_graph.d, CUDNN_ATTR_OPERATIONGRAPH_OPS, CUDNN_TYPE_BACKEND_DESCRIPTOR, 3, ops));
+    FUSE_CHK("og_fin", cudnnBackendFinalize(op_graph.d));
+
+    BackendDesc heur(CUDNN_BACKEND_ENGINEHEUR_DESCRIPTOR);
+    const cudnnBackendHeurMode_t hmode = CUDNN_HEUR_MODE_A;
+    FUSE_CHK("he_g", cudnnBackendSetAttribute(heur.d, CUDNN_ATTR_ENGINEHEUR_OPERATION_GRAPH, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &op_graph.d));
+    FUSE_CHK("he_m", cudnnBackendSetAttribute(heur.d, CUDNN_ATTR_ENGINEHEUR_MODE, CUDNN_TYPE_HEUR_MODE, 1, &hmode));
+    FUSE_CHK("he_fin", cudnnBackendFinalize(heur.d));
+
+    int64_t count = 0;
+    FUSE_CHK("he_cnt", cudnnBackendGetAttribute(heur.d, CUDNN_ATTR_ENGINEHEUR_RESULTS, CUDNN_TYPE_BACKEND_DESCRIPTOR, 0, &count, nullptr));
+    if (count < 1) return out;
+    const int64_t try_count = std::min<int64_t>(count, 8);
+    std::vector<BackendDesc> cfgs;
+    cfgs.reserve(try_count);
+    std::vector<cudnnBackendDescriptor_t> cfg_ptrs(try_count);
+    for (int64_t i = 0; i < try_count; ++i) {
+        cfgs.emplace_back(CUDNN_BACKEND_ENGINECFG_DESCRIPTOR);
+        cfg_ptrs[i] = cfgs.back().d;
+    }
+    int64_t got = 0;
+    FUSE_CHK("he_got", cudnnBackendGetAttribute(heur.d, CUDNN_ATTR_ENGINEHEUR_RESULTS, CUDNN_TYPE_BACKEND_DESCRIPTOR, try_count, &got, cfg_ptrs.data()));
+    if (got < 1) return out;
+
+    cudnnSetStream(handle, stream);
+    const int64_t uids[4] = {1, 2, 3, 4};
+    void* ptrs[4] = {const_cast<void*>(x_ptr), const_cast<void*>(w_ptr), const_cast<void*>(b_ptr), y_ptr};
+    cudaEvent_t ev0{}, ev1{};
+    cudaEventCreate(&ev0);
+    cudaEventCreate(&ev1);
+    float best_ms = 1e30f;
+    cudnnBackendDescriptor_t best_plan = nullptr;
+    int64_t best_ws = 0;
+
+    for (int64_t i = 0; i < got; ++i) {
+        cudnnBackendDescriptor_t plan = nullptr;
+        if (cudnnBackendCreateDescriptor(CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR, &plan) != CUDNN_STATUS_SUCCESS) continue;
+        if (cudnnBackendSetAttribute(plan, CUDNN_ATTR_EXECUTION_PLAN_HANDLE, CUDNN_TYPE_HANDLE, 1, &handle) != CUDNN_STATUS_SUCCESS ||
+            cudnnBackendSetAttribute(plan, CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &cfg_ptrs[i]) != CUDNN_STATUS_SUCCESS ||
+            cudnnBackendFinalize(plan) != CUDNN_STATUS_SUCCESS) {
+            cudnnBackendDestroyDescriptor(plan);
+            continue;
+        }
+        int64_t ws_size = 0, ws_count = 0;
+        if (cudnnBackendGetAttribute(plan, CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE, CUDNN_TYPE_INT64, 1, &ws_count, &ws_size) != CUDNN_STATUS_SUCCESS ||
+            ws_size > 128LL * 1024 * 1024) {
+            cudnnBackendDestroyDescriptor(plan);
+            continue;
+        }
+        Tensor tmp_ws;
+        void* ws_ptr = nullptr;
+        if (ws_size > 0) {
+            tmp_ws = Tensor({ws_size}, DataType::UINT8, Backend::CUDA);
+            ws_ptr = tmp_ws.data();
+        }
+        BackendDesc vpack(CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR);
+        if (cudnnBackendSetAttribute(vpack.d, CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS, CUDNN_TYPE_INT64, 4, uids) != CUDNN_STATUS_SUCCESS ||
+            cudnnBackendSetAttribute(vpack.d, CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS, CUDNN_TYPE_VOID_PTR, 4, ptrs) != CUDNN_STATUS_SUCCESS ||
+            cudnnBackendSetAttribute(vpack.d, CUDNN_ATTR_VARIANT_PACK_WORKSPACE, CUDNN_TYPE_VOID_PTR, 1, &ws_ptr) != CUDNN_STATUS_SUCCESS ||
+            cudnnBackendFinalize(vpack.d) != CUDNN_STATUS_SUCCESS) {
+            cudnnBackendDestroyDescriptor(plan);
+            continue;
+        }
+        if (cudnnBackendExecute(handle, plan, vpack.d) != CUDNN_STATUS_SUCCESS) {
+            cudnnBackendDestroyDescriptor(plan);
+            continue;
+        }
+        cudaEventRecord(ev0, stream);
+        bool ok = true;
+        for (int r = 0; r < 3; ++r) {
+            if (cudnnBackendExecute(handle, plan, vpack.d) != CUDNN_STATUS_SUCCESS) { ok = false; break; }
+        }
+        if (!ok) { cudnnBackendDestroyDescriptor(plan); continue; }
+        cudaEventRecord(ev1, stream);
+        cudaEventSynchronize(ev1);
+        float ms = 1e30f;
+        cudaEventElapsedTime(&ms, ev0, ev1);
+        if (ms < best_ms) {
+            if (best_plan) cudnnBackendDestroyDescriptor(best_plan);
+            best_ms = ms;
+            best_plan = plan;
+            best_ws = ws_size;
+        } else {
+            cudnnBackendDestroyDescriptor(plan);
+        }
+    }
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    if (best_plan) {
+        out->plan = best_plan;
+        out->workspace_size = best_ws;
+        out->valid = true;
+    }
+    return out;
+}
+} // namespace
+
+bool cudnn_conv2d_bias_lrelu_fp16_nhwc(const void* x, const void* w, const void* b, void* y,
+                                       int n, int ci, int co, int h, int wi, int kh, int kw,
+                                       int pad, float slope, void* stream_ptr) {
+    static thread_local Handle handle;
+    static thread_local cudaStream_t last_stream = reinterpret_cast<cudaStream_t>(1);
+    static thread_local std::map<std::tuple<int,int,int,int,int,int,int,int,uint32_t>, std::unique_ptr<FusedConvPlan>> cache;
+    static thread_local std::map<std::tuple<const void*,const void*,const void*,const void*,void*,void*>, std::unique_ptr<BackendDesc>> vpack_cache;
+    static thread_local Tensor ws;
+    uint32_t slope_bits = 0;
+    std::memcpy(&slope_bits, &slope, sizeof(slope_bits));
+    const auto key = std::make_tuple(n, ci, co, h, wi, kh, kw, pad, slope_bits);
+    auto stream = static_cast<cudaStream_t>(stream_ptr);
+    auto it = cache.find(key);
+    if (it == cache.end()) {
+        it = cache.emplace(key, build_fused_conv_plan(handle.h, x, w, b, y, n, ci, co, h, wi, kh, kw, pad, slope, stream)).first;
+        last_stream = stream;
+    }
+    const auto& plan = *it->second;
+    if (!plan.valid) return false;
+    void* ws_ptr = nullptr;
+    if (plan.workspace_size > 0) {
+        if (!ws.data() || int64_t(ws.size_bytes()) < plan.workspace_size) {
+            ws = Tensor({plan.workspace_size}, DataType::UINT8, Backend::CUDA);
+            vpack_cache.clear();
+        }
+        ws_ptr = ws.data();
+    }
+    const auto vkey = std::make_tuple(static_cast<const void*>(plan.plan), x, w, b, y, ws_ptr);
+    auto vit = vpack_cache.find(vkey);
+    if (vit == vpack_cache.end()) {
+        if (vpack_cache.size() >= 512) vpack_cache.clear();
+        auto vp = std::make_unique<BackendDesc>(CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR);
+        const int64_t uids[4] = {1, 2, 3, 4};
+        void* ptrs[4] = {const_cast<void*>(x), const_cast<void*>(w), const_cast<void*>(b), y};
+        if (cudnnBackendSetAttribute(vp->d, CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS, CUDNN_TYPE_INT64, 4, uids) != CUDNN_STATUS_SUCCESS ||
+            cudnnBackendSetAttribute(vp->d, CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS, CUDNN_TYPE_VOID_PTR, 4, ptrs) != CUDNN_STATUS_SUCCESS ||
+            cudnnBackendSetAttribute(vp->d, CUDNN_ATTR_VARIANT_PACK_WORKSPACE, CUDNN_TYPE_VOID_PTR, 1, &ws_ptr) != CUDNN_STATUS_SUCCESS ||
+            cudnnBackendFinalize(vp->d) != CUDNN_STATUS_SUCCESS) return false;
+        vit = vpack_cache.emplace(vkey, std::move(vp)).first;
+    }
+    if (last_stream != stream) {
+        cudnnSetStream(handle.h, stream);
+        last_stream = stream;
+    }
+    return cudnnBackendExecute(handle.h, plan.plan, vit->second->d) == CUDNN_STATUS_SUCCESS;
 }
 }

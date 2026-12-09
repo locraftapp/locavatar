@@ -1,10 +1,14 @@
 #include "models/vidu_avatar.h"
 
 #include "cuda/flash_attention.h"
+#ifdef LOCRAFT_VIDU_USE_ATEN
+#include "models/vidu_backbone_aten.h"
+#endif
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <fstream>
@@ -17,6 +21,14 @@ using h3::Backend;
 using h3::DataType;
 
 namespace {
+int refiner_sage_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("VIDU_SAGE_ATTN");
+        return v ? std::atoi(v) : 0;
+    }();
+    return mode;
+}
+
 bool valid_fp32(const Tensor& value) {
     return value.backend() == Backend::CUDA && value.dtype() == DataType::FP32 &&
            value.is_contiguous() && value.data() && value.numel() > 0;
@@ -106,11 +118,11 @@ struct RefinerBranch {
     std::array<Tensor, 4> modulation;
 
     RefinerBranch(h3::SafetensorsLoader& checkpoint, const std::string& prefix, const std::string& modality,
-                  const Tensor& embedding, int hidden, int ffn)
-        : qkv(checkpoint, prefix + ".self_attention." + modality + "_qkv"),
-          project(checkpoint, prefix + ".self_attention." + modality + "_proj"),
-          fc1(checkpoint, prefix + "." + modality + "_mlp.linear_fc1"),
-          fc2(checkpoint, prefix + "." + modality + "_mlp.linear_fc2"),
+                  const Tensor& embedding, int hidden, int ffn, ProjectionCache cache)
+        : qkv(checkpoint, prefix + ".self_attention." + modality + "_qkv", cache),
+          project(checkpoint, prefix + ".self_attention." + modality + "_proj", cache),
+          fc1(checkpoint, prefix + "." + modality + "_mlp.linear_fc1", cache),
+          fc2(checkpoint, prefix + "." + modality + "_mlp.linear_fc2", cache),
           qnorm(weight(checkpoint, prefix + ".self_attention." + (modality == "a" ? "a_" : "") + "q_layernorm.weight", {128})),
           knorm(weight(checkpoint, prefix + ".self_attention." + (modality == "a" ? "a_" : "") + "k_layernorm.weight", {128})),
           modulation(adaln(checkpoint, prefix + "." + modality + "_adamod.modulate_proj", embedding, hidden)) {
@@ -121,13 +133,27 @@ struct RefinerBranch {
             throw std::runtime_error("Invalid packed projection dimensions: " + prefix);
     }
 
-    Tensor forward_mlp(const Tensor& residual, const Tensor& attention, int prefix) const {
+    Tensor forward_mlp(const Tensor& residual, const Tensor& attention, int prefix,
+                       Tensor* deferred_proj = nullptr, Tensor* deferred_res = nullptr) const {
+        constexpr int64_t tile_rows = 4096;
+        if (residual.size(0) <= tile_rows && fc1.is_mxfp8()) {
+            auto [updated, expanded] = fc1.forward_rms_residual(
+                project.forward(attention), residual, modulation[1], modulation[2], prefix);
+            auto fc2_out = fc2.forward_swiglu(expanded);
+            if (deferred_proj && deferred_res) {
+                *deferred_proj = std::move(fc2_out);
+                *deferred_res = std::move(updated);
+                return {};
+            }
+            return kernels::rms(fc2_out, modulation[3], prefix, updated);
+        }
         auto updated = kernels::rms(project.forward(attention), modulation[1], prefix, residual);
         const auto apply_mlp = [&](const Tensor& rows, int start) {
-            const auto normalized = kernels::rms(rows, modulation[2], prefix, {}, start);
-            return kernels::rms(fc2.forward_swiglu(fc1.forward(normalized)), modulation[3], prefix, rows, start);
+            const auto expanded = (start == 0 && fc1.is_mxfp8())
+                ? fc1.forward_rms(rows, modulation[2], prefix)
+                : fc1.forward(kernels::rms(rows, modulation[2], prefix, {}, start));
+            return kernels::rms(fc2.forward_swiglu(expanded), modulation[3], prefix, rows, start);
         };
-        constexpr int64_t tile_rows = 2048;
         if (updated.size(0) <= tile_rows) return apply_mlp(updated, 0);
         Tensor result(updated.shape(), DataType::BF16, Backend::CUDA);
         for (int64_t start = 0; start < updated.size(0); start += tile_rows) {
@@ -144,25 +170,65 @@ struct RefinerBranch {
 struct RefinerBlock {
     RefinerBranch video, audio;
 
-    RefinerBlock(h3::SafetensorsLoader& checkpoint, int index, const Tensor& embedding, int hidden, int ffn)
-        : video(checkpoint, "vidu_blocks." + std::to_string(index), "x", embedding, hidden, ffn),
-          audio(checkpoint, "vidu_blocks." + std::to_string(index), "a", embedding.slice_first_dim(0, 1), hidden, ffn) {}
+    RefinerBlock(h3::SafetensorsLoader& checkpoint, int index, const Tensor& embedding, int hidden, int ffn, ProjectionCache cache)
+        : video(checkpoint, "vidu_blocks." + std::to_string(index), "x", embedding, hidden, ffn, cache),
+          audio(checkpoint, "vidu_blocks." + std::to_string(index), "a", embedding.slice_first_dim(0, 1), hidden, ffn, cache) {}
 
     void forward(Tensor& visual, Tensor& sound, Tensor& query, Tensor& key, Tensor& value,
                  int prefix, const std::pair<Tensor, Tensor>& video_rope, const std::pair<Tensor, Tensor>& audio_rope,
-                 bool update_audio) const {
-        const int tokens = visual.size(0);
+                 bool update_audio, Tensor& v_def_proj, Tensor& v_def_res, const Tensor* prev_v_mod3,
+                 Tensor& a_def_proj, Tensor& a_def_res, const Tensor* prev_a_mod3, bool defer_next) const {
+        const int tokens = v_def_res.data() ? v_def_res.size(0) : visual.size(0);
         {
-            const auto input = video.qkv.forward(kernels::rms(visual, video.modulation[0], prefix));
+            Tensor input;
+            if (v_def_proj.data() && prev_v_mod3 && video.qkv.is_mxfp8()) {
+                std::tie(visual, input) = video.qkv.forward_rms_residual(
+                    v_def_proj, v_def_res, *prev_v_mod3, video.modulation[0], prefix);
+                v_def_proj = {};
+                v_def_res = {};
+            } else {
+                input = video.qkv.is_mxfp8()
+                    ? video.qkv.forward_rms(visual, video.modulation[0], prefix)
+                    : video.qkv.forward(kernels::rms(visual, video.modulation[0], prefix));
+            }
             kernels::refiner_qkv(input, video.qnorm, video.knorm, query, key, value, 0, video_rope);
         }
         {
-            const auto input = audio.qkv.forward(kernels::rms(sound, audio.modulation[0]));
+            Tensor input;
+            if (a_def_proj.data() && prev_a_mod3 && audio.qkv.is_mxfp8()) {
+                std::tie(sound, input) = audio.qkv.forward_rms_residual(
+                    a_def_proj, a_def_res, *prev_a_mod3, audio.modulation[0], 0);
+                a_def_proj = {};
+                a_def_res = {};
+            } else {
+                input = audio.qkv.is_mxfp8()
+                    ? audio.qkv.forward_rms(sound, audio.modulation[0], 0)
+                    : audio.qkv.forward(kernels::rms(sound, audio.modulation[0]));
+            }
             kernels::refiner_qkv(input, audio.qnorm, audio.knorm, query, key, value, tokens, audio_rope);
         }
-        auto attention = h3::cuda::flash_attention_rect_bf16_output(query, key, value);
-        visual = video.forward_mlp(visual, attention.slice_first_dim(0, tokens), prefix);
-        if (update_audio) sound = audio.forward_mlp(sound, attention.slice_first_dim(tokens, sound.size(0)), 0);
+        Tensor attention;
+        if (refiner_sage_mode() >= 1) {
+            attention = h3::cuda::sage_attention_rect_bf16_output(query, key, value);
+        } else {
+#ifdef LOCRAFT_VIDU_USE_ATEN
+            attention = backbone_aten::cudnn_attend(query, key, value);
+#else
+            attention = h3::cuda::flash_attention_rect_bf16_output(query, key, value);
+#endif
+        }
+        if (defer_next && video.fc1.is_mxfp8() && tokens <= 4096) {
+            video.forward_mlp(visual, attention.slice_first_dim(0, tokens), prefix, &v_def_proj, &v_def_res);
+        } else {
+            visual = video.forward_mlp(visual, attention.slice_first_dim(0, tokens), prefix);
+        }
+        if (update_audio) {
+            if (defer_next && audio.fc1.is_mxfp8() && sound.size(0) <= 4096) {
+                audio.forward_mlp(sound, attention.slice_first_dim(tokens, sound.size(0)), 0, &a_def_proj, &a_def_res);
+            } else {
+                sound = audio.forward_mlp(sound, attention.slice_first_dim(tokens, sound.size(0)), 0);
+            }
+        }
     }
 };
 }
@@ -178,7 +244,7 @@ struct AvatarRefiner::Impl {
     Tensor previous_lr, dac_tail;
     int64_t next_start = 0;
 
-    Impl(h3::SafetensorsLoader& checkpoint, const nlohmann::json& config)
+    Impl(h3::SafetensorsLoader& checkpoint, const nlohmann::json& config, ProjectionCache cache)
         : channels(config.at("video_channels")), dac_channels(config.at("dac_channels")),
           heads(config.at("num_attention_heads")),
           inverse_interpolation(1.0 / config.at("rope_interpolate_factor").get<double>()),
@@ -191,11 +257,11 @@ struct AvatarRefiner::Impl {
         const auto depth = config.at("num_layers").get<int>();
         blocks.reserve(depth);
         for (int index = 0; index < depth; ++index)
-            blocks.emplace_back(checkpoint, index, embedding, heads * 128, config.at("ffn_hidden_size"));
+            blocks.emplace_back(checkpoint, index, embedding, heads * 128, config.at("ffn_hidden_size"), cache);
     }
 };
 
-AvatarRefiner::AvatarRefiner(const std::filesystem::path& checkpoint_path) {
+AvatarRefiner::AvatarRefiner(const std::filesystem::path& checkpoint_path, ProjectionCache cache) {
     auto config_path = checkpoint_path;
     std::ifstream file(config_path.replace_extension(".json"));
     const auto config = nlohmann::json::parse(file);
@@ -207,7 +273,7 @@ AvatarRefiner::AvatarRefiner(const std::filesystem::path& checkpoint_path) {
     h3::SafetensorsLoader checkpoint;
     if (!checkpoint.load(checkpoint_path.string())) throw std::runtime_error("Cannot load Vidu Refiner checkpoint");
     checkpoint.enable_mmap_cuda();
-    impl_ = std::make_unique<Impl>(checkpoint, config);
+    impl_ = std::make_unique<Impl>(checkpoint, config, cache);
 }
 
 AvatarRefiner::~AvatarRefiner() = default;
@@ -229,9 +295,15 @@ Tensor AvatarRefiner::velocity(const Tensor& state, const Tensor& audio) const {
     const int height = state.size(3), width = state.size(4);
     const auto video_rope = kernels::refiner_rope(visual.size(0), height, width, 1.f);
     const auto audio_rope = kernels::refiner_rope(sound.size(0), 0, 0, impl_->inverse_interpolation);
-    for (size_t index = 0; index < impl_->blocks.size(); ++index)
+    Tensor v_def_proj, v_def_res, a_def_proj, a_def_res;
+    for (size_t index = 0; index < impl_->blocks.size(); ++index) {
+        const bool has_next = (index + 1 < impl_->blocks.size());
+        const Tensor* prev_v_mod3 = index > 0 ? &impl_->blocks[index - 1].video.modulation[3] : nullptr;
+        const Tensor* prev_a_mod3 = index > 0 ? &impl_->blocks[index - 1].audio.modulation[3] : nullptr;
         impl_->blocks[index].forward(visual, sound, query, key, value, height * width, video_rope, audio_rope,
-                                     index + 1 < impl_->blocks.size());
+                                     has_next, v_def_proj, v_def_res, prev_v_mod3,
+                                     a_def_proj, a_def_res, prev_a_mod3, has_next);
+    }
     return kernels::latent(impl_->output.forward(kernels::rms(visual, impl_->final_scale, height * width)), state.shape());
 }
 

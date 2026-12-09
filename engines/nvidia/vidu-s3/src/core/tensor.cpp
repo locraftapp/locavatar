@@ -32,20 +32,22 @@ thread_local CudaWeightSet* weight_set = nullptr;
 size_t cuda_cache_bytes = 0;
 size_t cuda_cache_limit_override = 0;
 size_t cuda_cache_limit() { return cuda_cache_limit_override; }
-void* acquire_cuda_block(size_t bytes) {
+std::pair<void*, size_t> acquire_cuda_block(size_t bytes) {
     const size_t limit = cuda_cache_limit();
-    if (limit == 0) return nullptr;
+    if (limit == 0) return {nullptr, 0};
     std::lock_guard<std::mutex> lock(cuda_cache_mutex);
     size_t best = cuda_cache.size();
+    const size_t max_bytes = bytes <= (limit / 2) ? bytes * 2 : limit;
     for (size_t i = 0; i < cuda_cache.size(); ++i) {
-        if (cuda_cache[i].bytes >= bytes &&
+        if (cuda_cache[i].bytes >= bytes && cuda_cache[i].bytes <= max_bytes &&
             (best == cuda_cache.size() || cuda_cache[i].bytes < cuda_cache[best].bytes)) best = i;
     }
-    if (best == cuda_cache.size()) return nullptr;
+    if (best == cuda_cache.size()) return {nullptr, 0};
     void* ptr = cuda_cache[best].ptr;
-    cuda_cache_bytes -= cuda_cache[best].bytes;
+    const size_t block_bytes = cuda_cache[best].bytes;
+    cuda_cache_bytes -= block_bytes;
     cuda_cache.erase(cuda_cache.begin() + static_cast<std::ptrdiff_t>(best));
-    return ptr;
+    return {ptr, block_bytes};
 }
 void release_cuda_block(void* ptr, size_t bytes) {
     if (ptr == nullptr) return;
@@ -258,8 +260,9 @@ void Tensor::allocate_memory() {
             weight_set->track(data_, bytes);
             return;
         }
-        void* ptr = acquire_cuda_block(bytes);
+        auto [ptr, alloc_bytes] = acquire_cuda_block(bytes);
         if (ptr == nullptr) {
+            alloc_bytes = bytes;
             // Stream ordered allocation avoids the device-wide synchronization
             // hidden in cudaFree. H3 launches work on the legacy default
             // stream, so the matching async free is ordered with every kernel
@@ -273,7 +276,7 @@ void Tensor::allocate_memory() {
                     " shape=[" + shape + "]: " + cudaGetErrorString(err));
             }
         }
-        data_ = std::shared_ptr<void>(ptr, [bytes](void* p) { release_cuda_block(p, bytes); });
+        data_ = std::shared_ptr<void>(ptr, [alloc_bytes](void* p) { release_cuda_block(p, alloc_bytes); });
     } else if (pinned_host_) {
         void* ptr = nullptr;
         cudaError_t err = cudaHostAlloc(&ptr, bytes, cudaHostAllocPortable);

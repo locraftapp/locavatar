@@ -38,7 +38,43 @@ Generated replies spent 3.1–3.9 s in the worker's first window. Later windows 
 
 ## RTX 5090
 
-Measure on a machine set up with the [RTX 5090 build profile](LINUX_NVIDIA.md). Hardware measurements are pending. Capture the CUDA toolkit, driver, LibTorch and cuDNN versions with each result. Use the same checkpoint bundle, precision settings, sample files, seed, and FFmpeg binary for both engines. Run the applications serially on an otherwise idle GPU. Save the JSON for each output and record at least three runs per size to report a median.
+Measure on a machine set up with the [RTX 5090 build profile](LINUX_NVIDIA.md). Capture the CUDA toolkit, driver, LibTorch and cuDNN versions with each result. Use the same checkpoint bundle, precision settings, sample files, seed, and FFmpeg binary for both engines. Run the applications serially on an otherwise idle GPU. Save the JSON for each output and record at least three runs per size to report a median.
+
+The rows below are from driver 595.84, LibTorch 2.8.0 `cu128`, cuDNN 9.10.2, `sm_120` Release build, with the INT4 Avatar Mini bundle. The output is 768×1280 from a 384×640 base with NanoVSR 2×, 120 frames at 24 fps.
+
+| Configuration | Warm | Throughput | Reproducible |
+| --- | ---: | ---: | --- |
+| Baseline, BF16 projection cache | 6.99 s | 17.17 fps | byte-identical |
+| MXFP8 caches, SageAttention, fused kernels | 2.95 s | 40.66 fps | SSIM to 5 decimals |
+| The same with `VIDU_FAST_CUDNN=1` | 2.85 s | 42.19 fps | no |
+
+The optimized row is 2.37× the baseline and 1.69× real time. It spends 33.4% of warm time in the Refiner, 31.1% in the backbone, 16.5% in NanoVSR and 10.2% in LightVAE decode. The Refiner and backbone are dominated by kernel launch overhead rather than arithmetic, so further gains there want graph capture rather than more kernel fusion.
+
+`VIDU_FAST_CUDNN` enables cuDNN benchmark mode and TF32 for cuDNN and cuBLAS. Benchmark mode selects convolution algorithms by timing them at run time, so the same seed stops producing the same video: three runs of one configuration spread 0.874 to 0.881 SSIM against the reference. That spread is wider than the difference between successive optimization steps, which makes it unusable for quality comparison. It is off by default and costs 3.7% throughput. TF32 on its own does not measurably affect output.
+
+Set `project`, `build` and `models` as in [Linux setup](LINUX_NVIDIA.md), then reproduce the optimized row with:
+
+```bash
+"$build/bin/vidu_generate" \
+  --model-root "$models" --avatar-size 384 640 \
+  --image "$project/assets/demo/avatar_example_image.png" \
+  --audio "$project/assets/demo/avatar_example_audio.wav" \
+  --prompt-file "$project/assets/demo/avatar_example_prompt.json" \
+  --duration 5 --exact-duration --seed 42 --cpu-threads 12 --benchmark \
+  --cache-backbone-mxfp8 --cache-refiner-mxfp8 --cache-text-bf16 --sage-attention all \
+  --nanovsr "$models/upscale_models/nanovsr_644k_x4.safetensors" --upscale 2 \
+  --output "$run/384x640_2x.mp4"
+```
+
+For the baseline row, swap the two MXFP8 flags for `--cache-backbone-bf16`, keep `--cache-text-bf16`, and drop `--sage-attention`. Read `warm_generation_fps` from the emitted JSON, and compare frames with `ffmpeg -i candidate.mp4 -i reference.mp4 -lavfi ssim -f null -`.
+
+### Reading SSIM on an autoregressive pipeline
+
+Whole-clip SSIM against a reference video measures trajectory divergence here, not image quality. The pipeline feeds each window's output back into the next window, so a last-bit arithmetic difference compounds across the ten steps. The optimized configuration scores 0.9895 on frame 1, decays to 0.965 by frame 8, and settles into a 0.83–0.93 band. Side-by-side frames show no blur, blocking or tiling seams, and sharpness matches the reference; what differs is head pose and hair position, which is a different sample rather than a worse one.
+
+Use frame 1 SSIM as the correctness tripwire for kernel changes, where a real arithmetic error shows up before divergence can mask it. A faithful change holds above 0.98 there. Judge delivered quality by perceptual inspection and lip-sync against the driving audio instead, and do not trade throughput to push the whole-clip number back up.
+
+Changing the backbone needs a run in the default math mode as well, not only the `--cache-backbone-mxfp8` path that throughput runs use. The two aligned-math modes take a separate branch through the attention fallback and have broken independently of the MXFP8 path.
 
 ## Repeat the comparison
 

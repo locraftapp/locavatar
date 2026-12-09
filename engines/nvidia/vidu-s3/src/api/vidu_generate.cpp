@@ -3,6 +3,7 @@
 #include "models/nanovsr.h"
 #include "models/vidu_avatar.h"
 
+#include <ATen/Context.h>
 #include <ATen/Parallel.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <atomic>
@@ -44,7 +45,7 @@ struct Options {
     double duration = 1;
     bool exact = false, benchmark = false, inference_only = false, cache_text_bf16 = false;
     bool live_worker = false;
-    int backbone_math = 2;
+    int backbone_math = 2, refiner_cache = 0, sage_attention = -1;
 };
 
 Options options(int argc, char** argv) {
@@ -86,7 +87,17 @@ Options options(int argc, char** argv) {
         else if (key == "--fast-math") args.backbone_math = 0;
         else if (key == "--split-kv") args.backbone_math = 1;
         else if (key == "--cache-backbone-bf16") args.backbone_math = 3;
+        else if (key == "--cache-backbone-mxfp8") args.backbone_math = 4;
         else if (key == "--cache-text-bf16") args.cache_text_bf16 = true;
+        else if (key == "--cache-refiner-bf16") args.refiner_cache = 1;
+        else if (key == "--cache-refiner-mxfp8") args.refiner_cache = 2;
+        else if (key == "--sage-attention") {
+            const auto v = next();
+            if (v == "none" || v == "0") args.sage_attention = 0;
+            else if (v == "refiner" || v == "1") args.sage_attention = 1;
+            else if (v == "all" || v == "2") args.sage_attention = 2;
+            else throw std::invalid_argument("Unsupported --sage-attention value: " + v);
+        }
         else if ((key == "--task" && next() == "avatar") || (key == "--variant" && next() == "mini") ||
                  ((key == "--text-device" || key == "--dac-device") && next() == "cuda")) continue;
         else throw std::invalid_argument("Unknown or unsupported option " + key);
@@ -478,7 +489,9 @@ Refinement open_refinement(const Options& args, const vidu::AvatarMiniBundle& bu
     return {
         timing.model("video_vae", "load", [&] { return handle(vidu_video_vae_open(bundle.component("video_vae").c_str(), false), vidu_video_vae_close); }),
         timing.model("lightvae", "load", [&] { return handle(vidu_video_vae_open(bundle.component("lightvae").c_str(), true), vidu_video_vae_close); }),
-        timing.model("refiner", "load", [&] { return handle(vidu_refiner_open(args.root.c_str()), vidu_refiner_close, true); })
+        timing.model("refiner", "load", [&] {
+            return handle(vidu_refiner_open_with_cache(args.root.c_str(), args.refiner_cache), vidu_refiner_close, true);
+        })
     };
 }
 
@@ -678,14 +691,26 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--help") {
             std::cout << "vidu_generate --model-root DIR --image IMAGE --audio AUDIO --prompt TEXT [--prompt-file FILE instead] "
                          "--avatar-size WIDTH HEIGHT --duration SECONDS --output FILE.mp4 "
-                         "[--exact-duration] [--benchmark] [--inference-only] [--cache-backbone-bf16] [--cache-text-bf16] "
+                         "[--exact-duration] [--benchmark] [--inference-only] [--cache-backbone-bf16|--cache-backbone-mxfp8] [--cache-text-bf16] [--cache-refiner-bf16|--cache-refiner-mxfp8] "
                          "[--nanovsr WEIGHTS.safetensors --upscale 2|4]\n"
                          "vidu_generate --live-worker --model-root DIR --image IMAGE --avatar-size WIDTH HEIGHT "
                          "--nanovsr WEIGHTS.safetensors --upscale 2 --output SCRATCH_DIR\n";
             return 0;
         }
         auto args = options(argc, argv);
+        if (args.sage_attention >= 0) {
+            const std::string val = std::to_string(args.sage_attention);
+            setenv("VIDU_SAGE_ATTN", val.c_str(), 1);
+        } else if (const char* env_sage = std::getenv("VIDU_SAGE_ATTN")) {
+            args.sage_attention = std::atoi(env_sage);
+        } else {
+            args.sage_attention = 0;
+        }
         c10::InferenceMode inference;
+        const bool fast_cudnn = std::getenv("VIDU_FAST_CUDNN") != nullptr;
+        at::globalContext().setBenchmarkCuDNN(fast_cudnn);
+        at::globalContext().setAllowTF32CuDNN(fast_cudnn);
+        at::globalContext().setAllowTF32CuBLAS(fast_cudnn);
         at::set_num_threads(args.threads);
         at::set_num_interop_threads(1);
         if (args.live_worker) return live_worker(std::move(args));
@@ -714,19 +739,14 @@ int main(int argc, char** argv) {
             c10::cuda::CUDACachingAllocator::emptyCache();
             auto model = timing.model("nanovsr", "load", [&] { return std::make_unique<vidu::NanoVsr>(args.nanovsr); });
             frames = timing.stage("nanovsr", [&] { return timing.model("nanovsr", "infer", [&] {
-                auto output = at::empty({frames.size(0), 3, frames.size(2) * args.sr_scale, frames.size(3) * args.sr_scale}, gpu());
-                int64_t start = 0;
-                for (const auto& window : frames.split(15)) {
-                    output.narrow(0, start, window.size(0)).copy_(model->upscale(window, args.sr_scale));
-                    start += window.size(0);
-                }
-                return output;
+                return model->upscale_windows(frames, args.sr_scale, 15);
             }); });
         }
         json report{{"status", "passed"}, {"backend", "locavatar-vidu-native"}, {"seed", args.seed},
                     {"base_size", {args.width, args.height}}, {"backbone_size", {args.width / 2, args.height / 2}},
                     {"output_size", {frames.size(3), frames.size(2)}}, {"frames", frames.size(0)}, {"fps", fps},
                     {"backbone_math", args.backbone_math}, {"cache_text_bf16", args.cache_text_bf16},
+                    {"refiner_cache", args.refiner_cache}, {"sage_attention", args.sage_attention},
                     {"model_timings", timing.cold}, {"stages", timing.stages},
                     {"prompt_changes", generated.prompts}, {"reference_changes", generated.references}};
         if (args.benchmark) {

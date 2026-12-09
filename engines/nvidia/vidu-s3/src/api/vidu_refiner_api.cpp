@@ -63,18 +63,35 @@ void vidu_dac_close(void* model) {
     delete static_cast<vidu::AvatarDacEncoder*>(model);
 }
 
-void* vidu_refiner_open(const char* model_root) {
+void trim_pool() {
+    int device = 0;
+    cudaMemPool_t pool = nullptr;
+    if (cudaGetDevice(&device) == cudaSuccess && cudaDeviceGetDefaultMemPool(&pool, device) == cudaSuccess) {
+        cudaMemPoolTrimTo(pool, 0);
+    }
+}
+
+void* vidu_refiner_open_with_cache(const char* model_root, int cache) {
     try {
         if (!model_root || !*model_root) throw std::invalid_argument("Missing Vidu model root");
         h3::configure_cuda_memory_pool(size_t{1024} << 20);
+        h3::configure_cuda_tensor_cache(size_t{512} << 20);
         const vidu::AvatarMiniBundle bundle(model_root);
-        auto model = std::make_unique<vidu::AvatarRefiner>(bundle.component("refiner"));
+        if (cache < 0 || cache > 2) throw std::invalid_argument("Invalid Vidu Refiner projection cache");
+        auto model = std::make_unique<vidu::AvatarRefiner>(bundle.component("refiner"),
+                                                          static_cast<vidu::ProjectionCache>(cache));
         check(cudaStreamSynchronize(nullptr));
+        h3::release_cuda_tensor_cache();
+        trim_pool();
         return model.release();
     } catch (const std::exception& error) {
         last_error = error.what();
         return nullptr;
     }
+}
+
+void* vidu_refiner_open(const char* model_root) {
+    return vidu_refiner_open_with_cache(model_root, 0);
 }
 
 int vidu_refiner_velocity(void* model, const void* state, const void* audio, void* output,
@@ -139,16 +156,23 @@ void vidu_refiner_reset(void* model) {
 
 void vidu_refiner_close(void* model) {
     delete static_cast<vidu::AvatarRefiner*>(model);
+    h3::release_cuda_tensor_cache();
 }
 
 void* vidu_backbone_open_with_attention(const char* model_root, int backend) {
     try {
         if (!model_root || !*model_root) throw std::invalid_argument("Missing Vidu model root");
         h3::configure_cuda_memory_pool(size_t{1024} << 20);
+        h3::configure_cuda_tensor_cache(size_t{512} << 20);
         const vidu::AvatarMiniBundle bundle(model_root);
-        if (backend < 0 || backend > 3) throw std::invalid_argument("Invalid Vidu backbone backend");
-        auto model = std::make_unique<vidu::AvatarBackbone>(bundle.component("backbone"), backend == 1, backend >= 2, backend == 3);
+        if (backend < 0 || backend > 4) throw std::invalid_argument("Invalid Vidu backbone backend");
+        auto model = std::make_unique<vidu::AvatarBackbone>(bundle.component("backbone"), backend == 1 || backend == 4,
+                                                            backend == 2 || backend == 3,
+                                                            backend >= 3 ? static_cast<vidu::ProjectionCache>(backend - 2)
+                                                                         : vidu::ProjectionCache::packed);
         check(cudaStreamSynchronize(nullptr));
+        h3::release_cuda_tensor_cache();
+        trim_pool();
         return model.release();
     } catch (const std::exception& error) {
         last_error = error.what();
@@ -195,5 +219,6 @@ void vidu_backbone_reset(void* model) {
 
 void vidu_backbone_close(void* model) {
     delete static_cast<vidu::AvatarBackbone*>(model);
+    h3::release_cuda_tensor_cache();
 }
 }
