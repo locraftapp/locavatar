@@ -66,7 +66,11 @@ for model in vosk-model-small-cn-0.22 vosk-model-small-en-us-0.15; do
   unzip -q "$speech/$model.zip" -d "$speech"
 done
 "$venv/bin/python" -m piper.download_voices zh_CN-huayan-medium en_US-lessac-medium --download-dir "$speech"
+curl -fL https://raw.githubusercontent.com/snakers4/silero-vad/v5.1.2/src/silero_vad/data/silero_vad.onnx \
+  -o "$speech/silero_vad.onnx"
 ```
+
+The MIT-licensed [Silero VAD](https://github.com/snakers4/silero-vad) model detects speech and ends a turn after 0.4 seconds of silence. Without `silero_vad.onnx` the bridge logs a warning, falls back to an energy threshold and waits 0.55 seconds.
 
 Start the bridge after the CLI exits so the persistent worker has the GPU to itself.
 
@@ -79,6 +83,8 @@ Start the bridge after the CLI exits so the persistent worker has the GPU to its
 
 Open `http://localhost:8894` on the host. Wait for warmup, choose a language, click **开始对话**, and grant the microphone permission. Lola introduces herself after connecting. Ask “现在几点？” to exercise on-demand synthesis and video generation. The server can host one active conversation. `--language zh` or `--language en` reduces warmup to one language.
 
+Warmup renders a crossfaded idle loop from three seeds, the introduction, common replies and short acknowledgements such as “嗯，我想想。”. Common replies play immediately. When a reply has to be generated, the acknowledgement plays at once and covers part of the wait. Clip boundaries crossfade over five frames. A new utterance cancels an outdated render at the worker's next half-second chunk. The worker accepts `{"cancel": id}` on stdin for this.
+
 A remote browser needs HTTPS for microphone access. Set `--allowed-origin` to the public HTTPS origin and forward WebSocket upgrades at `/api/avatar-live/stream`. The direct local path uses WebRTC. The HTTPS reverse-proxy path carries microphone PCM and fragmented media over the WebSocket. Put authentication on that proxy if exposing the demo to untrusted clients.
 
-The **实时 LLM 接口** form accepts a Chat Completions URL, model ID, and optional key. **测试接口** sends a short test prompt. Public providers use HTTPS. Use `--allowed-llm-origin` to allow a specific trusted private endpoint. When configured, the provider receives the transcript and recent dialogue turns.
+The **实时 LLM 接口** form accepts a Chat Completions URL, model ID, and optional key. **测试接口** sends a short test prompt. Public providers use HTTPS. Use `--allowed-llm-origin` to allow a specific trusted private endpoint. When configured, the provider receives the transcript and recent dialogue turns. The bridge streams the response and stops at the first complete sentence. It sends the request during the trailing pause before the endpoint, and reuses that answer when the final transcript matches.
