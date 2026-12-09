@@ -18,6 +18,7 @@ type Event = {
   reusing_speculation?: boolean;
   speech_ms?: number; tts_ms?: number; vidu_ms?: number;
   cached?: boolean; first_window_ms?: number; buffered_frames?: number; total_frames?: number; underrun_frames?: number;
+  react_wait_ms?: number;
 };
 type Connection = { microphone: MediaStream; proxy: boolean; close: () => void };
 type ReplyTiming = {
@@ -26,7 +27,7 @@ type ReplyTiming = {
 };
 type StageTimes = {
   speech?: number; dialogue?: number; tts?: number; vidu?: number; firstWindow?: number;
-  bufferedFrames?: number; totalFrames?: number; heldFrames?: number; cached?: boolean;
+  bufferedFrames?: number; totalFrames?: number; heldFrames?: number; cached?: boolean; react?: number;
 };
 const emptyDialogue: DialogueConfig = { endpoint: '', model: '', api_key: '' };
 
@@ -34,7 +35,7 @@ const stageLabels: Record<string, string> = {
   loading: '正在加载模型', generating_idle: '正在生成待机动作', generating_intro: '正在生成自我介绍',
   generating_quick_replies: '正在预生成常用回复',
   ready: '等待开始对话', connecting: '正在连接', intro: '洛洛正在介绍自己', idle: '等你开口',
-  listening: '正在听', endpoint: '正在生成回复', speaking: '洛洛正在说', error: '连接或生成失败',
+  listening: '正在听', endpoint: '正在生成回复', reacting: '洛洛正在想', speaking: '洛洛正在说', error: '连接或生成失败',
   unrecognized: '没听清，请再说一次',
 };
 
@@ -225,15 +226,15 @@ function AvatarLive() {
     if (event.before_endpoint) setGeneratedEarly(true);
     const { speech_ms: speech, dialogue_ms: dialogue, tts_ms: tts, vidu_ms: vidu,
       first_window_ms: firstWindow, buffered_frames: bufferedFrames, total_frames: totalFrames,
-      underrun_frames: heldFrames, cached } = event;
+      underrun_frames: heldFrames, cached, react_wait_ms: react } = event;
     if (speech !== undefined || dialogue !== undefined || tts !== undefined || vidu !== undefined ||
-      firstWindow !== undefined || bufferedFrames !== undefined) {
+      firstWindow !== undefined || bufferedFrames !== undefined || react !== undefined) {
       setStageTimes(current => ({ ...current,
         ...(speech !== undefined && { speech }), ...(dialogue !== undefined && { dialogue }),
         ...(tts !== undefined && { tts }), ...(vidu !== undefined && { vidu }),
         ...(firstWindow !== undefined && { firstWindow }), ...(bufferedFrames !== undefined && { bufferedFrames }),
         ...(totalFrames !== undefined && { totalFrames }), ...(heldFrames !== undefined && { heldFrames }),
-        ...(cached !== undefined && { cached }),
+        ...(cached !== undefined && { cached }), ...(react !== undefined && { react }),
       }));
     }
     if (event.stage === 'endpoint' && event.turn !== undefined && event.endpoint_detection_ms !== undefined) {
@@ -245,7 +246,7 @@ function AvatarLive() {
         setEarly(false);
         setGeneratedEarly(false);
         setStageTimes({ speech: event.speech_ms });
-      }
+      } else if (event.reusing_speculation) setEarly(true);
     }
     if (event.stage === 'speaking') {
       const replyMediaTime = connection.current?.proxy ? event.reply_media_time : undefined;
@@ -338,11 +339,11 @@ function AvatarLive() {
     }
   }
 
-  const visualStage = stage === 'endpoint' && playout !== 'waiting' ? 'speaking' : stage;
+  const visualStage = (stage === 'endpoint' || stage === 'reacting') && playout !== 'waiting' ? 'speaking' : stage;
   const label = stageLabels[visualStage || status?.phase || ''] || '等待本地 WebRTC 服务';
   const canConnect = status?.phase === 'ready' && !status.busy && !connecting && !connected && (!hasDialogue || dialogueComplete);
   const micLabel = !connected ? '尚未连接麦克风' : muted ? '麦克风已静音' : micReceiving ? '可以开口说话' : '正在等待麦克风音频';
-  const replyLabel = stage === 'endpoint' ? '正在生成回复' : stage === 'listening' ? '等你说完' : stage === 'intro' ? '正在自我介绍' : '说一句开始对话';
+  const replyLabel = stage === 'endpoint' || stage === 'reacting' ? '正在生成回复' : stage === 'listening' ? '等你说完' : stage === 'intro' ? '正在自我介绍' : '说一句开始对话';
 
   return <main className="live-shell">
     <header className="live-header"><strong>LocAvatar</strong><span className="header-divider" /><span>语音互动</span></header>
@@ -392,9 +393,10 @@ function AvatarLive() {
           <div><span>洛洛</span><p>{reply || replyLabel}</p></div>
         </div>
         <dl className="live-metrics">
-          <div><dt>说话时已开始生成</dt><dd>{early ? '是' : '—'}</dd></div>
+          <div><dt>说话时已开始准备回复</dt><dd>{early ? '是' : '—'}</dd></div>
           <div><dt>说完前收到首窗</dt><dd>{generatedEarly ? '是' : '—'}</dd></div>
           <div><dt>{playout === 'server' ? '说完 → 服务端开始播出' : '说完 → 洛洛开始回复'}</dt><dd>{seconds(delay)}{delay !== null && playout === 'waiting' ? ' · 等待中' : ''}</dd></div>
+          <div><dt>说完 → 首个反应</dt><dd>{seconds(stageTimes.react)}</dd></div>
           <div><dt>语音结束检测</dt><dd>{seconds(timing?.endpointMs)}</dd></div>
           <div><dt>用户语音时长</dt><dd>{seconds(stageTimes.speech)}</dd></div>
           <div><dt>文本回复耗时</dt><dd>{seconds(stageTimes.dialogue)}</dd></div>

@@ -6,13 +6,18 @@
 #include <ATen/Context.h>
 #include <ATen/Parallel.h>
 #include <c10/cuda/CUDACachingAllocator.h>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
+#include <deque>
 #include <functional>
 #include <iostream>
+#include <mutex>
 #include <optional>
 #include <openssl/sha.h>
+#include <thread>
 
 namespace {
 namespace fs = std::filesystem;
@@ -416,7 +421,7 @@ struct BackboneOutput { std::vector<Tensor> latents; json prompts, references; }
 
 BackboneOutput backbone(const Options& args, const Anchors& anchors, const Tensor& audio, const std::vector<Caption>& sequence,
                         const std::vector<Tensor>& captions, const std::vector<Reference>& images, Timing& timing,
-                        const Model* resident = nullptr) {
+                        const Model* resident = nullptr, const std::function<void()>& poll = {}) {
     auto loaded = resident ? Model(nullptr, vidu_backbone_close) : timing.model("backbone", "load", [&] {
         return handle(vidu_backbone_open_with_attention(args.root.c_str(), args.backbone_math), vidu_backbone_close, true);
     });
@@ -430,6 +435,7 @@ BackboneOutput backbone(const Options& args, const Anchors& anchors, const Tenso
         std::vector<const void*> pointers;
         std::vector<int> grids;
         for (int index = 0; index <= int(args.duration * 2); ++index) {
+            if (poll) poll();
             const bool prefill = index == 0;
             const auto timestamp = std::max(0, index - 1) / 2.0;
             const auto segment = active_caption(sequence, timestamp);
@@ -570,11 +576,45 @@ int live_worker(Options args) {
     auto upscaler = vidu::NanoVsr(args.nanovsr);
     backbone_weights.prefetch(device);
     live_message({{"event", "ready"}, {"width", args.width * 2}, {"height", args.height * 2}, {"fps", fps}});
-    for (std::string line; std::getline(std::cin, line);) {
+    // Requests are read on a separate thread so that {"cancel": id} can stop the active request between 0.5 s chunks.
+    struct Cancelled {};
+    std::mutex input_mutex;
+    std::condition_variable input_ready;
+    std::deque<std::string> lines;
+    bool input_closed = false;
+    std::atomic<int64_t> cancelled_id{-1};
+    std::thread([&] {
+        for (std::string line; std::getline(std::cin, line);) {
+            const auto message = json::parse(line, nullptr, false);
+            if (message.is_object() && message.contains("cancel") && message["cancel"].is_number_integer()) {
+                cancelled_id = message["cancel"].get<int64_t>();
+                continue;
+            }
+            std::lock_guard lock(input_mutex);
+            lines.push_back(std::move(line));
+            input_ready.notify_one();
+        }
+        std::lock_guard lock(input_mutex);
+        input_closed = true;
+        input_ready.notify_one();
+    }).detach();
+    while (true) {
+        std::string line;
+        {
+            std::unique_lock lock(input_mutex);
+            input_ready.wait(lock, [&] { return input_closed || !lines.empty(); });
+            if (lines.empty()) break;
+            line = std::move(lines.front());
+            lines.pop_front();
+        }
+        bool refining = false;
+        int64_t sent = 0;
         try {
             const auto request = json::parse(line);
             args.duration = request.at("duration").get<double>();
             args.seed = request.value("seed", int64_t(42));
+            const auto id = request.value("id", int64_t(-1));
+            const auto poll = [&] { if (id >= 0 && cancelled_id.load() == id) throw Cancelled{}; };
             if (!std::isfinite(args.duration) || args.duration < 1 || args.duration > 12 || args.duration * 2 != std::round(args.duration * 2))
                 throw std::invalid_argument("Live duration must be 1–12 seconds in half-second steps");
             const auto start = Clock::now();
@@ -584,17 +624,19 @@ int live_worker(Options args) {
             Timing timing{.benchmark = false};
             auto [codes, audio] = encode_audio(bundle, waveform, timing, &dac, &speech);
             const int style = quiet ? 1 : 0;
-            auto generated = backbone(args, anchors, audio, {styles[style]}, {text[style]}, {}, timing, &denoiser);
+            auto generated = backbone(args, anchors, audio, {styles[style]}, {text[style]}, {}, timing, &denoiser, poll);
             vidu_backbone_reset(denoiser.get());
+            poll();
             const auto transfer_start = Clock::now();
+            refining = true;
             backbone_weights.prefetch(cudaCpuDeviceId);
             c10::cuda::CUDACachingAllocator::emptyCache();
             refiner_weights.prefetch(device);
             const auto transfer_seconds = seconds(transfer_start);
             Tensor sync_audio = at::cat({at::zeros({1, 2, frame_samples}), waveform}, 2).transpose(1, 2).contiguous();
-            int64_t sent = 0;
             double first_window_seconds = 0;
             refine(args, bundle, anchors, generated.latents, codes, timing, &refinement, [&](const Tensor& decoded) {
+                poll();
                 const auto count = std::min<int64_t>(decoded.size(0), samples / frame_samples - sent);
                 if (!count) return;
                 const auto frames = upscaler.upscale(decoded.narrow(0, 0, count), 2);
@@ -619,9 +661,25 @@ int live_worker(Options args) {
             refiner_weights.prefetch(cudaCpuDeviceId);
             backbone_weights.prefetch(device);
             trace({{"stage_complete", "preload_next_backbone"}, {"seconds", seconds(preload_start)}});
+        } catch (const Cancelled&) {
+            live_message({{"event", "cancelled"}, {"frames", sent}});
+            const auto restore_start = Clock::now();
+            if (refining) {
+                vidu_refiner_reset(refinement.model.get());
+                vidu_video_vae_reset(refinement.decoder.get());
+                refiner_weights.prefetch(cudaCpuDeviceId);
+                c10::cuda::CUDACachingAllocator::emptyCache();
+                backbone_weights.prefetch(device);
+            } else {
+                vidu_backbone_reset(denoiser.get());
+                c10::cuda::CUDACachingAllocator::emptyCache();
+            }
+            trace({{"stage_complete", "cancel_restore"}, {"seconds", seconds(restore_start)}, {"refining", refining}});
         } catch (const std::exception& error) {
             live_message({{"event", "error"}, {"message", error.what()}});
-            return 1;
+            // The detached reader thread borrows this frame, so leave without unwinding it.
+            std::cout.flush();
+            std::_Exit(1);
         }
     }
     return 0;

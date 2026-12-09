@@ -12,8 +12,40 @@ from aiohttp.helpers import is_ip_address
 from yarl import URL
 
 
+RESPONSE_LIMIT = 65536
+# A finished sentence of at least four characters: CJK or !/? terminators, or a period once the next token shows it isn't a decimal point.
+SENTENCE = re.compile(r"\S.{3,}?(?:[。！？!?]|\.(?=\s))")
+
+
 class DialogueError(Exception):
     pass
+
+
+async def first_sentence(content):
+    """Read a streamed Chat Completions response only until its first complete sentence."""
+    received, parts, finish = 0, [], None
+    async for line in content:
+        received += len(line)
+        if received > RESPONSE_LIMIT:
+            raise DialogueError("LLM 响应超过 64 KiB。")
+        line = line.strip()
+        if not line.startswith(b"data:"):
+            continue
+        data = line[5:].strip()
+        if data == b"[DONE]":
+            break
+        chunk = json.loads(data)
+        if not chunk.get("choices"):
+            continue
+        choice = chunk["choices"][0]
+        delta = choice.get("delta") or {}
+        if isinstance(delta.get("content"), str):
+            parts.append(delta["content"])
+        finish = choice.get("finish_reason") or finish
+        sentence = SENTENCE.match(" ".join("".join(parts).split()))
+        if sentence:
+            return sentence[0], "stop"
+    return "".join(parts), finish
 
 
 def public_address(host):
@@ -78,7 +110,7 @@ class DialogueConfig:
 
     async def complete(self, messages, max_tokens=40):
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
-        body = {"model": self.model, "messages": messages, "max_tokens": max_tokens, "stream": False}
+        body = {"model": self.model, "messages": messages, "max_tokens": max_tokens, "stream": True}
         resolver = None if self.trusted else PublicResolver()
         try:
             connector = TCPConnector(resolver=resolver, use_dns_cache=False)
@@ -86,16 +118,19 @@ class DialogueConfig:
                 async with client.post(self.url, json=body, headers=headers, allow_redirects=False) as response:
                     if response.status != 200:
                         raise DialogueError(f"LLM 接口返回 HTTP {response.status}。")
-                    try:
-                        await response.content.readexactly(65537)
-                    except asyncio.IncompleteReadError as result:
-                        payload = json.loads(result.partial)
+                    if response.content_type == "text/event-stream":
+                        text, finish = await first_sentence(response.content)
                     else:
-                        raise DialogueError("LLM 响应超过 64 KiB。")
-            choice = payload["choices"][0]
-            text = choice["message"]["content"]
+                        try:
+                            await response.content.readexactly(RESPONSE_LIMIT + 1)
+                        except asyncio.IncompleteReadError as result:
+                            payload = json.loads(result.partial)
+                        else:
+                            raise DialogueError("LLM 响应超过 64 KiB。")
+                        choice = payload["choices"][0]
+                        text, finish = choice["message"]["content"], choice.get("finish_reason")
             answer = " ".join(text.split()).strip(' "“”') if isinstance(text, str) else ""
-            if choice.get("finish_reason") == "length" or len(answer) > 90:
+            if finish == "length" or len(answer) > 90:
                 answer = re.match(r".{0,89}[。！？.!?]", answer[:90])
                 answer = answer[0] if answer else ""
             if not answer:

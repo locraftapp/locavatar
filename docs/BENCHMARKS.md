@@ -25,6 +25,17 @@ Standalone CLI verification used the system FFmpeg and took 94.62 s total with `
 
 In a direct Chromium WebRTC session, Vosk recognized “Who are you?” and the worker generated a 96-frame reply with live audio and video tracks. The first window arrived in 4.31 s and generation took 7.48 s. The interval from the last detected speech to scheduled server playout was 7.16 s. Playback began with 49 frames generated and held zero frames waiting for later windows. These values are from one synthetic microphone fixture and give a reproducible interaction scenario with the bundled portrait.
 
+### Conversation latency
+
+The live bridge was then measured over its WebSocket path with a synthetic microphone that speaks Piper-rendered Mandarin into the session. The interval runs from the last detected speech to scheduled server playout. A reply the warmup already rendered plays from memory. Otherwise a pre-rendered acknowledgement answers first while the reply generates, and playback starts on the first media window rather than waiting for half the reply.
+
+| Reply | First reaction | Reply audio | Frames buffered at start | Held frames |
+| --- | ---: | ---: | ---: | ---: |
+| Pre-rendered | 0.69 s | 0.69 s | 84 of 84 | 0 |
+| Generated | 0.81 s | 4.83 s | 13 of 60 | 0 |
+
+Generated replies spent 3.1–3.9 s in the worker's first window. Later windows arrived every 0.36–0.41 s against a 0.5 s media window, so generation outpaced playback once it began. Interrupting a reply mid-render cancelled it within 1 s and restored the backbone weights in 1.25 s.
+
 ## RTX 5090
 
 Measure on a machine set up with the [RTX 5090 build profile](LINUX_NVIDIA.md). Hardware measurements are pending. Capture the CUDA toolkit, driver, LibTorch and cuDNN versions with each result. Use the same checkpoint bundle, precision settings, sample files, seed, and FFmpeg binary for both engines. Run the applications serially on an otherwise idle GPU. Save the JSON for each output and record at least three runs per size to report a median.
