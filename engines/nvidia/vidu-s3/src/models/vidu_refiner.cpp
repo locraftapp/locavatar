@@ -7,7 +7,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cuda_runtime.h>
@@ -62,6 +64,51 @@ std::vector<int> choose_refiner_devices() {
     std::vector<int> all(count);
     for (int i = 0; i < count; ++i) all[i] = i;
     return all;
+}
+
+// Env-gated per-section timing for the refiner. Sections are delimited on the host clock after
+// synchronising every device the refiner owns, because its blocks are sharded across more than
+// one GPU and CUDA events are bound to the device they were created on. Fully inert unless
+// LOCAVATAR_REFINER_PROFILE is set.
+struct RefProf {
+    static bool on() {
+        static const bool enabled = std::getenv("LOCAVATAR_REFINER_PROFILE") != nullptr;
+        return enabled;
+    }
+    std::chrono::steady_clock::time_point mark = std::chrono::steady_clock::now();
+    std::vector<const char*> names;
+    std::vector<double> ms;
+    void lap(const std::vector<int>& devices, const char* name) {
+        if (!on()) return;
+        int previous = 0;
+        cudaGetDevice(&previous);
+        for (int device : devices) {
+            if (cudaSetDevice(device) != cudaSuccess) continue;
+            cudaDeviceSynchronize();
+        }
+        cudaSetDevice(previous);
+        const auto now = std::chrono::steady_clock::now();
+        names.push_back(name);
+        ms.push_back(std::chrono::duration<double, std::milli>(now - mark).count());
+        mark = now;
+    }
+    void report(const char* tag) {
+        if (!on()) return;
+        double total = 0;
+        for (double value : ms) total += value;
+        for (size_t index = 0; index < names.size(); ++index)
+            std::fprintf(stderr, "[ref-prof] %-6s %-18s %8.2f ms (%4.1f%%)\n", tag, names[index], ms[index],
+                         100.0 * ms[index] / total);
+        std::fprintf(stderr, "[ref-prof] %-6s %-18s %8.2f ms\n", tag, "TOTAL", total);
+        names.clear();
+        ms.clear();
+        mark = std::chrono::steady_clock::now();
+    }
+};
+
+RefProf& ref_prof() {
+    static thread_local RefProf profiler;
+    return profiler;
 }
 
 void copy_rows(Tensor& output, int64_t output_offset, int64_t output_pitch,
@@ -293,6 +340,7 @@ Tensor AvatarRefiner::velocity(const Tensor& state, const Tensor& audio) const {
     check_cuda_ref(cudaSetDevice(home));
     auto visual = impl_->video.forward(kernels::tokens(state));
     auto sound = impl_->audio.forward(kernels::to_bf16(audio));
+    ref_prof().lap({impl_->home_device}, "embed");
     const std::vector<int64_t> dimensions{impl_->heads, visual.size(0) + sound.size(0), 128};
     const int height = state.size(3), width = state.size(4);
     const auto video_rope0 = kernels::refiner_rope(visual.size(0), height, width, 1.f);
@@ -320,6 +368,7 @@ Tensor AvatarRefiner::velocity(const Tensor& state, const Tensor& audio) const {
     }
     query = {}; key = {}; value = {};
     video_rope = {}; audio_rope = {};
+    ref_prof().lap(impl_->devices, "blocks");
     check_cuda_ref(cudaSetDevice(home));
     if (visual.device() != home) visual = visual.to_device(home);
     return kernels::latent(impl_->output.forward(kernels::rms(visual, impl_->final_scale, height * width)), state.shape());
@@ -359,11 +408,13 @@ Tensor AvatarRefiner::infer(const Tensor& video, const Tensor& audio, const Tens
         copy_rows(sound, model.dac_tail.numel(), sound.numel(), audio, 0, audio.numel(), audio.numel(), 1);
     }
     auto state = upscale(window);
+    ref_prof().lap({model.home_device}, "upscale");
     const int64_t hr_pixels = 4 * pixels, state_pitch = (body + 1) * hr_pixels;
     copy_rows(state, 0, state_pitch, reference, 0, hr_pixels, hr_pixels, model.channels);
     for (int64_t offset = 0; offset < body; ++offset)
         kernels::refiner_noise(state, offset + 1, frame_seed(seed, start + first + offset));
     kernels::refiner_euler(state, velocity(state, sound));
+    ref_prof().lap({model.home_device}, "euler");
 
     if (!first) {
         Tensor output({1, model.channels, body, 2 * height, 2 * width}, DataType::FP32, Backend::CUDA);
@@ -377,6 +428,8 @@ Tensor AvatarRefiner::infer(const Tensor& video, const Tensor& audio, const Tens
     model.previous_lr = std::move(next_head);
     model.dac_tail = std::move(next_tail);
     model.next_start = start + frames;
+    ref_prof().lap({model.home_device}, "pack");
+    ref_prof().report("chunk");
     return state;
 }
 
