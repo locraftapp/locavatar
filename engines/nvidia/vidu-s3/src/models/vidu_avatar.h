@@ -117,5 +117,14 @@ Tensor w8a8_swiglu(const Tensor& input, const Tensor& weight, const Tensor& scal
 Tensor frames_to_batch(const Tensor& input);
 Tensor spatial_shuffle_2x(const Tensor& input, int64_t batch, int64_t frames);
 Tensor add_bilinear_2x(const Tensor& input, const Tensor& skip);
+void vae_rms_norm_f16_cl(const void* input, const void* gamma, void* output,
+                         int64_t pixels, int channels, bool apply_silu, void* stream = nullptr);
+void vae_temporal_unpack_f16_cl(const void* input, void* output, int frames, int height, int width,
+                                int depth, void* stream = nullptr);
+void vae_add_upsample_shortcut_f16_cl(const void* input, void* dst, int in_channels, int out_channels,
+                                      int out_frames, int skip_frames, int temporal,
+                                      int in_h, int in_w, void* stream = nullptr);
+void vae_decode_finalize_f16_cl_to_fp32_nchw(const void* input, float* output, int frames, int in_h, int in_w,
+                                             void* stream = nullptr);
 
 } // namespace vidu

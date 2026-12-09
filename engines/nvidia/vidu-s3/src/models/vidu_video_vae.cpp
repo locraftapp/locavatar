@@ -1,4 +1,5 @@
 #include "models/model_loader.h"
+#include "models/vidu_avatar.h"
 #include "models/vidu_conditioning_internal.h"
 #include <ATen/ATen.h>
 #include <ATen/CPUGeneratorImpl.h>
@@ -10,6 +11,7 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -19,7 +21,47 @@
 
 namespace {
 using at::Tensor;
+
+struct VaeProf {
+    static bool on() {
+        static const bool enabled = std::getenv("LOCAVATAR_VAE_PROFILE") != nullptr;
+        return enabled;
+    }
+    static void add(const char* name, double ms) {
+        static std::unordered_map<std::string, double> totals;
+        totals[name] += ms;
+        static const bool enabled = on();
+        if (enabled) std::fprintf(stderr, "[vae-prof] %-22s %8.2f ms (total %8.2f)\n", name, ms, totals[name]);
+    }
+};
+
+struct VaeScope {
+    const char* name;
+    std::chrono::steady_clock::time_point start;
+    explicit VaeScope(const char* n) : name(n) {
+        if (VaeProf::on()) {
+            cudaDeviceSynchronize();
+            start = std::chrono::steady_clock::now();
+        }
+    }
+    ~VaeScope() {
+        if (VaeProf::on()) {
+            cudaDeviceSynchronize();
+            VaeProf::add(name, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+        }
+    }
+};
+
 constexpr int channels = 48;
+static void vae_dbg(const char* where, const at::Tensor& a, const at::Tensor& b) {
+    static const bool enabled = std::getenv("LOCAVATAR_VAE_DEBUG") != nullptr;
+    if (!enabled) return;
+    std::fprintf(stderr, "[vae-dbg] %s a sizes:", where);
+    for (auto s : a.sizes()) std::fprintf(stderr, " %lld", (long long)s);
+    std::fprintf(stderr, "  b sizes:");
+    for (auto s : b.sizes()) std::fprintf(stderr, " %lld", (long long)s);
+    std::fprintf(stderr, "\n");
+}
 constexpr int scale = 16;
 constexpr std::array<float, channels> mean{
     -.2289f, -.0052f, -.1323f, -.2339f, -.2799f, .0174f, .1838f, .1557f,
@@ -104,8 +146,16 @@ public:
                 case h3::DataType::FP32: dtype = at::kFloat; break;
                 default: throw std::runtime_error("Unsupported Vidu video VAE weight dtype");
             }
-            weights_.emplace(key, at::from_blob(raw.data(), raw.shape(), at::TensorOptions().dtype(dtype))
-                                      .to(cuda_options(compute_dtype_, device_)));
+            auto tensor = at::from_blob(raw.data(), raw.shape(), at::TensorOptions().dtype(dtype))
+                              .to(cuda_options(compute_dtype_, device_));
+            // cuDNN's NHWC kernels are markedly faster than NCHW on Turing; keep decoder conv
+            // weights in channels-last so at::conv3d/conv2d dispatch to them. The encoder still
+            // runs its layout-shuffling shortcut in NCDHW, so it keeps NCHW weights.
+            if (decoder_) {
+                if (tensor.dim() == 5) tensor = tensor.contiguous(at::MemoryFormat::ChannelsLast3d);
+                else if (tensor.dim() == 4) tensor = tensor.contiguous(at::MemoryFormat::ChannelsLast);
+            }
+            weights_.emplace(key, std::move(tensor));
         }
         prefix_ = decoder ? (ema ? "model_ema.aestudent" : "ae.student.") : "";
         ema_ = ema;
@@ -150,41 +200,95 @@ public:
         const auto dims = std::array{latent.size(3), latent.size(4)};
         if (!first_ && resolution_ != dims) throw std::invalid_argument("Vidu video VAE stream changed resolution");
         resolution_ = dims;
-        auto projected = conv3(latent.to(compute_dtype_) / inverse_std_ + center_, "conv2");
+        auto projected = [&] {
+            VaeScope scope("conv2");
+            return conv3(latent.to(compute_dtype_) / inverse_std_ + center_, "conv2");
+        }();
         std::vector<Tensor> decoded;
         for (int64_t index = 0; index < projected.size(2); ++index) {
-            auto hidden = conv3(projected.slice(2, index, index + 1), "decoder.conv1", true);
-            hidden = middle(hidden, "decoder.middle.");
+            auto hidden = [&] {
+                VaeScope scope("decoder.conv1");
+                return conv3(projected.slice(2, index, index + 1), "decoder.conv1", true);
+            }();
+            {
+                VaeScope scope("middle");
+                hidden = middle(hidden, "decoder.middle.");
+            }
             for (int level = 0; level < 4; ++level) {
                 const auto group = "decoder.upsamples." + std::to_string(level) + ".upsamples.";
                 const auto input = hidden;
-                for (int block = 0; block < 3; ++block)
-                    hidden = residual(hidden, group + std::to_string(block));
+                {
+                    VaeScope scope("residual");
+                    for (int block = 0; block < 3; ++block)
+                        hidden = residual(hidden, group + std::to_string(block));
+                }
                 if (level == 3) break;
                 const int temporal = level < 2 ? 2 : 1;
-                if (temporal == 2) hidden = temporal_up(hidden, group + "3.time_conv");
+                if (temporal == 2) {
+                    VaeScope scope("temporal_up");
+                    hidden = temporal_up(hidden, group + "3.time_conv");
+                }
                 const auto frames = hidden.size(2), depth = hidden.size(1);
                 const auto height = hidden.size(3), width = hidden.size(4);
-                auto spatial = hidden.transpose(1, 2).reshape({frames, depth, height, width});
-                spatial = at::_upsample_nearest_exact2d(spatial.to(at::kFloat), {height * 2, width * 2}, 2.0, 2.0)
-                              .to(compute_dtype_);
-                hidden = conv2(spatial, group + "3.resample.1", 1, 1)
-                             .reshape({1, frames, depth, height * 2, width * 2}).transpose(1, 2);
-                const auto source_frames = input.size(2);
-                auto shortcut = at::repeat_interleave(input, depth * temporal * 4 / input.size(1), 1)
-                                    .reshape({1, depth, temporal, 2, 2, source_frames, height, width})
-                                    .permute({0, 1, 5, 2, 6, 3, 7, 4})
-                                    .reshape({1, depth, source_frames * temporal, height * 2, width * 2});
-                hidden = hidden + shortcut.slice(2, first_ ? temporal - 1 : 0);
+                {
+                    VaeScope scope("spatial_upsample");
+                    auto spatial = hidden.transpose(1, 2).reshape({frames, depth, height, width});
+                    spatial = at::_upsample_nearest_exact2d(spatial, {height * 2, width * 2}, 2.0, 2.0)
+                                  .contiguous(at::MemoryFormat::ChannelsLast);
+                    hidden = conv2(spatial, group + "3.resample.1", 1, 1)
+                                 .unsqueeze(0).transpose(1, 2);
+                }
+                {
+                    VaeScope scope("shortcut");
+                    const auto source_frames = input.size(2);
+                    const int skip_t = first_ ? temporal - 1 : 0;
+                    if (hidden.scalar_type() == at::kHalf &&
+                        hidden.is_contiguous(at::MemoryFormat::ChannelsLast3d) &&
+                        input.is_contiguous(at::MemoryFormat::ChannelsLast3d)) {
+                        vidu::vae_add_upsample_shortcut_f16_cl(
+                            input.data_ptr(), hidden.data_ptr(), static_cast<int>(input.size(1)),
+                            static_cast<int>(depth), static_cast<int>(hidden.size(2)), skip_t, temporal,
+                            static_cast<int>(height), static_cast<int>(width),
+                            c10::cuda::getCurrentCUDAStream().stream());
+                    } else {
+                        auto shortcut = at::repeat_interleave(input, depth * temporal * 4 / input.size(1), 1)
+                                            .reshape({1, depth, temporal, 2, 2, source_frames, height, width})
+                                            .permute({0, 1, 5, 2, 6, 3, 7, 4})
+                                            .reshape({1, depth, source_frames * temporal, height * 2, width * 2});
+                        hidden.add_(shortcut.slice(2, skip_t));
+                    }
+                }
             }
-            decoded.push_back(conv3(at::silu(norm(hidden, "decoder.head.0")), "decoder.head.2", true));
+            {
+                VaeScope scope("head");
+                decoded.push_back(conv3(norm_silu(hidden, "decoder.head.0"), "decoder.head.2", true));
+            }
             first_ = false;
         }
-        auto output = at::cat(decoded, 2);
-        const auto frames = output.size(2), height = output.size(3), width = output.size(4);
-        return output.reshape({1, 3, 2, 2, frames, height, width})
-            .permute({0, 1, 4, 5, 3, 6, 2}).reshape({3, frames, height * 2, width * 2})
-            .clamp(-1, 1).to(at::kFloat).transpose(0, 1).contiguous();
+        int64_t total_frames = 0;
+        for (const auto& entry : decoded) total_frames += entry.size(2);
+        const auto height = decoded.front().size(3), width = decoded.front().size(4);
+        auto output = at::empty({total_frames, 3, height * 2, width * 2}, cuda_options(at::kFloat, device_));
+        int64_t frame_offset = 0;
+        for (const auto& entry : decoded) {
+            auto channels_last = entry.is_contiguous(at::MemoryFormat::ChannelsLast3d)
+                ? entry : entry.contiguous(at::MemoryFormat::ChannelsLast3d);
+            if (channels_last.scalar_type() == at::kHalf) {
+                vidu::vae_decode_finalize_f16_cl_to_fp32_nchw(
+                    channels_last.data_ptr(), output.narrow(0, frame_offset, channels_last.size(2)).data_ptr<float>(),
+                    static_cast<int>(channels_last.size(2)), static_cast<int>(height), static_cast<int>(width),
+                    c10::cuda::getCurrentCUDAStream().stream());
+            } else {
+                auto shuffled = channels_last.to(at::MemoryFormat::Contiguous)
+                    .reshape({1, 3, 2, 2, channels_last.size(2), height, width})
+                    .permute({0, 1, 4, 5, 3, 6, 2})
+                    .reshape({3, channels_last.size(2), height * 2, width * 2})
+                    .clamp(-1, 1).to(at::kFloat).transpose(0, 1).contiguous();
+                output.narrow(0, frame_offset, channels_last.size(2)).copy_(shuffled);
+            }
+            frame_offset += channels_last.size(2);
+        }
+        return output;
     }
 
     int device() const { return device_; }
@@ -215,42 +319,116 @@ private:
 
     Tensor conv3(const Tensor& input, const std::string& name, bool cache = false) {
         const auto& kernel = weight(name + ".weight");
-        auto hidden = input;
+        auto in = input.scalar_type() == compute_dtype_ ? input : input.to(compute_dtype_);
+        if (!in.is_contiguous(at::MemoryFormat::ChannelsLast3d))
+            in = in.contiguous(at::MemoryFormat::ChannelsLast3d);
         int64_t front = kernel.size(2) - 1;
+        Tensor previous;
         if (cache) {
-            auto& previous = history_[name];
-            if (previous.defined()) {
-                front -= previous.size(2);
-                hidden = at::cat({previous, input}, 2);
+            auto& slot = history_[name];
+            if (slot.defined()) previous = slot;
+        }
+        const int64_t prev_t = previous.defined() ? previous.size(2) : 0;
+        const int64_t cur_t = in.size(2);
+        // Cached 3-D convs see the last (kernel_t - 1) frames of the previous chunk; anything
+        // not covered by real history is zero padding, and a surplus is cropped off the front.
+        if (previous.defined()) front -= prev_t;
+        const int64_t pad_front = std::max<int64_t>(front, 0);
+        const int64_t drop = front < 0 ? -front : 0;
+        const int64_t prev_used = std::max<int64_t>(prev_t - drop, 0);
+        Tensor hidden = in;
+        if (pad_front > 0 || prev_used > 0) {
+            // Assemble the temporal window in one channels-last buffer instead of
+            // at::cat + at::constant_pad_nd, both of which allocate and copy.
+            const int64_t ch = in.size(1), height = in.size(3), width = in.size(4);
+            const int64_t total_t = pad_front + prev_used + cur_t;
+            hidden = at::empty({1, ch, total_t, height, width}, in.options(), at::MemoryFormat::ChannelsLast3d);
+            auto stream = c10::cuda::getCurrentCUDAStream().stream();
+            const size_t frame_bytes = static_cast<size_t>(ch) * height * width * in.element_size();
+            auto* dst = static_cast<char*>(hidden.data_ptr());
+            if (pad_front > 0) cudaMemsetAsync(dst, 0, pad_front * frame_bytes, stream);
+            if (prev_used > 0) {
+                const auto* src = static_cast<const char*>(previous.data_ptr()) + drop * frame_bytes;
+                cudaMemcpyAsync(dst + pad_front * frame_bytes, src, prev_used * frame_bytes,
+                                cudaMemcpyDeviceToDevice, stream);
             }
-            previous = hidden.slice(2, -2).clone();
+            cudaMemcpyAsync(dst + (pad_front + prev_used) * frame_bytes, in.data_ptr(), cur_t * frame_bytes,
+                            cudaMemcpyDeviceToDevice, stream);
+        }
+        if (cache) {
+            const int64_t keep = std::min<int64_t>(2, hidden.size(2));
+            const int64_t start_t = hidden.size(2) - keep;
+            auto history = at::empty({1, hidden.size(1), keep, hidden.size(3), hidden.size(4)},
+                                     hidden.options(), at::MemoryFormat::ChannelsLast3d);
+            const size_t frame_bytes = static_cast<size_t>(hidden.size(1)) * hidden.size(3) * hidden.size(4) *
+                                       hidden.element_size();
+            cudaMemcpyAsync(history.data_ptr(), static_cast<const char*>(hidden.data_ptr()) + start_t * frame_bytes,
+                            keep * frame_bytes, cudaMemcpyDeviceToDevice, c10::cuda::getCurrentCUDAStream().stream());
+            history_[name] = std::move(history);
         }
         const auto py = kernel.size(3) / 2, px = kernel.size(4) / 2;
-        return at::conv3d(at::constant_pad_nd(hidden, {px, px, py, py, front, 0}).to(compute_dtype_),
-                          kernel, weight(name + ".bias"), {1, 1, 1}, {0, 0, 0}, {1, 1, 1}, 1);
+        static const bool conv_dbg = std::getenv("LOCAVATAR_VAE_DEBUG") != nullptr;
+        if (conv_dbg) {
+            std::fprintf(stderr, "[vae-conv] %s in_t=%lld k_t=%lld prev_t=%lld pad=%lld total_t=%lld\n",
+                         name.c_str(), (long long)in.size(2), (long long)kernel.size(2), (long long)prev_t,
+                         (long long)pad_front, (long long)hidden.size(2));
+        }
+        return at::conv3d(hidden, kernel, weight(name + ".bias"), {1, 1, 1}, {0, py, px}, {1, 1, 1}, 1);
     }
 
     Tensor temporal_up(const Tensor& input, const std::string& name) {
         if (first_) return input;
         if (!history_.contains(name) && input.size(2) == 1)
-            history_[name] = at::zeros_like(input);
+            history_[name] = at::zeros_like(input, at::MemoryFormat::ChannelsLast3d);
         auto output = conv3(input, name, true);
         const auto depth = input.size(1), frames = input.size(2), height = input.size(3), width = input.size(4);
+        if (output.scalar_type() == at::kHalf && output.is_contiguous(at::MemoryFormat::ChannelsLast3d)) {
+            auto unpacked = at::empty({1, depth, frames * 2, height, width}, output.options(),
+                                      at::MemoryFormat::ChannelsLast3d);
+            vidu::vae_temporal_unpack_f16_cl(output.data_ptr(), unpacked.data_ptr(), static_cast<int>(frames),
+                                             static_cast<int>(height), static_cast<int>(width),
+                                             static_cast<int>(depth),
+                                             c10::cuda::getCurrentCUDAStream().stream());
+            return unpacked;
+        }
         return output.reshape({1, 2, depth, frames, height, width})
             .permute({0, 2, 3, 1, 4, 5}).reshape({1, depth, frames * 2, height, width});
     }
 
-    Tensor norm(const Tensor& input, const std::string& name) const {
-        auto length = at::norm(input, at::Scalar(2.0), {1}, true).clamp_min(1e-12);
-        return (input / length) * std::sqrt(static_cast<double>(input.size(1))) * weight(name + ".gamma");
+    Tensor norm_impl(const Tensor& input, const std::string& name, bool apply_silu) const {
+        const auto& gamma = weight(name + ".gamma");
+        const int channels_per_pixel = static_cast<int>(input.size(1));
+        if (input.scalar_type() == at::kHalf) {
+            auto stream = c10::cuda::getCurrentCUDAStream().stream();
+            if (input.dim() == 5 && input.is_contiguous(at::MemoryFormat::ChannelsLast3d)) {
+                auto output = at::empty_like(input, at::MemoryFormat::ChannelsLast3d);
+                vidu::vae_rms_norm_f16_cl(input.data_ptr(), gamma.data_ptr(), output.data_ptr(),
+                                          input.numel() / channels_per_pixel, channels_per_pixel, apply_silu, stream);
+                return output;
+            }
+            if (input.dim() == 4 && input.is_contiguous(at::MemoryFormat::ChannelsLast)) {
+                auto output = at::empty_like(input, at::MemoryFormat::ChannelsLast);
+                vidu::vae_rms_norm_f16_cl(input.data_ptr(), gamma.data_ptr(), output.data_ptr(),
+                                          input.numel() / channels_per_pixel, channels_per_pixel, apply_silu, stream);
+                return output;
+            }
+        }
+        auto hidden = (input / at::norm(input, at::Scalar(2.0), {1}, true).clamp_min(1e-12)) *
+                      std::sqrt(static_cast<double>(input.size(1))) * gamma;
+        return apply_silu ? at::silu(hidden) : hidden;
     }
+
+    Tensor norm(const Tensor& input, const std::string& name) const { return norm_impl(input, name, false); }
+    Tensor norm_silu(const Tensor& input, const std::string& name) const { return norm_impl(input, name, true); }
 
     Tensor residual(const Tensor& input, const std::string& group) {
         const auto name = group + ".residual.";
         const auto projection = group + ".shortcut";
         auto shortcut = weights_.contains(checkpoint_key(projection + ".weight")) ? conv3(input, projection) : input;
-        auto hidden = conv3(at::silu(norm(input, name + "0")), name + "2", decoder_);
-        return conv3(at::silu(norm(hidden, name + "3")), name + "6", decoder_) + shortcut;
+        auto hidden = conv3(norm_silu(input, name + "0"), name + "2", decoder_);
+        auto output = conv3(norm_silu(hidden, name + "3"), name + "6", decoder_);
+        vae_dbg("residual", output, shortcut);
+        return output + shortcut;
     }
 
     Tensor middle(const Tensor& input, const std::string& name) {
@@ -262,8 +440,11 @@ private:
         auto qkv = conv2(norm(hidden, group + ".norm"), group + ".to_qkv", 1, 0)
                        .reshape({frames, 1, depth * 3, -1}).transpose(2, 3).contiguous().chunk(3, -1);
         hidden = at::scaled_dot_product_attention(qkv[0], qkv[1], qkv[2]);
-        hidden = hidden.squeeze(1).transpose(1, 2).reshape({frames, depth, height, width});
-        hidden = conv2(hidden, group + ".proj", 1, 0).unsqueeze(0).transpose(1, 2) + identity;
+        hidden = hidden.squeeze(1).transpose(1, 2).reshape({frames, depth, height, width})
+                     .contiguous(at::MemoryFormat::ChannelsLast);
+        auto projected = conv2(hidden, group + ".proj", 1, 0).unsqueeze(0).transpose(1, 2);
+        vae_dbg("middle", projected, identity);
+        hidden = projected + identity;
         return residual(hidden, name + "2");
     }
 

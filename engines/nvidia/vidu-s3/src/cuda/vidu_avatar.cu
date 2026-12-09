@@ -657,4 +657,147 @@ Tensor add_bilinear_2x(const Tensor& input, const Tensor& skip) {
     return output;
 }
 
+// ---- Video VAE channels-last FP16 helpers (sm75 path) ----
+
+__global__ void vae_rms_norm_cl_f16_kernel(const __half* __restrict__ input, const __half* __restrict__ gamma,
+                                           __half* __restrict__ output, int64_t pixels, int channels,
+                                           bool apply_silu) {
+    // Channels-last [pixels, channels] FP16; one warp per pixel.
+    const int64_t p = int64_t(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (p >= pixels) return;
+    const int lane = threadIdx.x & 31;
+    const __half* src = input + p * channels;
+    __half* dst = output + p * channels;
+    if (channels <= 512) {
+        float vals[16];
+        float sum = 0.f;
+        int n = 0;
+        for (int c = lane; c < channels; c += 32, ++n) {
+            const float v = __half2float(src[c]);
+            vals[n] = v;
+            sum += v * v;
+        }
+        for (int off = 16; off; off >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, off);
+        const float inv = sqrtf(float(channels)) / fmaxf(sqrtf(sum), 1e-12f);
+        n = 0;
+        for (int c = lane; c < channels; c += 32, ++n) {
+            float v = vals[n] * inv * __half2float(gamma[c]);
+            if (apply_silu) v = __fdividef(v, 1.f + __expf(-v));
+            dst[c] = __float2half_rn(v);
+        }
+        return;
+    }
+    float sum = 0.f;
+    for (int c = lane; c < channels; c += 32) {
+        const float v = __half2float(src[c]);
+        sum += v * v;
+    }
+    for (int off = 16; off; off >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, off);
+    const float inv = sqrtf(float(channels)) / fmaxf(sqrtf(sum), 1e-12f);
+    for (int c = lane; c < channels; c += 32) {
+        float v = __half2float(src[c]) * inv * __half2float(gamma[c]);
+        if (apply_silu) v = __fdividef(v, 1.f + __expf(-v));
+        dst[c] = __float2half_rn(v);
+    }
+}
+
+void vae_rms_norm_f16_cl(const void* input, const void* gamma, void* output,
+                         int64_t pixels, int channels, bool apply_silu, void* stream) {
+    const int warps_per_block = threads / 32;
+    const int64_t blocks = (pixels + warps_per_block - 1) / warps_per_block;
+    vae_rms_norm_cl_f16_kernel<<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __half*>(input), static_cast<const __half*>(gamma),
+        static_cast<__half*>(output), pixels, channels, apply_silu);
+    check_cuda(cudaGetLastError());
+}
+
+__global__ void vae_temporal_unpack_cl_f16_kernel(const __half* __restrict__ input, __half* __restrict__ output,
+                                                  int frames, int plane, int depth) {
+    // input: [frames, plane, 2, depth] NDHWC, output: [frames*2, plane, depth]
+    const int64_t total = int64_t(frames) * 2 * plane * depth;
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int d = idx % depth;
+    const int64_t rem = idx / depth;
+    const int p = rem % plane;
+    const int64_t f2 = rem / plane;
+    const int tr = f2 & 1;
+    const int f = f2 >> 1;
+    output[idx] = input[(int64_t(f) * plane + p) * (2 * depth) + tr * depth + d];
+}
+
+void vae_temporal_unpack_f16_cl(const void* input, void* output, int frames, int height, int width,
+                                int depth, void* stream) {
+    const int plane = height * width;
+    const int64_t total = int64_t(frames) * 2 * plane * depth;
+    vae_temporal_unpack_cl_f16_kernel<<<blocks_for(total), threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __half*>(input), static_cast<__half*>(output), frames, plane, depth);
+    check_cuda(cudaGetLastError());
+}
+
+__global__ void vae_add_upsample_shortcut_cl_f16_kernel(const __half* __restrict__ input, __half* __restrict__ dst,
+                                                        int in_c, int out_c, int out_frames, int skip_frames,
+                                                        int temporal, int in_h, int in_w, int repeat_factor) {
+    const int out_h = in_h * 2, out_w = in_w * 2;
+    const int64_t total = int64_t(out_frames) * out_h * out_w * out_c;
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int d = idx % out_c;
+    const int64_t p = idx / out_c;
+    const int ox = p % out_w;
+    const int64_t p2 = p / out_w;
+    const int oy = p2 % out_h;
+    const int ot = p2 / out_h;
+    const int tf = ot + skip_frames;
+    const int it = tf / temporal;
+    const int tr = tf % temporal;
+    const int iy = oy >> 1, hy = oy & 1;
+    const int ix = ox >> 1, wx = ox & 1;
+    const int c_rep = ((d * temporal + tr) * 2 + hy) * 2 + wx;
+    const int ic = c_rep / repeat_factor;
+    const int64_t src_idx = ((int64_t(it) * in_h + iy) * in_w + ix) * in_c + ic;
+    dst[idx] = __hadd(dst[idx], input[src_idx]);
+}
+
+void vae_add_upsample_shortcut_f16_cl(const void* input, void* dst, int in_channels, int out_channels,
+                                      int out_frames, int skip_frames, int temporal,
+                                      int in_h, int in_w, void* stream) {
+    const int repeat_factor = (out_channels * temporal * 4) / in_channels;
+    const int64_t total = int64_t(out_frames) * (in_h * 2) * (in_w * 2) * out_channels;
+    vae_add_upsample_shortcut_cl_f16_kernel<<<blocks_for(total), threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __half*>(input), static_cast<__half*>(dst),
+        in_channels, out_channels, out_frames, skip_frames, temporal, in_h, in_w, repeat_factor);
+    check_cuda(cudaGetLastError());
+}
+
+__global__ void vae_decode_finalize_cl_f16_kernel(const __half* __restrict__ input, float* __restrict__ output,
+                                                  int frames, int in_h, int in_w) {
+    // input: NDHWC [frames, in_h, in_w, 12], output: NCHW [frames, 3, in_h*2, in_w*2] FP32 clamped [-1, 1]
+    const int out_h = in_h * 2, out_w = in_w * 2;
+    const int64_t plane_out = int64_t(out_h) * out_w;
+    const int64_t total_px = int64_t(frames) * plane_out;
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_px) return;
+    const int f = idx / plane_out;
+    const int64_t p = idx % plane_out;
+    const int oy = p / out_w, ox = p % out_w;
+    const int iy = oy >> 1, hy = oy & 1;
+    const int ix = ox >> 1, wx = ox & 1;
+    const __half* src = input + ((int64_t(f) * in_h + iy) * in_w + ix) * 12;
+    float* dst_frame = output + int64_t(f) * 3 * plane_out + p;
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        const float v = __half2float(src[c * 4 + wx * 2 + hy]);
+        dst_frame[c * plane_out] = fminf(1.f, fmaxf(-1.f, v));
+    }
+}
+
+void vae_decode_finalize_f16_cl_to_fp32_nchw(const void* input, float* output, int frames, int in_h, int in_w,
+                                             void* stream) {
+    const int64_t total_px = int64_t(frames) * (in_h * 2) * (in_w * 2);
+    vae_decode_finalize_cl_f16_kernel<<<blocks_for(total_px), threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __half*>(input), output, frames, in_h, in_w);
+    check_cuda(cudaGetLastError());
+}
+
 } // namespace vidu
