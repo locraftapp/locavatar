@@ -689,11 +689,14 @@ PipelineResult run_pipeline_4gpu(const Options& args, const vidu::AvatarMiniBund
     PipelineResult result;
     result.frames = timing.stage("pipeline_4gpu", [&] {
         struct LatentMsg { int index; Tensor cpu_bf16; };
-        struct FrameMsg { int64_t offset; int64_t count; Tensor cpu_fp32; };
+        struct FrameMsg { int64_t offset; int64_t count; Tensor frames; };
         Channel<LatentMsg> q_bb_ref(4);
         Channel<FrameMsg> q_ref_sr(4);
 
-        Tensor frames_cpu = at::empty({final_count, 3, out_h, out_w}, at::TensorOptions().dtype(at::kFloat).device(at::kCPU));
+        // Pinned so the NanoVSR thread can land upscaled frames straight in this buffer with an
+        // asynchronous device-to-host copy instead of staging through a pageable CPU tensor.
+        Tensor frames_cpu = at::empty({final_count, 3, out_h, out_w},
+                                      at::TensorOptions().dtype(at::kFloat).device(at::kCPU).pinned_memory(true));
         json prompts_out = json::array(), refs_out = json::array();
         double bb_s = 0, ref_s = 0, lvae_s = 0, fb_s = 0, sr_s = 0;
         double bb_thread_s = 0, ref_thread_s = 0, sr_thread_s = 0;
@@ -828,11 +831,13 @@ PipelineResult run_pipeline_4gpu(const Options& args, const vidu::AvatarMiniBund
 
                     const int64_t emit_count = std::min<int64_t>(pixels, final_count - decoded);
                     if (emit_count > 0) {
-                        auto chunk_cpu = decoded_chunk.narrow(0, 0, emit_count).cpu();
                         if (!args.nanovsr.empty()) {
-                            if (!q_ref_sr.push({decoded, emit_count, std::move(chunk_cpu)})) break;
+                            // Hand the decoded chunk over while it is still on the GPU; the
+                            // NanoVSR thread copies device-to-device instead of bouncing it
+                            // through the host twice.
+                            if (!q_ref_sr.push({decoded, emit_count, decoded_chunk.narrow(0, 0, emit_count)})) break;
                         } else {
-                            frames_cpu.narrow(0, decoded, emit_count).copy_(chunk_cpu);
+                            frames_cpu.narrow(0, decoded, emit_count).copy_(decoded_chunk.narrow(0, 0, emit_count));
                         }
                     }
                     start += frames;
@@ -857,13 +862,15 @@ PipelineResult run_pipeline_4gpu(const Options& args, const vidu::AvatarMiniBund
                     FrameMsg fmsg;
                     while (q_ref_sr.pop(fmsg)) {
                         const auto t0 = Clock::now();
-                        auto chunk_gpu3 = fmsg.cpu_fp32.to(at::Device(at::kCUDA, 3));
+                        auto chunk_gpu3 = fmsg.frames.to(at::Device(at::kCUDA, 3), true);
                         auto up = upscaler->upscale(chunk_gpu3, args.sr_scale);
-                        frames_cpu.narrow(0, fmsg.offset, fmsg.count).copy_(up.cpu());
-                        sr_stream.synchronize();
+                        frames_cpu.narrow(0, fmsg.offset, fmsg.count).copy_(up, true);
                         sr_s += seconds(t0);
                         ++sr_calls;
                     }
+                    // One barrier for the whole thread: each chunk writes a disjoint slice of
+                    // the pinned destination, so the copies can stay in flight until now.
+                    sr_stream.synchronize();
                     sr_thread_s = seconds(th0);
                 } catch (...) { fail(std::current_exception()); }
             });
