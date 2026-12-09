@@ -57,11 +57,11 @@ Tensor load(h3::SafetensorsLoader& checkpoint, const std::string& name) {
 }
 }
 
-PackedProjection::PackedProjection(h3::SafetensorsLoader& checkpoint, const std::string& prefix)
+PackedProjection::PackedProjection(h3::SafetensorsLoader& checkpoint, const std::string& prefix, ProjectionCache cache)
     : weight_(load(checkpoint, prefix + ".weight")), scale_(load(checkpoint, prefix + ".weight_scale")) {
     if (weight_.ndim() != 2 || (weight_.dtype() != DataType::UINT8 && weight_.dtype() != DataType::INT8))
         throw std::runtime_error("Unsupported Vidu packed projection: " + prefix);
-    const bool packed = weight_.dtype() == DataType::UINT8;
+    const bool packed = int4_ = weight_.dtype() == DataType::UINT8;
     if (scale_.ndim() != 2 || scale_.size(1) < 1)
         throw std::runtime_error("Missing Vidu projection groups: " + prefix);
     const auto group = input_width() / scale_.size(1);
@@ -76,7 +76,17 @@ PackedProjection::PackedProjection(h3::SafetensorsLoader& checkpoint, const std:
         if (bias_.dtype() != DataType::BF16 || bias_.shape() != std::vector<int64_t>{output_width()})
             throw std::runtime_error("Invalid Vidu projection bias: " + prefix);
     }
-    if (!packed) std::tie(weight_, scale_) = pack_w8(weight_, scale_);
+    if (cache == ProjectionCache::mxfp8) {
+        std::tie(weight_, scale_) = pack_mxfp8(weight_, scale_);
+    } else if (cache == ProjectionCache::bf16 && packed) {
+        cache_bf16();
+    } else if (cache == ProjectionCache::bf16) {
+        bf16_weight_ = unpack_w8(weight_, scale_);
+        weight_ = {};
+        scale_ = {};
+    } else if (!packed) {
+        std::tie(weight_, scale_) = pack_w8(weight_, scale_);
+    }
 }
 
 int64_t PackedProjection::input_width() const {
@@ -101,27 +111,52 @@ Tensor PackedProjection::forward(const Tensor& input, bool aligned_math) const {
         !input.ndim() || !input.numel() || input.size(input.ndim() - 1) != input_width())
         throw std::invalid_argument("Expected contiguous CUDA BF16 Vidu input with matching last dimension");
     auto rows = input.reshape({input.numel() / input_width(), input_width()});
+    auto shape = input.shape();
+    shape.back() = output_width();
+    if (weight_.dtype() == DataType::FP8_E4M3)
+        return mxfp8_linear(rows, weight_, scale_, bias_).reshape(shape);
     const bool packed = is_int4();
 #ifdef LOCRAFT_VIDU_USE_ATEN
     if (bf16_weight_.data() || (aligned_math && packed)) {
-        auto shape = input.shape();
-        shape.back() = output_width();
         const auto result = bf16_weight_.data() ? backbone_aten::linear(rows, bf16_weight_, bias_) :
                                                  backbone_aten::linear(rows, weight_, bias_, scale_);
         return result.reshape(shape);
     }
 #endif
     auto result = packed ? w4a16(rows, weight_, scale_, bias_) : w8a8(rows, weight_, scale_, bias_);
-    auto shape = input.shape();
-    shape.back() = output_width();
     return result.reshape(shape);
+}
+
+Tensor PackedProjection::forward_rms(const Tensor& input, const Tensor& scale, int prefix) const {
+    if (weight_.dtype() == DataType::FP8_E4M3 && input.ndim() == 2 && input.size(1) == 4096) {
+        return mxfp8_rms_linear(input, scale, prefix, weight_, scale_, bias_);
+    }
+    if (scale.dtype() == DataType::FP32) {
+        return forward(kernels::rms(input, scale, prefix));
+    }
+    return forward(backbone::scaled_rms(input, scale));
+}
+
+std::pair<Tensor, Tensor> PackedProjection::forward_rms_residual(
+    const Tensor& proj_out, const Tensor& residual, const Tensor& scale1, const Tensor& scale2, int prefix) const {
+    if (weight_.dtype() == DataType::FP8_E4M3 && proj_out.ndim() == 2 && proj_out.size(1) == 4096 &&
+        scale1.dtype() == scale2.dtype()) {
+        return mxfp8_rms_residual_linear(proj_out, residual, scale1, scale2, prefix, weight_, scale_, bias_);
+    }
+    auto updated = (scale1.dtype() == DataType::FP32)
+        ? kernels::rms(proj_out, scale1, prefix, residual)
+        : backbone::scaled_rms(proj_out, scale1, residual);
+    return {updated, forward_rms(updated, scale2, prefix)};
 }
 
 Tensor PackedProjection::forward_swiglu(const Tensor& input) const {
     if (input.ndim() != 2 || input.size(1) != 2 * input_width() || input.backend() != Backend::CUDA ||
-        input.dtype() != DataType::BF16 || !input.is_contiguous() || !input.numel() || is_int4() ||
-        input_width() / scale_.size(1) != 64)
-        throw std::invalid_argument("Expected packed CUDA BF16 SwiGLU input for a G64 INT8 projection");
+        input.dtype() != DataType::BF16 || !input.is_contiguous() || !input.numel())
+        throw std::invalid_argument("Expected packed CUDA BF16 SwiGLU input");
+    if (weight_.dtype() == DataType::FP8_E4M3) return mxfp8_linear(input, weight_, scale_, bias_, true);
+    if (bf16_weight_.data()) return forward(kernels::swiglu(input));
+    if (is_int4() || input_width() / scale_.size(1) != 64)
+        throw std::invalid_argument("Expected G64 INT8 SwiGLU projection");
     return w8a8_swiglu(input, weight_, scale_, bias_);
 }
 

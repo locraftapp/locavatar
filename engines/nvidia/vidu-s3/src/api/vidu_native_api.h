@@ -30,6 +30,7 @@ int vidu_backbone_infer(void* model, const void* video, const void* caption, con
                        int height, int width, int caption_tokens, int prefill, const void* const* references,
                        const int* reference_grids, int reference_count);
 void* vidu_refiner_open(const char* root);
+void* vidu_refiner_open_with_cache(const char* root, int cache);
 void vidu_refiner_close(void* model);
 void vidu_refiner_reset(void* model);
 int vidu_refiner_infer(void* model, const void* video, const void* audio, const void* reference, void* output,

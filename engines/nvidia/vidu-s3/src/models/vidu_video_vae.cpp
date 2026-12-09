@@ -1,10 +1,13 @@
 #include "models/model_loader.h"
+#include "models/vidu_avatar.h"
 #include "models/vidu_conditioning_internal.h"
 #include <ATen/ATen.h>
 #include <ATen/CPUGeneratorImpl.h>
 #include <ATen/Context.h>
 #include <ATen/autocast_mode.h>
 #include <c10/core/InferenceMode.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
@@ -87,8 +90,13 @@ public:
                 case h3::DataType::FP32: dtype = at::kFloat; break;
                 default: throw std::runtime_error("Unsupported Vidu video VAE weight dtype");
             }
-            weights_.emplace(key, at::from_blob(raw.data(), raw.shape(), at::TensorOptions().dtype(dtype))
-                                      .to(cuda_options(at::kBFloat16)));
+            auto tensor = at::from_blob(raw.data(), raw.shape(), at::TensorOptions().dtype(dtype))
+                              .to(cuda_options(at::kBFloat16));
+            if (!key.ends_with("gamma")) {
+                if (tensor.dim() == 5) tensor = tensor.contiguous(at::MemoryFormat::ChannelsLast3d);
+                else if (tensor.dim() == 4) tensor = tensor.contiguous(at::MemoryFormat::ChannelsLast);
+            }
+            weights_.emplace(key, std::move(tensor));
         }
         prefix_ = decoder ? (ema ? "model_ema.aestudent" : "ae.student.") : "";
         ema_ = ema;
@@ -100,7 +108,8 @@ public:
         const auto height = pixels.size(3) / 2;
         const auto width = pixels.size(4) / 2;
         auto hidden = pixels.reshape({1, 3, 1, height, 2, width, 2})
-                          .permute({0, 1, 6, 4, 2, 3, 5}).reshape({1, 12, 1, height, width});
+                          .permute({0, 1, 6, 4, 2, 3, 5}).reshape({1, 12, 1, height, width})
+                          .to(at::kBFloat16).contiguous(at::MemoryFormat::ChannelsLast3d);
         hidden = conv3(hidden, "encoder.conv1");
         for (int level = 0; level < 4; ++level) {
             const auto group = "encoder.downsamples." + std::to_string(level) + ".downsamples.";
@@ -111,19 +120,20 @@ public:
             const int temporal = level == 1 || level == 2 ? 2 : 1;
             if (spatial == 2) {
                 auto frames = hidden.transpose(1, 2).squeeze(0);
-                frames = at::constant_pad_nd(frames, {0, 1, 0, 1});
+                frames = at::constant_pad_nd(frames, {0, 1, 0, 1}).contiguous(at::MemoryFormat::ChannelsLast);
                 hidden = conv2(frames, group + "2.resample.1", 2, 0).unsqueeze(0).transpose(1, 2);
             }
             auto shortcut = temporal == 2 ? at::constant_pad_nd(input, {0, 0, 0, 0, 1, 0}) : input;
             const auto out_h = hidden.size(3), out_w = hidden.size(4), out_channels = hidden.size(1);
             shortcut = shortcut.reshape({1, input.size(1), 1, temporal, out_h, spatial, out_w, spatial})
                            .permute({0, 1, 3, 5, 7, 2, 4, 6})
-                           .reshape({1, out_channels, -1, 1, out_h, out_w}).mean(2);
+                           .reshape({1, out_channels, -1, 1, out_h, out_w}).mean(2)
+                           .contiguous(at::MemoryFormat::ChannelsLast3d);
             hidden = hidden + shortcut;
         }
-        hidden = middle(hidden, "encoder.middle.");
-        hidden = conv3(at::silu(norm(hidden, "encoder.head.0")), "encoder.head.2");
-        return ((conv3(hidden, "conv1").slice(1, 0, channels) - center_) * inverse_std_).to(at::kFloat);
+            hidden = middle(hidden, "encoder.middle.");
+            hidden = conv3(norm_silu(hidden, "encoder.head.0"), "encoder.head.2");
+            return ((conv3(hidden, "conv1").slice(1, 0, channels) - center_) * inverse_std_).to(at::kFloat);
     }
 
     Tensor decode(const Tensor& latent) {
@@ -131,7 +141,7 @@ public:
         const auto dims = std::array{latent.size(3), latent.size(4)};
         if (!first_ && resolution_ != dims) throw std::invalid_argument("Vidu video VAE stream changed resolution");
         resolution_ = dims;
-        auto projected = conv3(latent.to(at::kBFloat16) / inverse_std_ + center_, "conv2");
+        auto projected = conv3((latent.to(at::kBFloat16) / inverse_std_ + center_).contiguous(at::MemoryFormat::ChannelsLast3d), "conv2");
         std::vector<Tensor> decoded;
         for (int64_t index = 0; index < projected.size(2); ++index) {
             auto hidden = conv3(projected.slice(2, index, index + 1), "decoder.conv1", true);
@@ -146,26 +156,50 @@ public:
                 if (temporal == 2) hidden = temporal_up(hidden, group + "3.time_conv");
                 const auto frames = hidden.size(2), depth = hidden.size(1);
                 const auto height = hidden.size(3), width = hidden.size(4);
-                auto spatial = hidden.transpose(1, 2).reshape({frames, depth, height, width});
-                spatial = at::_upsample_nearest_exact2d(spatial.to(at::kFloat), {height * 2, width * 2}, 2.0, 2.0)
-                              .to(at::kBFloat16);
+                auto spatial = hidden.transpose(1, 2).squeeze(0);
+                if (!spatial.is_contiguous(at::MemoryFormat::ChannelsLast))
+                    spatial = spatial.contiguous(at::MemoryFormat::ChannelsLast);
+                spatial = at::_upsample_nearest_exact2d(spatial, {height * 2, width * 2}, 2.0, 2.0);
                 hidden = conv2(spatial, group + "3.resample.1", 1, 1)
-                             .reshape({1, frames, depth, height * 2, width * 2}).transpose(1, 2);
+                             .unsqueeze(0).transpose(1, 2);
                 const auto source_frames = input.size(2);
-                auto shortcut = at::repeat_interleave(input, depth * temporal * 4 / input.size(1), 1)
-                                    .reshape({1, depth, temporal, 2, 2, source_frames, height, width})
-                                    .permute({0, 1, 5, 2, 6, 3, 7, 4})
-                                    .reshape({1, depth, source_frames * temporal, height * 2, width * 2});
-                hidden = hidden + shortcut.slice(2, first_ ? temporal - 1 : 0);
+                const int skip_t = first_ ? (temporal - 1) : 0;
+                if (hidden.scalar_type() == at::kBFloat16 && input.scalar_type() == at::kBFloat16 &&
+                    hidden.is_contiguous(at::MemoryFormat::ChannelsLast3d) &&
+                    input.is_contiguous(at::MemoryFormat::ChannelsLast3d)) {
+                    vidu::vae_add_upsample_shortcut_bf16_cl(
+                        input.data_ptr(), hidden.data_ptr(),
+                        static_cast<int>(input.size(1)), static_cast<int>(depth),
+                        static_cast<int>(source_frames), static_cast<int>(hidden.size(2)),
+                        skip_t, temporal, static_cast<int>(height), static_cast<int>(width),
+                        c10::cuda::getCurrentCUDAStream().stream());
+                } else {
+                    auto shortcut = at::repeat_interleave(input, depth * temporal * 4 / input.size(1), 1)
+                                        .reshape({1, depth, temporal, 2, 2, source_frames, height, width})
+                                        .permute({0, 1, 5, 2, 6, 3, 7, 4})
+                                        .reshape({1, depth, source_frames * temporal, height * 2, width * 2});
+                    hidden.add_(shortcut.slice(2, skip_t));
+                }
             }
-            decoded.push_back(conv3(at::silu(norm(hidden, "decoder.head.0")), "decoder.head.2", true));
+            decoded.push_back(conv3(norm_silu(hidden, "decoder.head.0"), "decoder.head.2", true));
             first_ = false;
         }
-        auto output = at::cat(decoded, 2);
-        const auto frames = output.size(2), height = output.size(3), width = output.size(4);
-        return output.reshape({1, 3, 2, 2, frames, height, width})
-            .permute({0, 1, 4, 5, 3, 6, 2}).reshape({3, frames, height * 2, width * 2})
-            .clamp(-1, 1).to(at::kFloat).transpose(0, 1).contiguous();
+        int64_t total_frames = 0;
+        for (const auto& d : decoded) total_frames += d.size(2);
+        const auto height = decoded.front().size(3), width = decoded.front().size(4);
+        auto out_fp32 = at::empty({total_frames, 3, height * 2, width * 2}, cuda_options(at::kFloat));
+        auto stream = c10::cuda::getCurrentCUDAStream().stream();
+        int64_t frame_off = 0;
+        for (const auto& d : decoded) {
+            auto d_cl = d.is_contiguous(at::MemoryFormat::ChannelsLast3d)
+                ? d : d.contiguous(at::MemoryFormat::ChannelsLast3d);
+            vidu::vae_decode_finalize_bf16_cl_to_fp32_nchw(
+                d_cl.data_ptr(),
+                out_fp32.narrow(0, frame_off, d_cl.size(2)).data_ptr<float>(),
+                static_cast<int>(d_cl.size(2)), static_cast<int>(height), static_cast<int>(width), stream);
+            frame_off += d_cl.size(2);
+        }
+        return out_fp32;
     }
 
     bool decoder() const { return decoder_; }
@@ -195,42 +229,109 @@ private:
 
     Tensor conv3(const Tensor& input, const std::string& name, bool cache = false) {
         const auto& kernel = weight(name + ".weight");
-        auto hidden = input;
+        auto in_cl = input.scalar_type() == at::kBFloat16 ? input : input.to(at::kBFloat16);
+        if (!in_cl.is_contiguous(at::MemoryFormat::ChannelsLast3d))
+            in_cl = in_cl.contiguous(at::MemoryFormat::ChannelsLast3d);
         int64_t front = kernel.size(2) - 1;
+        Tensor prev;
         if (cache) {
             auto& previous = history_[name];
             if (previous.defined()) {
-                front -= previous.size(2);
-                hidden = at::cat({previous, input}, 2);
+                prev = previous.is_contiguous(at::MemoryFormat::ChannelsLast3d)
+                    ? previous : previous.contiguous(at::MemoryFormat::ChannelsLast3d);
+                front -= prev.size(2);
             }
-            previous = hidden.slice(2, -2).clone();
+        }
+        const int64_t prev_t = prev.defined() ? prev.size(2) : 0;
+        const int64_t cur_t = in_cl.size(2);
+        const int64_t pad_front = front > 0 ? front : 0;
+        Tensor hidden = in_cl;
+        if (prev_t > 0 || pad_front > 0) {
+            const int64_t tot_t = pad_front + prev_t + cur_t;
+            const int64_t ch = in_cl.size(1), h = in_cl.size(3), w = in_cl.size(4);
+            hidden = at::empty({1, ch, tot_t, h, w}, in_cl.options(), at::MemoryFormat::ChannelsLast3d);
+            auto stream = c10::cuda::getCurrentCUDAStream().stream();
+            const size_t frame_bytes = static_cast<size_t>(ch) * h * w * 2;
+            auto* dst = static_cast<char*>(hidden.data_ptr());
+            if (pad_front > 0) cudaMemsetAsync(dst, 0, pad_front * frame_bytes, stream);
+            if (prev_t > 0) cudaMemcpyAsync(dst + pad_front * frame_bytes, prev.data_ptr(), prev_t * frame_bytes, cudaMemcpyDeviceToDevice, stream);
+            cudaMemcpyAsync(dst + (pad_front + prev_t) * frame_bytes, in_cl.data_ptr(), cur_t * frame_bytes, cudaMemcpyDeviceToDevice, stream);
+        }
+        if (cache) {
+            const int64_t keep = std::min<int64_t>(2, prev_t + cur_t);
+            const int64_t start_t = hidden.size(2) - keep;
+            auto hist = at::empty({1, hidden.size(1), keep, hidden.size(3), hidden.size(4)},
+                                  hidden.options(), at::MemoryFormat::ChannelsLast3d);
+            const size_t frame_bytes = static_cast<size_t>(hidden.size(1)) * hidden.size(3) * hidden.size(4) * 2;
+            cudaMemcpyAsync(hist.data_ptr(),
+                            static_cast<const char*>(hidden.data_ptr()) + start_t * frame_bytes,
+                            keep * frame_bytes, cudaMemcpyDeviceToDevice,
+                            c10::cuda::getCurrentCUDAStream().stream());
+            history_[name] = std::move(hist);
         }
         const auto py = kernel.size(3) / 2, px = kernel.size(4) / 2;
-        return at::conv3d(at::constant_pad_nd(hidden, {px, px, py, py, front, 0}).to(at::kBFloat16),
-                          kernel, weight(name + ".bias"), {1, 1, 1}, {0, 0, 0}, {1, 1, 1}, 1);
+        return at::conv3d(hidden, kernel, weight(name + ".bias"), {1, 1, 1}, {0, py, px}, {1, 1, 1}, 1);
     }
 
     Tensor temporal_up(const Tensor& input, const std::string& name) {
         if (first_) return input;
         if (!history_.contains(name) && input.size(2) == 1)
-            history_[name] = at::zeros_like(input);
+            history_[name] = at::zeros_like(input, at::MemoryFormat::ChannelsLast3d);
         auto output = conv3(input, name, true);
         const auto depth = input.size(1), frames = input.size(2), height = input.size(3), width = input.size(4);
+        if (output.scalar_type() == at::kBFloat16 && output.is_contiguous(at::MemoryFormat::ChannelsLast3d)) {
+            auto unpacked = at::empty({1, depth, frames * 2, height, width}, output.options(), at::MemoryFormat::ChannelsLast3d);
+            vidu::vae_temporal_unpack_bf16_cl(output.data_ptr(), unpacked.data_ptr(),
+                                              static_cast<int>(frames), static_cast<int>(height),
+                                              static_cast<int>(width), static_cast<int>(depth),
+                                              c10::cuda::getCurrentCUDAStream().stream());
+            return unpacked;
+        }
         return output.reshape({1, 2, depth, frames, height, width})
             .permute({0, 2, 3, 1, 4, 5}).reshape({1, depth, frames * 2, height, width});
     }
 
+    Tensor norm_fused(const Tensor& input, const std::string& name, bool apply_silu) const {
+        const auto& gamma = weight(name + ".gamma");
+        const int ch = static_cast<int>(input.size(1));
+        auto stream = c10::cuda::getCurrentCUDAStream().stream();
+        if (input.scalar_type() == at::kBFloat16) {
+            if (input.dim() == 5 && input.is_contiguous(at::MemoryFormat::ChannelsLast3d)) {
+                auto output = at::empty_like(input, at::MemoryFormat::ChannelsLast3d);
+                vidu::vae_rms_norm_bf16_cl(input.data_ptr(), gamma.data_ptr(), output.data_ptr(),
+                                           input.numel() / ch, ch, apply_silu, stream);
+                return output;
+            }
+            if (input.dim() == 4 && input.is_contiguous(at::MemoryFormat::ChannelsLast)) {
+                auto output = at::empty_like(input, at::MemoryFormat::ChannelsLast);
+                vidu::vae_rms_norm_bf16_cl(input.data_ptr(), gamma.data_ptr(), output.data_ptr(),
+                                           input.numel() / ch, ch, apply_silu, stream);
+                return output;
+            }
+        }
+        auto src = input.scalar_type() == at::kBFloat16 ? input.contiguous() : input.to(at::kBFloat16).contiguous();
+        auto output = at::empty_like(src);
+        const int outer = static_cast<int>(src.size(0));
+        const int spatial = static_cast<int>(src.numel() / (int64_t(outer) * ch));
+        vidu::vae_rms_norm_bf16(src.data_ptr(), gamma.data_ptr(), output.data_ptr(),
+                                outer, ch, spatial, apply_silu, stream);
+        return output;
+    }
+
     Tensor norm(const Tensor& input, const std::string& name) const {
-        auto length = at::norm(input, at::Scalar(2.0), {1}, true).clamp_min(1e-12);
-        return (input / length) * std::sqrt(static_cast<double>(input.size(1))) * weight(name + ".gamma");
+        return norm_fused(input, name, false);
+    }
+
+    Tensor norm_silu(const Tensor& input, const std::string& name) const {
+        return norm_fused(input, name, true);
     }
 
     Tensor residual(const Tensor& input, const std::string& group) {
         const auto name = group + ".residual.";
         const auto projection = group + ".shortcut";
         auto shortcut = weights_.contains(checkpoint_key(projection + ".weight")) ? conv3(input, projection) : input;
-        auto hidden = conv3(at::silu(norm(input, name + "0")), name + "2", decoder_);
-        return conv3(at::silu(norm(hidden, name + "3")), name + "6", decoder_) + shortcut;
+        auto hidden = conv3(norm_silu(input, name + "0"), name + "2", decoder_);
+        return conv3(norm_silu(hidden, name + "3"), name + "6", decoder_) + shortcut;
     }
 
     Tensor middle(const Tensor& input, const std::string& name) {

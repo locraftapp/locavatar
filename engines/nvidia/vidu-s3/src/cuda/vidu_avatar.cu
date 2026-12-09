@@ -3,7 +3,10 @@
 #include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <map>
+#include <tuple>
 #include <stdexcept>
 
 namespace vidu {
@@ -278,36 +281,55 @@ __global__ void bilinear_skip(const float* input, const float* skip, float* outp
 }
 }
 
+struct CachedBf16Plan : MatmulPlan {
+    cublasLtMatmulHeuristicResult_t heuristic{};
+};
+
+constexpr size_t bf16_workspace_bytes = 4 * 1024 * 1024;
+
+Tensor& bf16_workspace() {
+    static thread_local Tensor ws({static_cast<int64_t>(bf16_workspace_bytes)}, DataType::UINT8, Backend::CUDA);
+    return ws;
+}
+
+CachedBf16Plan& bf16_plan(cublasLtHandle_t handle, int rows, int columns, int width, const void* bias) {
+    static thread_local std::map<std::tuple<int, int, int, bool>, std::unique_ptr<CachedBf16Plan>> plans;
+    const auto key = std::make_tuple(rows, columns, width, bias != nullptr);
+    if (const auto found = plans.find(key); found != plans.end()) return *found->second;
+    auto plan = std::make_unique<CachedBf16Plan>();
+    check_blas(cublasLtMatmulDescCreate(&plan->operation, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    const cublasOperation_t transpose = CUBLAS_OP_T;
+    check_blas(cublasLtMatmulDescSetAttribute(plan->operation, CUBLASLT_MATMUL_DESC_TRANSA, &transpose, sizeof(transpose)));
+    if (bias) {
+        const cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
+        check_blas(cublasLtMatmulDescSetAttribute(plan->operation, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)));
+        check_blas(cublasLtMatmulDescSetAttribute(plan->operation, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)));
+    }
+    check_blas(cublasLtMatrixLayoutCreate(&plan->weight, CUDA_R_16BF, width, columns, width));
+    check_blas(cublasLtMatrixLayoutCreate(&plan->input, CUDA_R_16BF, width, rows, width));
+    check_blas(cublasLtMatrixLayoutCreate(&plan->output, CUDA_R_16BF, columns, rows, columns));
+    check_blas(cublasLtMatmulPreferenceCreate(&plan->preference));
+    check_blas(cublasLtMatmulPreferenceSetAttribute(plan->preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                    &bf16_workspace_bytes, sizeof(bf16_workspace_bytes)));
+    int found = 0;
+    check_blas(cublasLtMatmulAlgoGetHeuristic(handle, plan->operation, plan->weight, plan->input, plan->output,
+                                              plan->output, plan->preference, 1, &plan->heuristic, &found));
+    if (found != 1) throw std::runtime_error("No cuBLASLt algorithm for Vidu BF16 projection");
+    return *plans.emplace(key, std::move(plan)).first->second;
+}
+
 Tensor kernels::bf16_linear(const Tensor& input, const Tensor& weight, const Tensor& bias) {
     const int rows = input.size(0), columns = weight.size(0), width = input.size(1);
     Tensor output({rows, columns}, DataType::BF16, Backend::CUDA);
     static thread_local BlasHandle handle;
-    MatmulPlan plan;
-    check_blas(cublasLtMatmulDescCreate(&plan.operation, CUBLAS_COMPUTE_32F, CUDA_R_32F));
-    const cublasOperation_t transpose = CUBLAS_OP_T;
-    check_blas(cublasLtMatmulDescSetAttribute(plan.operation, CUBLASLT_MATMUL_DESC_TRANSA, &transpose, sizeof(transpose)));
-    if (bias.data()) {
-        const cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
-        const void* pointer = bias.data();
-        check_blas(cublasLtMatmulDescSetAttribute(plan.operation, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)));
+    auto& plan = bf16_plan(handle.value, rows, columns, width, bias.data());
+    if (const void* pointer = bias.data()) {
         check_blas(cublasLtMatmulDescSetAttribute(plan.operation, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &pointer, sizeof(pointer)));
     }
-    check_blas(cublasLtMatrixLayoutCreate(&plan.weight, CUDA_R_16BF, width, columns, width));
-    check_blas(cublasLtMatrixLayoutCreate(&plan.input, CUDA_R_16BF, width, rows, width));
-    check_blas(cublasLtMatrixLayoutCreate(&plan.output, CUDA_R_16BF, columns, rows, columns));
-    check_blas(cublasLtMatmulPreferenceCreate(&plan.preference));
-    constexpr size_t workspace_bytes = 4 * 1024 * 1024;
-    check_blas(cublasLtMatmulPreferenceSetAttribute(plan.preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                                                   &workspace_bytes, sizeof(workspace_bytes)));
-    cublasLtMatmulHeuristicResult_t heuristic{};
-    int found = 0;
-    check_blas(cublasLtMatmulAlgoGetHeuristic(handle.value, plan.operation, plan.weight, plan.input, plan.output,
-                                           plan.output, plan.preference, 1, &heuristic, &found));
-    if (found != 1) throw std::runtime_error("No cuBLASLt algorithm for Vidu BF16 projection");
-    Tensor workspace({static_cast<int64_t>(workspace_bytes)}, DataType::UINT8, Backend::CUDA);
     const float one = 1, zero = 0;
     check_blas(cublasLtMatmul(handle.value, plan.operation, &one, weight.data(), plan.weight, input.data(), plan.input,
-        &zero, output.data(), plan.output, output.data(), plan.output, &heuristic.algo, workspace.data(), workspace_bytes, nullptr));
+        &zero, output.data(), plan.output, output.data(), plan.output, &plan.heuristic.algo,
+        bf16_workspace().data(), bf16_workspace_bytes, nullptr));
     return output;
 }
 
@@ -321,6 +343,584 @@ Tensor w4a16(const Tensor& input, const Tensor& weight, const Tensor& scale, con
     Tensor unpacked({weight.size(0), input.size(1)}, DataType::BF16, Backend::CUDA);
     unpack_int4(weight.data(), scale.data(), unpacked.data(), weight.numel(), nullptr);
     return kernels::bf16_linear(input, unpacked, bias);
+}
+
+__global__ void unpack_w8_kernel(const int8_t* weight, const float* scales, BF16* output,
+                                 int64_t count, int group_size) {
+    const int64_t index = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index < count) output[index] = __float2bfloat16_rn(weight[index] * scales[index / group_size]);
+}
+
+Tensor unpack_w8(const Tensor& weight, const Tensor& scale) {
+    Tensor output(weight.shape(), DataType::BF16, Backend::CUDA);
+    unpack_w8_kernel<<<blocks_for(weight.numel()), threads>>>(
+        static_cast<const int8_t*>(weight.data()), static_cast<const float*>(scale.data()),
+        static_cast<BF16*>(output.data()), weight.numel(), weight.size(1) / scale.size(1));
+    check_cuda(cudaGetLastError());
+    return output;
+}
+
+#if CUBLAS_VERSION >= 120800
+namespace {
+// cuBLASLt consumes one UE8M0 scale per 32 values along K. Its scale
+// matrix is tiled in 128-row by 4-group blocks, independent of transposition.
+template<DataType Source, bool SwiGLU = false>
+__global__ void quantize_mxfp8(const void* source, const void* source_scales,
+                               __nv_fp8_e4m3* values, uint8_t* scales,
+                               int rows, int matrix_rows, int groups, int source_group) {
+    const int segment = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    const int row = segment / groups, group = segment % groups;
+    const int scale_rows = (matrix_rows + 127) / 128 * 128;
+    if (row >= scale_rows) return;
+    const int lane = threadIdx.x % 32;
+    const int64_t index = int64_t(segment) * 32 + lane;
+    float value = 0.f;
+    if (row < rows) {
+        if constexpr (Source == DataType::UINT8) {
+            const auto pair = static_cast<const uint8_t*>(source)[index / 2];
+            const int nibble = (pair >> (4 * (lane % 2))) & 15;
+            value = (int(nibble ^ 8) - 8) * __half2float(static_cast<const __half*>(source_scales)[index / source_group]);
+        } else if constexpr (Source == DataType::INT8) {
+            value = static_cast<const int8_t*>(source)[index] * static_cast<const float*>(source_scales)[index / source_group];
+        } else if constexpr (SwiGLU) {
+            const int width = groups * 32;
+            const auto* gate = static_cast<const BF16*>(source) + index + int64_t(row) * width;
+            const float x = __bfloat162float(*gate);
+            value = __bfloat162float(__float2bfloat16_rn(__fdividef(x, 1.f + __expf(-x)) * __bfloat162float(gate[width])));
+        } else {
+            value = __bfloat162float(static_cast<const BF16*>(source)[index]);
+        }
+    }
+    float maximum = fabsf(value);
+    for (int offset = 16; offset; offset /= 2)
+        maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, offset));
+    const auto bits = __float_as_uint(fmaxf(maximum * (1.f / 448.f), 0x1p-120f));
+    const int exponent = min(max(int((bits >> 23) + ((bits & 0x7fffff) != 0)), 1), 254);
+    if (lane == 0) {
+        const int tile = row / 128 * (groups / 4) + group / 4;
+        const int offset = (row % 32) * 16 + (row % 128 / 32) * 4 + group % 4;
+        scales[tile * 512 + offset] = row < rows ? exponent : 0;
+    }
+    if (row < matrix_rows) {
+        const float inv_scale = __uint_as_float(uint32_t(254 - exponent) << 23);
+        values[index] = __nv_fp8_e4m3(value * inv_scale);
+    }
+}
+
+template<DataType Source, bool SwiGLU = false>
+std::pair<Tensor, Tensor> make_mxfp8(const Tensor& input, const Tensor& input_scale,
+                                     int width, int source_group) {
+    const int rows = input.size(0), matrix_rows = (rows + 15) / 16 * 16;
+    const int scale_rows = (matrix_rows + 127) / 128 * 128;
+    const int groups = width / 32;
+    Tensor values({matrix_rows, width}, DataType::FP8_E4M3, Backend::CUDA);
+    Tensor scales({int64_t(scale_rows) * groups}, DataType::UINT8, Backend::CUDA);
+    quantize_mxfp8<Source, SwiGLU><<<blocks_for(int64_t(scale_rows) * width), threads>>>(
+        input.data(), input_scale.data(), static_cast<__nv_fp8_e4m3*>(values.data()),
+        static_cast<uint8_t*>(scales.data()), rows, matrix_rows, groups, source_group);
+    check_cuda(cudaGetLastError());
+    return {std::move(values), std::move(scales)};
+}
+
+struct MxMatmulPlan : MatmulPlan {
+    cublasLtMatmulHeuristicResult_t heuristic{};
+};
+
+constexpr size_t mx_workspace_bytes = 32 * 1024 * 1024;
+
+Tensor& mx_workspace() {
+    static thread_local Tensor ws({static_cast<int64_t>(mx_workspace_bytes)}, DataType::UINT8, Backend::CUDA);
+    return ws;
+}
+
+std::pair<void*, void*> mx_input_scratch(int64_t val_bytes, int64_t scale_bytes) {
+    static thread_local Tensor vals, scs;
+    static thread_local int64_t vcap = 0, scap = 0;
+    if (val_bytes > vcap) {
+        vals = Tensor({val_bytes}, DataType::UINT8, Backend::CUDA);
+        vcap = val_bytes;
+    }
+    if (scale_bytes > scap) {
+        scs = Tensor({scale_bytes}, DataType::UINT8, Backend::CUDA);
+        scap = scale_bytes;
+    }
+    return {vals.data(), scs.data()};
+}
+
+MxMatmulPlan& mxfp8_plan(cublasLtHandle_t handle, int rows, int columns, int width, const void* bias,
+                          const void* weight_ptr, const void* input_ptr, void* output_ptr,
+                          const void* weight_scales, const void* input_scales) {
+    static thread_local std::map<std::tuple<int, int, int, bool>, std::unique_ptr<MxMatmulPlan>> plans;
+    const auto key = std::make_tuple(rows, columns, width, bias != nullptr);
+    if (const auto found = plans.find(key); found != plans.end()) return *found->second;
+    auto plan = std::make_unique<MxMatmulPlan>();
+    check_blas(cublasLtMatmulDescCreate(&plan->operation, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    const cublasOperation_t transpose = CUBLAS_OP_T;
+    check_blas(cublasLtMatmulDescSetAttribute(plan->operation, CUBLASLT_MATMUL_DESC_TRANSA, &transpose, sizeof(transpose)));
+    const auto mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+    check_blas(cublasLtMatmulDescSetAttribute(plan->operation, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &mode, sizeof(mode)));
+    check_blas(cublasLtMatmulDescSetAttribute(plan->operation, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &mode, sizeof(mode)));
+    check_blas(cublasLtMatmulDescSetAttribute(plan->operation, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &weight_scales, sizeof(weight_scales)));
+    check_blas(cublasLtMatmulDescSetAttribute(plan->operation, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &input_scales, sizeof(input_scales)));
+    if (bias) {
+        const cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
+        check_blas(cublasLtMatmulDescSetAttribute(plan->operation, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)));
+        check_blas(cublasLtMatmulDescSetAttribute(plan->operation, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)));
+    }
+    check_blas(cublasLtMatrixLayoutCreate(&plan->weight, CUDA_R_8F_E4M3, width, columns, width));
+    check_blas(cublasLtMatrixLayoutCreate(&plan->input, CUDA_R_8F_E4M3, width, rows, width));
+    check_blas(cublasLtMatrixLayoutCreate(&plan->output, CUDA_R_16BF, columns, rows, columns));
+    check_blas(cublasLtMatmulPreferenceCreate(&plan->preference));
+    check_blas(cublasLtMatmulPreferenceSetAttribute(plan->preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                   &mx_workspace_bytes, sizeof(mx_workspace_bytes)));
+    constexpr int max_algos = 32;
+    cublasLtMatmulHeuristicResult_t results[max_algos]{};
+    int found = 0;
+    check_blas(cublasLtMatmulAlgoGetHeuristic(handle, plan->operation, plan->weight, plan->input, plan->output,
+                                           plan->output, plan->preference, max_algos, results, &found));
+    if (found < 1) throw std::runtime_error("No cuBLASLt algorithm for Vidu MXFP8 projection");
+    int best_idx = 0;
+    if (found > 1) {
+        cudaEvent_t ev0{}, ev1{};
+        check_cuda(cudaEventCreate(&ev0));
+        check_cuda(cudaEventCreate(&ev1));
+        const float one = 1, zero = 0;
+        void* ws_ptr = mx_workspace().data();
+        float best_ms = 1e30f;
+        for (int i = 0; i < found; ++i) {
+            if (results[i].state != CUBLAS_STATUS_SUCCESS) continue;
+            if (cublasLtMatmul(handle, plan->operation, &one, weight_ptr, plan->weight, input_ptr, plan->input,
+                               &zero, output_ptr, plan->output, output_ptr, plan->output, &results[i].algo,
+                               ws_ptr, mx_workspace_bytes, nullptr) != CUBLAS_STATUS_SUCCESS) continue;
+            if (cublasLtMatmul(handle, plan->operation, &one, weight_ptr, plan->weight, input_ptr, plan->input,
+                               &zero, output_ptr, plan->output, output_ptr, plan->output, &results[i].algo,
+                               ws_ptr, mx_workspace_bytes, nullptr) != CUBLAS_STATUS_SUCCESS) continue;
+            check_cuda(cudaEventRecord(ev0, nullptr));
+            constexpr int reps = 5;
+            bool ok = true;
+            for (int r = 0; r < reps; ++r) {
+                if (cublasLtMatmul(handle, plan->operation, &one, weight_ptr, plan->weight, input_ptr, plan->input,
+                                   &zero, output_ptr, plan->output, output_ptr, plan->output, &results[i].algo,
+                                   ws_ptr, mx_workspace_bytes, nullptr) != CUBLAS_STATUS_SUCCESS) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) continue;
+            check_cuda(cudaEventRecord(ev1, nullptr));
+            check_cuda(cudaEventSynchronize(ev1));
+            float ms = 1e30f;
+            check_cuda(cudaEventElapsedTime(&ms, ev0, ev1));
+            if (ms < best_ms) {
+                best_ms = ms;
+                best_idx = i;
+            }
+        }
+        cudaEventDestroy(ev0);
+        cudaEventDestroy(ev1);
+    }
+    plan->heuristic = results[best_idx];
+    return *plans.emplace(key, std::move(plan)).first->second;
+}
+} // namespace
+#endif
+
+std::pair<Tensor, Tensor> pack_mxfp8(const Tensor& weight, const Tensor& scale) {
+#if CUBLAS_VERSION >= 120800
+    int device = 0, major = 0;
+    check_cuda(cudaGetDevice(&device));
+    check_cuda(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+    if (major < 10) throw std::runtime_error("Vidu MXFP8 projection requires NVIDIA Blackwell or newer");
+    const bool int4 = weight.dtype() == DataType::UINT8;
+    const int width = weight.size(1) * (int4 ? 2 : 1);
+    if (width % 128 || weight.size(0) % 16) throw std::invalid_argument("Invalid Vidu MXFP8 projection dimensions");
+    const int group = width / scale.size(1);
+    return int4 ? make_mxfp8<DataType::UINT8>(weight, scale, width, group)
+                : make_mxfp8<DataType::INT8>(weight, scale, width, group);
+#else
+    throw std::runtime_error("Vidu MXFP8 projection requires cuBLAS 12.8 or newer");
+#endif
+}
+
+Tensor mxfp8_linear(const Tensor& input, const Tensor& weight, const Tensor& scale, const Tensor& bias, bool swiglu) {
+#if CUBLAS_VERSION >= 120800
+    const int width = weight.size(1), columns = weight.size(0);
+    const int raw_rows = input.size(0);
+    const int rows = (raw_rows + 15) / 16 * 16;
+    const int scale_rows = (rows + 127) / 128 * 128;
+    const int groups = width / 32;
+    auto [val_ptr, sc_ptr] = mx_input_scratch(int64_t(rows) * width, int64_t(scale_rows) * groups);
+    if (swiglu) {
+        quantize_mxfp8<DataType::BF16, true><<<blocks_for(int64_t(scale_rows) * width), threads>>>(
+            input.data(), nullptr, static_cast<__nv_fp8_e4m3*>(val_ptr), static_cast<uint8_t*>(sc_ptr),
+            raw_rows, rows, groups, 0);
+    } else {
+        quantize_mxfp8<DataType::BF16, false><<<blocks_for(int64_t(scale_rows) * width), threads>>>(
+            input.data(), nullptr, static_cast<__nv_fp8_e4m3*>(val_ptr), static_cast<uint8_t*>(sc_ptr),
+            raw_rows, rows, groups, 0);
+    }
+    check_cuda(cudaGetLastError());
+    Tensor output({rows, columns}, DataType::BF16, Backend::CUDA);
+    static thread_local BlasHandle handle;
+    const void* weight_scales = scale.data();
+    const void* input_scales = sc_ptr;
+    auto& plan = mxfp8_plan(handle.value, rows, columns, width, bias.data(),
+                            weight.data(), val_ptr, output.data(), weight_scales, input_scales);
+    check_blas(cublasLtMatmulDescSetAttribute(plan.operation, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &weight_scales, sizeof(weight_scales)));
+    check_blas(cublasLtMatmulDescSetAttribute(plan.operation, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &input_scales, sizeof(input_scales)));
+    if (const void* offset = bias.data()) {
+        check_blas(cublasLtMatmulDescSetAttribute(plan.operation, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &offset, sizeof(offset)));
+    }
+    const float one = 1, zero = 0;
+    check_blas(cublasLtMatmul(handle.value, plan.operation, &one, weight.data(), plan.weight, val_ptr, plan.input,
+        &zero, output.data(), plan.output, output.data(), plan.output, &plan.heuristic.algo,
+        mx_workspace().data(), mx_workspace_bytes, nullptr));
+    return output.slice_first_dim(0, raw_rows);
+#else
+    throw std::runtime_error("Vidu MXFP8 projection requires cuBLAS 12.8 or newer");
+#endif
+}
+
+#if CUBLAS_VERSION >= 120800
+namespace {
+template<bool Fp32Scale>
+__global__ void quantize_rms_mxfp8_4096(const BF16* __restrict__ input, const void* __restrict__ rms_scale,
+                                        __nv_fp8_e4m3* __restrict__ values, uint8_t* __restrict__ scales,
+                                        int rows, int matrix_rows, int prefix) {
+    // 1 block per row (up to scale_rows), 256 threads = 8 warps, width = 4096 = 128 groups of 32.
+    constexpr int width = 4096;
+    constexpr int groups = 128;
+    const int row = blockIdx.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (row >= rows) {
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const int group = warp + i * 8;
+            if (lane == 0) {
+                const int tile = (row / 128) * (groups / 4) + (group / 4);
+                const int offset = (row % 32) * 16 + ((row % 128) / 32) * 4 + (group % 4);
+                scales[tile * 512 + offset] = 0;
+            }
+            if (row < matrix_rows) {
+                values[int64_t(row) * width + group * 32 + lane] = __nv_fp8_e4m3(0.f);
+            }
+        }
+        return;
+    }
+    const BF16* row_ptr = input + int64_t(row) * width;
+    float vals[16];
+    float sum = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int c = (warp + i * 8) * 32 + lane;
+        const float v = __bfloat162float(row_ptr[c]);
+        vals[i] = v;
+        sum += v * v;
+    }
+    for (int offset = 16; offset; offset >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, offset);
+    __shared__ float warp_sums[8];
+    __shared__ float inv_rms;
+    if (lane == 0) warp_sums[warp] = sum;
+    __syncthreads();
+    if (warp == 0) {
+        float total = lane < 8 ? warp_sums[lane] : 0.f;
+        for (int offset = 4; offset; offset >>= 1) total += __shfl_xor_sync(0xffffffff, total, offset);
+        if (lane == 0) inv_rms = rsqrtf(total * (1.f / 4096.f) + 1e-6f);
+    }
+    __syncthreads();
+    const float inv = inv_rms;
+    const int srow = (Fp32Scale && prefix && row >= prefix) ? 1 : 0;
+    const float* fscale = Fp32Scale ? static_cast<const float*>(rms_scale) + srow * width : nullptr;
+    const BF16* bscale = Fp32Scale ? nullptr : static_cast<const BF16*>(rms_scale);
+    __nv_fp8_e4m3* out_row = values + int64_t(row) * width;
+    const int tile_row_base = (row / 128) * (groups / 4);
+    const int scale_row_off = (row % 32) * 16 + ((row % 128) / 32) * 4;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int group = warp + i * 8;
+        const int c = group * 32 + lane;
+        float v;
+        if constexpr (Fp32Scale) {
+            v = __bfloat162float(__float2bfloat16_rn(vals[i] * inv * fscale[c]));
+        } else {
+            v = __bfloat162float(__hmul(__float2bfloat16_rn(vals[i] * inv), bscale[c]));
+        }
+        float maximum = fabsf(v);
+        for (int offset = 16; offset; offset >>= 1)
+            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, offset));
+        const auto bits = __float_as_uint(fmaxf(maximum * (1.f / 448.f), 0x1p-120f));
+        const int exponent = min(max(int((bits >> 23) + ((bits & 0x7fffff) != 0)), 1), 254);
+        if (lane == 0) {
+            const int tile = tile_row_base + (group / 4);
+            scales[tile * 512 + scale_row_off + (group % 4)] = exponent;
+        }
+        const float inv_scale = __uint_as_float(uint32_t(254 - exponent) << 23);
+        out_row[c] = __nv_fp8_e4m3(v * inv_scale);
+    }
+}
+
+template<bool Fp32Scale>
+__global__ void quantize_rms_residual_mxfp8_4096(const BF16* __restrict__ proj_out, const BF16* __restrict__ residual,
+                                                 const void* __restrict__ scale1, const void* __restrict__ scale2,
+                                                 BF16* __restrict__ updated_out,
+                                                 __nv_fp8_e4m3* __restrict__ values, uint8_t* __restrict__ scales,
+                                                 int rows, int matrix_rows, int prefix) {
+    constexpr int width = 4096;
+    constexpr int groups = 128;
+    const int row = blockIdx.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (row >= rows) {
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const int group = warp + i * 8;
+            if (lane == 0) {
+                const int tile = (row / 128) * (groups / 4) + (group / 4);
+                const int offset = (row % 32) * 16 + ((row % 128) / 32) * 4 + (group % 4);
+                scales[tile * 512 + offset] = 0;
+            }
+            if (row < matrix_rows) {
+                values[int64_t(row) * width + group * 32 + lane] = __nv_fp8_e4m3(0.f);
+            }
+        }
+        return;
+    }
+    const BF16* p_row = proj_out + int64_t(row) * width;
+    const BF16* r_row = residual + int64_t(row) * width;
+    BF16* u_row = updated_out + int64_t(row) * width;
+    float vals[16];
+    float sum1 = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int c = (warp + i * 8) * 32 + lane;
+        const float v = __bfloat162float(p_row[c]);
+        vals[i] = v;
+        sum1 += v * v;
+    }
+    for (int offset = 16; offset; offset >>= 1) sum1 += __shfl_xor_sync(0xffffffff, sum1, offset);
+    __shared__ float warp_sums[8];
+    __shared__ float inv_rms;
+    if (lane == 0) warp_sums[warp] = sum1;
+    __syncthreads();
+    if (warp == 0) {
+        float total = lane < 8 ? warp_sums[lane] : 0.f;
+        for (int offset = 4; offset; offset >>= 1) total += __shfl_xor_sync(0xffffffff, total, offset);
+        if (lane == 0) inv_rms = rsqrtf(total * (1.f / 4096.f) + 1e-6f);
+    }
+    __syncthreads();
+    const float inv1 = inv_rms;
+    const int srow = (Fp32Scale && prefix && row >= prefix) ? 1 : 0;
+    const float* fs1 = Fp32Scale ? static_cast<const float*>(scale1) + srow * width : nullptr;
+    const float* fs2 = Fp32Scale ? static_cast<const float*>(scale2) + srow * width : nullptr;
+    const BF16* bs1 = Fp32Scale ? nullptr : static_cast<const BF16*>(scale1);
+    const BF16* bs2 = Fp32Scale ? nullptr : static_cast<const BF16*>(scale2);
+    float sum2 = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int c = (warp + i * 8) * 32 + lane;
+        BF16 scaled;
+        if constexpr (Fp32Scale) {
+            scaled = __float2bfloat16_rn(vals[i] * inv1 * fs1[c]);
+        } else {
+            scaled = __hmul(__float2bfloat16_rn(vals[i] * inv1), bs1[c]);
+        }
+        const BF16 upd = __hadd(r_row[c], scaled);
+        u_row[c] = upd;
+        const float uf = __bfloat162float(upd);
+        vals[i] = uf;
+        sum2 += uf * uf;
+    }
+    for (int offset = 16; offset; offset >>= 1) sum2 += __shfl_xor_sync(0xffffffff, sum2, offset);
+    if (lane == 0) warp_sums[warp] = sum2;
+    __syncthreads();
+    if (warp == 0) {
+        float total = lane < 8 ? warp_sums[lane] : 0.f;
+        for (int offset = 4; offset; offset >>= 1) total += __shfl_xor_sync(0xffffffff, total, offset);
+        if (lane == 0) inv_rms = rsqrtf(total * (1.f / 4096.f) + 1e-6f);
+    }
+    __syncthreads();
+    const float inv2 = inv_rms;
+    __nv_fp8_e4m3* out_row = values + int64_t(row) * width;
+    const int tile_row_base = (row / 128) * (groups / 4);
+    const int scale_row_off = (row % 32) * 16 + ((row % 128) / 32) * 4;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int group = warp + i * 8;
+        const int c = group * 32 + lane;
+        float v;
+        if constexpr (Fp32Scale) {
+            v = __bfloat162float(__float2bfloat16_rn(vals[i] * inv2 * fs2[c]));
+        } else {
+            v = __bfloat162float(__hmul(__float2bfloat16_rn(vals[i] * inv2), bs2[c]));
+        }
+        float maximum = fabsf(v);
+        for (int offset = 16; offset; offset >>= 1)
+            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, offset));
+        const auto bits = __float_as_uint(fmaxf(maximum * (1.f / 448.f), 0x1p-120f));
+        const int exponent = min(max(int((bits >> 23) + ((bits & 0x7fffff) != 0)), 1), 254);
+        if (lane == 0) {
+            const int tile = tile_row_base + (group / 4);
+            scales[tile * 512 + scale_row_off + (group % 4)] = exponent;
+        }
+        const float inv_scale = __uint_as_float(uint32_t(254 - exponent) << 23);
+        out_row[c] = __nv_fp8_e4m3(v * inv_scale);
+    }
+}
+} // namespace
+#endif
+
+Tensor mxfp8_rms_linear(const Tensor& input, const Tensor& rms_scale, int prefix,
+                        const Tensor& weight, const Tensor& scale, const Tensor& bias) {
+#if CUBLAS_VERSION >= 120800
+    const int width = weight.size(1), columns = weight.size(0);
+    const int raw_rows = input.size(0);
+    const int rows = (raw_rows + 15) / 16 * 16;
+    const int scale_rows = (rows + 127) / 128 * 128;
+    const int groups = width / 32;
+    auto [val_ptr, sc_ptr] = mx_input_scratch(int64_t(rows) * width, int64_t(scale_rows) * groups);
+    if (rms_scale.dtype() == DataType::FP32) {
+        quantize_rms_mxfp8_4096<true><<<scale_rows, 256>>>(
+            static_cast<const BF16*>(input.data()), rms_scale.data(),
+            static_cast<__nv_fp8_e4m3*>(val_ptr), static_cast<uint8_t*>(sc_ptr),
+            raw_rows, rows, prefix);
+    } else {
+        quantize_rms_mxfp8_4096<false><<<scale_rows, 256>>>(
+            static_cast<const BF16*>(input.data()), rms_scale.data(),
+            static_cast<__nv_fp8_e4m3*>(val_ptr), static_cast<uint8_t*>(sc_ptr),
+            raw_rows, rows, 0);
+    }
+    check_cuda(cudaGetLastError());
+    Tensor output({rows, columns}, DataType::BF16, Backend::CUDA);
+    static thread_local BlasHandle handle;
+    const void* weight_scales = scale.data();
+    const void* input_scales = sc_ptr;
+    auto& plan = mxfp8_plan(handle.value, rows, columns, width, bias.data(),
+                            weight.data(), val_ptr, output.data(), weight_scales, input_scales);
+    check_blas(cublasLtMatmulDescSetAttribute(plan.operation, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &weight_scales, sizeof(weight_scales)));
+    check_blas(cublasLtMatmulDescSetAttribute(plan.operation, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &input_scales, sizeof(input_scales)));
+    if (const void* offset = bias.data()) {
+        check_blas(cublasLtMatmulDescSetAttribute(plan.operation, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &offset, sizeof(offset)));
+    }
+    const float one = 1, zero = 0;
+    check_blas(cublasLtMatmul(handle.value, plan.operation, &one, weight.data(), plan.weight, val_ptr, plan.input,
+        &zero, output.data(), plan.output, output.data(), plan.output, &plan.heuristic.algo,
+        mx_workspace().data(), mx_workspace_bytes, nullptr));
+    return output.slice_first_dim(0, raw_rows);
+#else
+    throw std::runtime_error("Vidu MXFP8 projection requires cuBLAS 12.8 or newer");
+#endif
+}
+
+std::pair<Tensor, Tensor> mxfp8_rms_residual_linear(const Tensor& proj_out, const Tensor& residual,
+                                                    const Tensor& scale1, const Tensor& scale2, int prefix,
+                                                    const Tensor& weight, const Tensor& scale, const Tensor& bias) {
+#if CUBLAS_VERSION >= 120800
+    const int width = weight.size(1), columns = weight.size(0);
+    const int raw_rows = proj_out.size(0);
+    const int rows = (raw_rows + 15) / 16 * 16;
+    const int scale_rows = (rows + 127) / 128 * 128;
+    const int groups = width / 32;
+    auto [val_ptr, sc_ptr] = mx_input_scratch(int64_t(rows) * width, int64_t(scale_rows) * groups);
+    Tensor updated(proj_out.shape(), DataType::BF16, Backend::CUDA);
+    if (scale1.dtype() == DataType::FP32) {
+        quantize_rms_residual_mxfp8_4096<true><<<scale_rows, 256>>>(
+            static_cast<const BF16*>(proj_out.data()), static_cast<const BF16*>(residual.data()),
+            scale1.data(), scale2.data(), static_cast<BF16*>(updated.data()),
+            static_cast<__nv_fp8_e4m3*>(val_ptr), static_cast<uint8_t*>(sc_ptr),
+            raw_rows, rows, prefix);
+    } else {
+        quantize_rms_residual_mxfp8_4096<false><<<scale_rows, 256>>>(
+            static_cast<const BF16*>(proj_out.data()), static_cast<const BF16*>(residual.data()),
+            scale1.data(), scale2.data(), static_cast<BF16*>(updated.data()),
+            static_cast<__nv_fp8_e4m3*>(val_ptr), static_cast<uint8_t*>(sc_ptr),
+            raw_rows, rows, 0);
+    }
+    check_cuda(cudaGetLastError());
+    Tensor output({rows, columns}, DataType::BF16, Backend::CUDA);
+    static thread_local BlasHandle handle;
+    const void* weight_scales = scale.data();
+    const void* input_scales = sc_ptr;
+    auto& plan = mxfp8_plan(handle.value, rows, columns, width, bias.data(),
+                            weight.data(), val_ptr, output.data(), weight_scales, input_scales);
+    check_blas(cublasLtMatmulDescSetAttribute(plan.operation, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &weight_scales, sizeof(weight_scales)));
+    check_blas(cublasLtMatmulDescSetAttribute(plan.operation, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &input_scales, sizeof(input_scales)));
+    if (const void* offset = bias.data()) {
+        check_blas(cublasLtMatmulDescSetAttribute(plan.operation, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &offset, sizeof(offset)));
+    }
+    const float one = 1, zero = 0;
+    check_blas(cublasLtMatmul(handle.value, plan.operation, &one, weight.data(), plan.weight, val_ptr, plan.input,
+        &zero, output.data(), plan.output, output.data(), plan.output, &plan.heuristic.algo,
+        mx_workspace().data(), mx_workspace_bytes, nullptr));
+    return {std::move(updated), output.slice_first_dim(0, raw_rows)};
+#else
+    throw std::runtime_error("Vidu MXFP8 projection requires cuBLAS 12.8 or newer");
+#endif
+}
+
+bool mxfp8_supported() {
+#if CUBLAS_VERSION >= 120800
+    int device = 0, major = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) return false;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess) return false;
+    return major >= 10;
+#else
+    return false;
+#endif
+}
+
+void pack_int4_to_mxfp8_raw(const void* packed, const void* scale, void* out_fp8, void* out_scales,
+                            int rows, int width, int source_group, void* stream) {
+#if CUBLAS_VERSION >= 120800
+    const int matrix_rows = (rows + 15) / 16 * 16;
+    const int scale_rows = (matrix_rows + 127) / 128 * 128;
+    const int groups = width / 32;
+    quantize_mxfp8<DataType::UINT8, false><<<blocks_for(int64_t(scale_rows) * width), threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        packed, scale, static_cast<__nv_fp8_e4m3*>(out_fp8), static_cast<uint8_t*>(out_scales),
+        rows, matrix_rows, groups, source_group);
+    check_cuda(cudaGetLastError());
+#else
+    throw std::runtime_error("Vidu MXFP8 projection requires cuBLAS 12.8 or newer");
+#endif
+}
+
+void mxfp8_linear_raw(const void* input_bf16, int raw_rows, int width,
+                      const void* weight_fp8, const void* weight_scales, int columns,
+                      void* output_bf16, void* stream_ptr) {
+#if CUBLAS_VERSION >= 120800
+    auto stream = static_cast<cudaStream_t>(stream_ptr);
+    const int rows = (raw_rows + 15) / 16 * 16;
+    const int scale_rows = (rows + 127) / 128 * 128;
+    const int groups = width / 32;
+    Tensor values({rows, width}, DataType::FP8_E4M3, Backend::CUDA);
+    Tensor scales({int64_t(scale_rows) * groups}, DataType::UINT8, Backend::CUDA);
+    quantize_mxfp8<DataType::BF16, false><<<blocks_for(int64_t(scale_rows) * width), threads, 0, stream>>>(
+        input_bf16, nullptr, static_cast<__nv_fp8_e4m3*>(values.data()), static_cast<uint8_t*>(scales.data()),
+        raw_rows, rows, groups, 0);
+    check_cuda(cudaGetLastError());
+    Tensor padded_out;
+    void* out_ptr = output_bf16;
+    if (rows != raw_rows) {
+        padded_out = Tensor({rows, columns}, DataType::BF16, Backend::CUDA);
+        out_ptr = padded_out.data();
+    }
+    static thread_local BlasHandle handle;
+    const void* input_scales = scales.data();
+    auto& plan = mxfp8_plan(handle.value, rows, columns, width, nullptr,
+                            weight_fp8, values.data(), out_ptr, weight_scales, input_scales);
+    check_blas(cublasLtMatmulDescSetAttribute(plan.operation, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &weight_scales, sizeof(weight_scales)));
+    check_blas(cublasLtMatmulDescSetAttribute(plan.operation, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &input_scales, sizeof(input_scales)));
+    const float one = 1, zero = 0;
+    check_blas(cublasLtMatmul(handle.value, plan.operation, &one, weight_fp8, plan.weight, values.data(), plan.input,
+        &zero, out_ptr, plan.output, out_ptr, plan.output, &plan.heuristic.algo,
+        mx_workspace().data(), mx_workspace_bytes, stream));
+    if (rows != raw_rows) {
+        check_cuda(cudaMemcpyAsync(output_bf16, out_ptr, size_t(raw_rows) * columns * sizeof(BF16),
+                                   cudaMemcpyDeviceToDevice, stream));
+    }
+#else
+    throw std::runtime_error("Vidu MXFP8 projection requires cuBLAS 12.8 or newer");
+#endif
 }
 
 std::pair<Tensor, Tensor> pack_w8(const Tensor& weight, const Tensor& scale) {
@@ -405,6 +1005,310 @@ Tensor add_bilinear_2x(const Tensor& input, const Tensor& skip) {
         static_cast<const float*>(skip.data()), static_cast<float*>(output.data()), output.numel(), skip.size(3), skip.size(4));
     check_cuda(cudaGetLastError());
     return output;
+}
+
+__global__ void vae_rms_norm_kernel(const BF16* __restrict__ input, const BF16* __restrict__ gamma,
+                                    BF16* __restrict__ output, int outer, int channels, int spatial, bool apply_silu) {
+    const int s = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n = blockIdx.y;
+    if (s >= spatial || n >= outer) return;
+    const int64_t base = int64_t(n) * channels * spatial + s;
+    float sum = 0.f;
+    for (int c = 0; c < channels; ++c) {
+        const float v = __bfloat162float(input[base + int64_t(c) * spatial]);
+        sum += v * v;
+    }
+    const float inv = sqrtf(float(channels)) / fmaxf(sqrtf(sum), 1e-12f);
+    for (int c = 0; c < channels; ++c) {
+        const int64_t idx = base + int64_t(c) * spatial;
+        float v = __bfloat162float(input[idx]) * inv * __bfloat162float(gamma[c]);
+        if (apply_silu) v = __fdiv_rn(v, 1.f + expf(-v));
+        output[idx] = __float2bfloat16_rn(v);
+    }
+}
+
+void vae_rms_norm_bf16(const void* input, const void* gamma, void* output,
+                       int outer, int channels, int spatial, bool apply_silu, void* stream) {
+    const dim3 grid((spatial + threads - 1) / threads, outer);
+    vae_rms_norm_kernel<<<grid, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const BF16*>(input), static_cast<const BF16*>(gamma),
+        static_cast<BF16*>(output), outer, channels, spatial, apply_silu);
+    check_cuda(cudaGetLastError());
+}
+
+__global__ void vae_rms_norm_cl_kernel(const BF16* __restrict__ input, const BF16* __restrict__ gamma,
+                                       BF16* __restrict__ output, int64_t pixels, int channels, bool apply_silu) {
+    // Channels-last [pixels, channels] BF16; 1 warp per pixel, 8 warps per block.
+    const int64_t p = int64_t(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (p >= pixels) return;
+    const int lane = threadIdx.x & 31;
+    const BF16* src = input + p * channels;
+    BF16* dst = output + p * channels;
+    if (channels <= 512) {
+        float vals[16];
+        float sum = 0.f;
+        int n = 0;
+        for (int c = lane; c < channels; c += 32, ++n) {
+            const float v = __bfloat162float(src[c]);
+            vals[n] = v;
+            sum += v * v;
+        }
+        for (int off = 16; off; off >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, off);
+        const float inv = sqrtf(float(channels)) / fmaxf(sqrtf(sum), 1e-12f);
+        n = 0;
+        for (int c = lane; c < channels; c += 32, ++n) {
+            float v = vals[n] * inv * __bfloat162float(gamma[c]);
+            if (apply_silu) v = __fdividef(v, 1.f + __expf(-v));
+            dst[c] = __float2bfloat16_rn(v);
+        }
+        return;
+    }
+    float sum = 0.f;
+    for (int c = lane; c < channels; c += 32) {
+        const float v = __bfloat162float(src[c]);
+        sum += v * v;
+    }
+    for (int off = 16; off; off >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, off);
+    const float inv = sqrtf(float(channels)) / fmaxf(sqrtf(sum), 1e-12f);
+    for (int c = lane; c < channels; c += 32) {
+        float v = __bfloat162float(src[c]) * inv * __bfloat162float(gamma[c]);
+        if (apply_silu) v = __fdividef(v, 1.f + __expf(-v));
+        dst[c] = __float2bfloat16_rn(v);
+    }
+}
+
+void vae_rms_norm_bf16_cl(const void* input, const void* gamma, void* output,
+                          int64_t pixels, int channels, bool apply_silu, void* stream) {
+    const int warps_per_block = threads / 32;
+    const int64_t blocks = (pixels + warps_per_block - 1) / warps_per_block;
+    vae_rms_norm_cl_kernel<<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const BF16*>(input), static_cast<const BF16*>(gamma),
+        static_cast<BF16*>(output), pixels, channels, apply_silu);
+    check_cuda(cudaGetLastError());
+}
+
+__global__ void vae_temporal_unpack_cl_kernel(const BF16* __restrict__ input, BF16* __restrict__ output,
+                                              int frames, int plane, int depth) {
+    // input: [frames, plane, 2, depth], output: [frames, 2, plane, depth]
+    const int64_t total = int64_t(frames) * 2 * plane * depth;
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int d = idx % depth;
+    const int64_t rem = idx / depth;
+    const int p = rem % plane;
+    const int64_t f2 = rem / plane;
+    const int tr = f2 & 1;
+    const int f = f2 >> 1;
+    output[idx] = input[(int64_t(f) * plane + p) * (2 * depth) + tr * depth + d];
+}
+
+void vae_temporal_unpack_bf16_cl(const void* input, void* output, int frames, int height, int width,
+                                 int depth, void* stream) {
+    const int plane = height * width;
+    const int64_t total = int64_t(frames) * 2 * plane * depth;
+    vae_temporal_unpack_cl_kernel<<<blocks_for(total), threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const BF16*>(input), static_cast<BF16*>(output), frames, plane, depth);
+    check_cuda(cudaGetLastError());
+}
+
+__global__ void vae_add_upsample_shortcut_cl_kernel(const BF16* __restrict__ input, BF16* __restrict__ dst,
+                                                    int in_c, int out_c, int out_frames, int skip_frames,
+                                                    int temporal, int in_h, int in_w, int repeat_factor) {
+    const int out_h = in_h * 2, out_w = in_w * 2;
+    const int64_t total = int64_t(out_frames) * out_h * out_w * out_c;
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int d = idx % out_c;
+    const int64_t p = idx / out_c;
+    const int ox = p % out_w;
+    const int64_t p2 = p / out_w;
+    const int oy = p2 % out_h;
+    const int ot = p2 / out_h;
+    const int tf = ot + skip_frames;
+    const int it = tf / temporal;
+    const int tr = tf % temporal;
+    const int iy = oy >> 1, hy = oy & 1;
+    const int ix = ox >> 1, wx = ox & 1;
+    const int c_rep = ((d * temporal + tr) * 2 + hy) * 2 + wx;
+    const int ic = c_rep / repeat_factor;
+    const int64_t src_idx = ((int64_t(it) * in_h + iy) * in_w + ix) * in_c + ic;
+    dst[idx] = __hadd(dst[idx], input[src_idx]);
+}
+
+void vae_add_upsample_shortcut_bf16_cl(const void* input, void* dst, int in_channels, int out_channels,
+                                       int in_frames, int out_frames, int skip_frames, int temporal,
+                                       int in_h, int in_w, void* stream) {
+    (void)in_frames;
+    const int repeat_factor = (out_channels * temporal * 4) / in_channels;
+    const int64_t total = int64_t(out_frames) * (in_h * 2) * (in_w * 2) * out_channels;
+    vae_add_upsample_shortcut_cl_kernel<<<blocks_for(total), threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const BF16*>(input), static_cast<BF16*>(dst),
+        in_channels, out_channels, out_frames, skip_frames, temporal, in_h, in_w, repeat_factor);
+    check_cuda(cudaGetLastError());
+}
+
+__global__ void vae_decode_finalize_cl_kernel(const BF16* __restrict__ input, float* __restrict__ output,
+                                              int frames, int in_h, int in_w) {
+    // input: NDHWC [frames, in_h, in_w, 12], output: NCHW [frames, 3, in_h*2, in_w*2] FP32 clamped [-1,1]
+    const int out_h = in_h * 2, out_w = in_w * 2;
+    const int64_t plane_out = int64_t(out_h) * out_w;
+    const int64_t total_px = int64_t(frames) * plane_out;
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_px) return;
+    const int f = idx / plane_out;
+    const int64_t p = idx % plane_out;
+    const int oy = p / out_w, ox = p % out_w;
+    const int iy = oy >> 1, hy = oy & 1;
+    const int ix = ox >> 1, wx = ox & 1;
+    const BF16* src = input + ((int64_t(f) * in_h + iy) * in_w + ix) * 12;
+    float* dst_frame = output + int64_t(f) * 3 * plane_out + p;
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        const float v = __bfloat162float(src[c * 4 + wx * 2 + hy]);
+        dst_frame[c * plane_out] = fminf(1.f, fmaxf(-1.f, v));
+    }
+}
+
+void vae_decode_finalize_bf16_cl_to_fp32_nchw(const void* input, float* output, int frames, int in_h, int in_w,
+                                              void* stream) {
+    const int64_t total_px = int64_t(frames) * (in_h * 2) * (in_w * 2);
+    vae_decode_finalize_cl_kernel<<<blocks_for(total_px), threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const BF16*>(input), output, frames, in_h, in_w);
+    check_cuda(cudaGetLastError());
+}
+
+__global__ void pixel_shuffle_2x_prelu_nhwc_kernel(const __half* __restrict__ input, const __half* __restrict__ slope,
+                                                   __half* __restrict__ output, int batch, int out_c,
+                                                   int in_h, int in_w, int slope_count) {
+    // input is NHWC [batch, in_h, in_w, out_c * 4]
+    // output is NHWC [batch, in_h * 2, in_w * 2, out_c]
+    const int64_t total = int64_t(batch) * in_h * 2 * in_w * 2 * out_c;
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int c = idx % out_c;
+    const int64_t p = idx / out_c;
+    const int ow = p % (in_w * 2);
+    const int64_t p2 = p / (in_w * 2);
+    const int oh = p2 % (in_h * 2);
+    const int b = p2 / (in_h * 2);
+    const int ih = oh >> 1, iw = ow >> 1;
+    const int phase = ((oh & 1) << 1) | (ow & 1);
+    const int ic = c * 4 + phase;
+    const int64_t in_idx = ((int64_t(b) * in_h + ih) * in_w + iw) * (out_c * 4) + ic;
+    if (!slope) {
+        output[idx] = input[in_idx];
+        return;
+    }
+    float v = __half2float(input[in_idx]);
+    if (v < 0.f) v *= __half2float(slope[slope_count == 1 ? 0 : c]);
+    output[idx] = __float2half_rn(v);
+}
+
+void pixel_shuffle_2x_prelu_nhwc_fp16(const void* input, const void* slope, void* output,
+                                      int batch, int out_channels, int in_h, int in_w, int slope_count, void* stream) {
+    const int64_t total = int64_t(batch) * in_h * 2 * in_w * 2 * out_channels;
+    pixel_shuffle_2x_prelu_nhwc_kernel<<<blocks_for(total), threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __half*>(input), static_cast<const __half*>(slope),
+        static_cast<__half*>(output), batch, out_channels, in_h, in_w, slope_count);
+    check_cuda(cudaGetLastError());
+}
+
+__global__ void prelu_inplace_nhwc_kernel(__half* __restrict__ data, const __half* __restrict__ slope,
+                                          int64_t total_vec, int channels_vec, int slope_count) {
+    // channels must be divisible by 8 (e.g. 128), data is 16-byte aligned NHWC
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_vec) return;
+    const int cv = idx % channels_vec;
+    uint4 pack = reinterpret_cast<const uint4*>(data)[idx];
+    __half* h = reinterpret_cast<__half*>(&pack);
+    if (slope_count == 1) {
+        const float s = __half2float(slope[0]);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float v = __half2float(h[i]);
+            if (v < 0.f) h[i] = __float2half_rn(v * s);
+        }
+    } else {
+        const int c0 = cv * 8;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float v = __half2float(h[i]);
+            if (v < 0.f) h[i] = __float2half_rn(v * __half2float(slope[c0 + i]));
+        }
+    }
+    reinterpret_cast<uint4*>(data)[idx] = pack;
+}
+
+void prelu_inplace_nhwc_fp16(void* data, const void* slope, int64_t pixels, int channels, int slope_count, void* stream) {
+    const int channels_vec = channels / 8;
+    const int64_t total_vec = pixels * channels_vec;
+    prelu_inplace_nhwc_kernel<<<blocks_for(total_vec), threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<__half*>(data), static_cast<const __half*>(slope), total_vec, channels_vec, slope_count);
+    check_cuda(cudaGetLastError());
+}
+
+__global__ void concat_nhwc_fp16_kernel(const uint4* __restrict__ a, const uint4* __restrict__ b,
+                                        uint4* __restrict__ out, int64_t pixels, int vec_c) {
+    const int64_t total = pixels * (vec_c * 2);
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int64_t p = idx / (vec_c * 2);
+    const int c = idx % (vec_c * 2);
+    out[idx] = (c < vec_c) ? a[p * vec_c + c] : b[p * vec_c + (c - vec_c)];
+}
+
+void concat_nhwc_fp16(const void* a, const void* b, void* out, int64_t pixels, int channels, void* stream) {
+    const int vec_c = channels / 8;
+    const int64_t total = pixels * (vec_c * 2);
+    concat_nhwc_fp16_kernel<<<blocks_for(total), threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint4*>(a), static_cast<const uint4*>(b), static_cast<uint4*>(out), pixels, vec_c);
+    check_cuda(cudaGetLastError());
+}
+
+__global__ void nanovsr_finalize_2x_kernel(const __half* __restrict__ conv_nhwc, const __half* __restrict__ in_nchw,
+                                           float* __restrict__ out_nchw, int in_h, int in_w,
+                                           int y_out_start, int y_out_count, int src_row_offset) {
+    const int out_h = in_h * 2, out_w = in_w * 2;
+    const int64_t plane_out = int64_t(out_h) * out_w;
+    const int64_t plane_in = int64_t(in_h) * in_w;
+    const int64_t strip_pixels = int64_t(y_out_count) * out_w;
+    const int64_t local_p = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (local_p >= strip_pixels) return;
+    const int local_y = local_p / out_w;
+    const int ow = local_p % out_w;
+    const int oh = y_out_start + local_y;
+    const int64_t p = int64_t(oh) * out_w + ow;
+    const float sy = fmaxf(0.f, fminf(float(in_h - 1), (oh + 0.5f) * 0.5f - 0.5f));
+    const float sx = fmaxf(0.f, fminf(float(in_w - 1), (ow + 0.5f) * 0.5f - 0.5f));
+    const int y0 = int(sy), x0 = int(sx);
+    const int y1 = min(y0 + 1, in_h - 1), x1 = min(x0 + 1, in_w - 1);
+    const float wy = sy - y0, wx = sx - x0;
+    const float w00 = (1.f - wy) * (1.f - wx), w01 = (1.f - wy) * wx;
+    const float w10 = wy * (1.f - wx), w11 = wy * wx;
+    const int64_t i00 = int64_t(y0) * in_w + x0;
+    const int64_t i01 = int64_t(y0) * in_w + x1;
+    const int64_t i10 = int64_t(y1) * in_w + x0;
+    const int64_t i11 = int64_t(y1) * in_w + x1;
+    const __half* cptr = conv_nhwc + (int64_t(src_row_offset + local_y) * out_w + ow) * 3;
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        const __half* ch = in_nchw + c * plane_in;
+        const float bil = w00 * __half2float(ch[i00]) + w01 * __half2float(ch[i01]) +
+                          w10 * __half2float(ch[i10]) + w11 * __half2float(ch[i11]);
+        const float v = __half2float(cptr[c]) + bil;
+        out_nchw[c * plane_out + p] = v * 2.f - 1.f;
+    }
+}
+
+void nanovsr_finalize_2x_fp16_to_fp32_nchw(const void* conv_nhwc, const void* in_nchw, float* out_nchw,
+                                           int in_h, int in_w, void* stream,
+                                           int y_out_start, int y_out_count, int src_row_offset) {
+    if (y_out_count < 0) y_out_count = in_h * 2;
+    const int64_t strip_pixels = int64_t(y_out_count) * (in_w * 2);
+    nanovsr_finalize_2x_kernel<<<blocks_for(strip_pixels), threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __half*>(conv_nhwc), static_cast<const __half*>(in_nchw), out_nchw,
+        in_h, in_w, y_out_start, y_out_count, src_row_offset);
+    check_cuda(cudaGetLastError());
 }
 
 } // namespace vidu
