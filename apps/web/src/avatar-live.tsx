@@ -9,7 +9,7 @@ const endpoint = '/api/avatar-live';
 type Language = 'zh' | 'en';
 type Status = {
   phase: string; error: string | null; languages: Language[]; busy: boolean;
-  proxy_origins?: string[]; server_clock_ms?: number;
+  proxy_origins?: string[]; server_clock_ms?: number; configured_dialogue?: boolean;
 };
 type Event = {
   stage: string; turn?: number; transcript?: string; reply?: string; speculative?: boolean;
@@ -196,7 +196,7 @@ function AvatarLive() {
     try {
       const response = await fetch(`${endpoint}/llm/test`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(dialogue),
-        signal: AbortSignal.timeout(13000),
+        signal: AbortSignal.timeout(25000),
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || '接口测试失败');
@@ -363,9 +363,9 @@ function AvatarLive() {
           </select>
         </div>
         <details className="live-llm">
-          <summary>实时 LLM 接口 <span>{hasDialogue ? '自定义' : '内置回复'}</span></summary>
-          <p>支持兼容 Chat Completions 的接口。留空时使用内置回复，由 Piper 朗读。</p>
-          <p>启用后，识别文本和近期对话会发送到该接口。配置仅在当前页面保留。</p>
+          <summary>实时 LLM 接口 <span>{hasDialogue ? '自定义' : status?.configured_dialogue ? '服务端 .env' : '内置回复'}</span></summary>
+          <p>支持兼容 Chat Completions 的接口。留空时使用服务端 .env 中的配置，两者都没有时使用内置回复，由 Piper 朗读。</p>
+          <p>启用后，识别文本和近期对话会发送到该接口。此处填写的配置仅在当前页面保留。</p>
           <fieldset disabled={connected || connecting || testing}>
             <label>接口地址<input type="url" placeholder="https://你的服务/v1" value={dialogue.endpoint} maxLength={1024} onChange={event => updateDialogue('endpoint', event.target.value)} /></label>
             <label>模型 ID<input value={dialogue.model} maxLength={256} onChange={event => updateDialogue('model', event.target.value)} /></label>

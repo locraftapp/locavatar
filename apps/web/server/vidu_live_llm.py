@@ -13,16 +13,47 @@ from yarl import URL
 
 
 RESPONSE_LIMIT = 65536
+# Hosted reasoning models answer in seconds even with thinking off, so the budget is generous; a reply that
+# overruns it falls back to a built-in line, which plays from the pre-rendered cache straight away.
+DIALOGUE_TIMEOUT = ClientTimeout(total=20, sock_connect=5)
 # A finished sentence of at least four characters: CJK or !/? terminators, or a period once the next token shows it isn't a decimal point.
 SENTENCE = re.compile(r"\S.{3,}?(?:[。！？!?]|\.(?=\s))")
+# Reasoning that models emit as ordinary content: a <think> block, or an aside the reply opens with.
+THINK = re.compile(r"<(think|thinking|reasoning)>.*?</\1>", re.DOTALL | re.IGNORECASE)
+THINK_OPEN = re.compile(r"<(think|thinking|reasoning)>", re.IGNORECASE)
+ASIDE = {"（": "）", "(": ")", "【": "】", "[": "]", "《": "》"}
+CLOSED_ASIDE = re.compile(r"^\s*(?:（[^（）]*）|\([^()]*\)|【[^【】]*】|\[[^\[\]]*\]|《[^《》]*》)")
+# Providers whose models reason by default need it switched off, or a short max_tokens returns only thinking.
+# Unknown fields are ignored by most Chat Completions servers; a 400 retries without them.
+THINKING_OFF = {
+    "thinking": {"type": "disabled"},                    # DeepSeek
+    "enable_thinking": False,                            # Qwen, DashScope
+    "chat_template_kwargs": {"enable_thinking": False},  # vLLM, SGLang
+    "reasoning": {"enabled": False},                     # OpenRouter
+}
 
 
 class DialogueError(Exception):
     pass
 
 
+def spoken(text):
+    """Drop reasoning a model wrote as content; None while an unterminated block may still be reasoning."""
+    text = THINK.sub("", text)
+    if THINK_OPEN.search(text):
+        return None
+    while True:
+        stripped = CLOSED_ASIDE.sub("", text, count=1)
+        if stripped == text:
+            break
+        text = stripped
+    text = " ".join(text.split())
+    # An aside that has not closed yet would otherwise look like a finished sentence.
+    return None if text[:1] in ASIDE else text
+
+
 async def first_sentence(content):
-    """Read a streamed Chat Completions response only until its first complete sentence."""
+    """Read a streamed Chat Completions response only until its first complete spoken sentence."""
     received, parts, finish = 0, [], None
     async for line in content:
         received += len(line)
@@ -39,13 +70,16 @@ async def first_sentence(content):
             continue
         choice = chunk["choices"][0]
         delta = choice.get("delta") or {}
+        # Reasoning returned in its own field is never spoken.
         if isinstance(delta.get("content"), str):
             parts.append(delta["content"])
         finish = choice.get("finish_reason") or finish
-        sentence = SENTENCE.match(" ".join("".join(parts).split()))
+        text = spoken("".join(parts))
+        sentence = SENTENCE.match(text) if text else None
         if sentence:
             return sentence[0], "stop"
-    return "".join(parts), finish
+    # A stream that ended mid-aside produced only reasoning; an empty answer falls back to a built-in reply.
+    return spoken("".join(parts)) or "", finish
 
 
 def public_address(host):
@@ -108,27 +142,45 @@ class DialogueConfig:
             path += "/chat/completions" if path else "/v1/chat/completions"
         return cls(url.with_path(path), model, api_key, trusted)
 
-    async def complete(self, messages, max_tokens=40):
+    async def complete(self, messages, max_tokens=60):
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
-        body = {"model": self.model, "messages": messages, "max_tokens": max_tokens, "stream": True}
+        body = {"model": self.model, "messages": messages, "max_tokens": max_tokens, "stream": True,
+                **THINKING_OFF}
         resolver = None if self.trusted else PublicResolver()
         try:
             connector = TCPConnector(resolver=resolver, use_dns_cache=False)
-            async with ClientSession(connector=connector, timeout=ClientTimeout(total=10), trust_env=False) as client:
+            async with ClientSession(connector=connector, timeout=DIALOGUE_TIMEOUT, trust_env=False) as client:
                 async with client.post(self.url, json=body, headers=headers, allow_redirects=False) as response:
-                    if response.status != 200:
-                        raise DialogueError(f"LLM 接口返回 HTTP {response.status}。")
-                    if response.content_type == "text/event-stream":
-                        text, finish = await first_sentence(response.content)
-                    else:
-                        try:
-                            await response.content.readexactly(RESPONSE_LIMIT + 1)
-                        except asyncio.IncompleteReadError as result:
-                            payload = json.loads(result.partial)
-                        else:
-                            raise DialogueError("LLM 响应超过 64 KiB。")
-                        choice = payload["choices"][0]
-                        text, finish = choice["message"]["content"], choice.get("finish_reason")
+                    if response.status == 400:
+                        # A server that rejects the thinking switches gets the plain request instead.
+                        await response.release()
+                        body = {key: value for key, value in body.items() if key not in THINKING_OFF}
+                        response = await client.post(self.url, json=body, headers=headers, allow_redirects=False)
+                    async with response:
+                        return await self.read(response)
+        except asyncio.TimeoutError as error:
+            raise DialogueError("LLM 接口超时。") from error
+        except (ClientError, OSError) as error:
+            raise DialogueError("无法连接 LLM 接口，请检查地址和证书。") from error
+        finally:
+            if resolver is not None:
+                await resolver.close()
+
+    async def read(self, response):
+        try:
+            if response.status != 200:
+                raise DialogueError(f"LLM 接口返回 HTTP {response.status}。")
+            if response.content_type == "text/event-stream":
+                text, finish = await first_sentence(response.content)
+            else:
+                try:
+                    await response.content.readexactly(RESPONSE_LIMIT + 1)
+                except asyncio.IncompleteReadError as result:
+                    payload = json.loads(result.partial)
+                else:
+                    raise DialogueError("LLM 响应超过 64 KiB。")
+                choice = payload["choices"][0]
+                text, finish = spoken(choice["message"]["content"] or ""), choice.get("finish_reason")
             answer = " ".join(text.split()).strip(' "“”') if isinstance(text, str) else ""
             if finish == "length" or len(answer) > 90:
                 answer = re.match(r".{0,89}[。！？.!?]", answer[:90])
@@ -136,12 +188,5 @@ class DialogueConfig:
             if not answer:
                 raise DialogueError("LLM 接口没有返回可朗读的文本，请检查模型和接口。")
             return answer
-        except asyncio.TimeoutError as error:
-            raise DialogueError("LLM 接口超时。") from error
-        except (ClientError, OSError) as error:
-            raise DialogueError("无法连接 LLM 接口，请检查地址和证书。") from error
         except (ValueError, KeyError, IndexError, TypeError) as error:
             raise DialogueError("LLM 响应格式无效，请使用兼容 Chat Completions 的接口。") from error
-        finally:
-            if resolver is not None:
-                await resolver.close()

@@ -57,12 +57,17 @@ LANGUAGES = {
     "en": ("vosk-model-small-en-us-0.15", "en_US-lessac-medium.onnx", "Hi, I'm Lola. What would you like to talk about?"),
 }
 DIALOGUE_PROMPTS = {
-    "zh": "你叫洛洛，是正在和用户语音聊天的数字人。直接回应对方的意思，语气自然随和。"
-          "参考前面的聊天，容忍语音识别的口误或重复。用一句自然的中文回答，尽量不超过十五个字。"
-          "不要复述用户的话，不要写旁白、Markdown、表情或动作。不要声称做了外部操作。",
-    "en": "You are Lola, an avatar chatting aloud with the user. Answer directly in casual, natural spoken English. "
-          "Use context and tolerate speech recognition mistakes. Answer in one short sentence of at most twelve words, "
-          "no echoing, stage directions, Markdown, emojis, or claims of external actions.",
+    "zh": "你叫洛洛，是正在和用户语音聊天的数字人。你的回答会被直接朗读出来。"
+          "收到用户的话后立刻开口回答，不要思考、分析或复述问题。"
+          "只说你要讲的那一句话：口语化的中文，尽量不超过十五个字，语气自然随和。"
+          "参考前面的聊天，容忍语音识别的口误或重复。"
+          "不要输出思考过程、心理活动、括号里的旁白、Markdown、表情或动作描写。不要声称做了外部操作。",
+    "en": "You are Lola, an avatar chatting aloud with the user. Your answer is read out loud as is. "
+          "Reply the moment you get the user's words: do not think, analyse, or restate the question. "
+          "Say only the sentence you would speak, in casual spoken English, at most twelve words. "
+          "Use context and tolerate speech recognition mistakes. "
+          "Never output reasoning, inner monologue, parenthetical asides, stage directions, Markdown, "
+          "emojis, or claims of external actions.",
 }
 FALLBACKS = {"zh": "你能多说一点吗？", "en": "Could you tell me a little more?"}
 CAPABILITIES = {
@@ -106,6 +111,22 @@ def reply_plan(text, language):
     if compact in ("thanks", "thankyou"):
         return "thanks", THANKS[language]
     return None
+
+
+def load_env(path):
+    """Read KEY=VALUE lines from an optional .env file. Quotes are stripped; the environment wins."""
+    values = {}
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            value = value.strip()
+            if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            values[key.strip()] = value
+    return {key: os.environ.get(key, value) for key, value in values.items()}
 
 
 def comparable(text):
@@ -791,6 +812,9 @@ class Service:
         self.dialogue_tests = asyncio.Semaphore(2)
         self.phase = "loading"
         self.error = None
+        self.default_dialogue = self.load_dialogue()
+        if self.default_dialogue:
+            LOG.info("Dialogue endpoint from %s: %s", config.env, self.default_dialogue.url)
 
     def speech_file(self, language, text, target):
         """Synthesize with Piper and write the 48 kHz stereo driving track, padded to a half-second duration."""
@@ -876,6 +900,7 @@ class Service:
     async def status(self, _request):
         return web.json_response({"phase": self.phase, "error": self.error, "languages": self.config.language,
                                   "busy": self.session is not None, "proxy_origins": self.config.allowed_origin,
+                                  "configured_dialogue": self.default_dialogue is not None,
                                   "server_clock_ms": time.monotonic() * 1000}, headers={"Cache-Control": "no-store"})
 
     def check_origin(self, request):
@@ -885,6 +910,20 @@ class Service:
 
     def parse_dialogue(self, payload):
         return DialogueConfig.parse(payload, self.config.allowed_llm_origin)
+
+    def load_dialogue(self):
+        """Dialogue configured in .env, used for conversations whose page left the LLM form empty."""
+        settings = load_env(self.config.env)
+        payload = {name: settings.get(f"LOCAVATAR_LLM_{name.upper()}", "") for name in ("endpoint", "model", "api_key")}
+        if not any(value.strip() for value in payload.values()):
+            return None
+        try:
+            # The operator chose this endpoint, so it is trusted even on plain HTTP or a private address.
+            origin = URL(payload["endpoint"].strip()).origin()
+            return DialogueConfig.parse(payload, [*self.config.allowed_llm_origin, origin])
+        except (DialogueError, ValueError) as error:
+            LOG.warning("Ignoring the LLM settings in %s: %s", self.config.env, error)
+            return None
 
     async def test_dialogue(self, request):
         self.check_origin(request)
@@ -911,7 +950,7 @@ class Service:
             raise web.HTTPBadRequest(text="Expected an enabled avatar language")
         if self.session is not None:
             raise web.HTTPConflict(text="The local GPU already has an active avatar session")
-        self.session = Session(self, language, socket=socket, dialogue=dialogue)
+        self.session = Session(self, language, socket=socket, dialogue=dialogue or self.default_dialogue)
         return self.session
 
     async def stream(self, request):
@@ -929,7 +968,7 @@ class Service:
                 if initial and message.type == web.WSMsgType.TEXT:
                     initial = False
                     try:
-                        session.dialogue = self.parse_dialogue(json.loads(message.data))
+                        session.dialogue = self.parse_dialogue(json.loads(message.data)) or self.default_dialogue
                     except DialogueError as error:
                         session.send("llm_fallback", message=f"{error} 已使用内置回复。")
                     except ValueError:
@@ -1050,6 +1089,8 @@ def main():
     parser.add_argument("--allowed-llm-origin", action="append", type=lambda value: URL(value).origin(), default=[],
                         help="Allow a trusted private HTTP(S) origin for Chat Completions")
     parser.add_argument("--dist", type=Path, default=Path(__file__).resolve().parents[1] / "dist")
+    parser.add_argument("--env", type=Path, default=Path(__file__).resolve().parents[3] / ".env",
+                        help="Optional file holding LOCAVATAR_LLM_* settings. See .env.example.")
     config = parser.parse_args()
     config.work.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")

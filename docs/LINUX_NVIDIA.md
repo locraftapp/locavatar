@@ -87,4 +87,13 @@ Warmup renders a crossfaded idle loop from three seeds, the introduction, common
 
 A remote browser needs HTTPS for microphone access. Set `--allowed-origin` to the public HTTPS origin and forward WebSocket upgrades at `/api/avatar-live/stream`. The direct local path uses WebRTC. The HTTPS reverse-proxy path carries microphone PCM and fragmented media over the WebSocket. Put authentication on that proxy if exposing the demo to untrusted clients.
 
-The **实时 LLM 接口** form accepts a Chat Completions URL, model ID, and optional key. **测试接口** sends a short test prompt. Public providers use HTTPS. Use `--allowed-llm-origin` to allow a specific trusted private endpoint. When configured, the provider receives the transcript and recent dialogue turns. The bridge streams the response and stops at the first complete sentence. It sends the request during the trailing pause before the endpoint, and reuses that answer when the final transcript matches.
+A conversation takes its replies from the first source that is configured: the **实时 LLM 接口** form on the page, then `LOCAVATAR_LLM_*` in `.env`, and otherwise the built-in replies. Copy `.env.example` to `.env` in the project root to set a provider for every conversation. An endpoint named there is trusted, so it may use plain HTTP and a private address. `--env` selects another file.
+
+```bash
+cp .env.example .env
+$EDITOR .env
+```
+
+The **实时 LLM 接口** form accepts a Chat Completions URL, model ID, and optional key, and overrides `.env` for that page. **测试接口** sends a short test prompt. Public providers use HTTPS. Use `--allowed-llm-origin` to allow a specific trusted private endpoint for the form. When configured, the provider receives the transcript and recent dialogue turns. The bridge streams the response and stops at the first complete sentence. It sends the request during the trailing pause before the endpoint, and reuses that answer when the final transcript matches.
+
+Replies are spoken as they arrive, so the request asks the provider to skip reasoning. Models that reason anyway spend the short reply budget on a chain of thought and return it as the answer. The bridge sends the switches those providers accept, retries without them on HTTP 400, and drops a `<think>` block or a leading aside such as `（用户在问时间……）` before speaking.
