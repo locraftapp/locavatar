@@ -68,6 +68,24 @@ Set `project`, `build` and `models` as in [Linux setup](LINUX_NVIDIA.md), then r
 
 For the baseline row, swap the two MXFP8 flags for `--cache-backbone-bf16`, keep `--cache-text-bf16`, and drop `--sage-attention`. Read `warm_generation_fps` from the emitted JSON, and compare frames with `ffmpeg -i candidate.mp4 -i reference.mp4 -lavfi ssim -f null -`.
 
+### Throughput by avatar size
+
+The same optimized configuration across base sizes on the 0.6 aspect the sample portrait uses. Both dimensions must be multiples of 32, so 512 and 640 take the nearest legal height rather than an exact 0.6. Real time is 24 fps.
+
+| Base | Generation only | Real time | With NanoVSR 2× | Output | Real time |
+| --- | ---: | ---: | ---: | --- | ---: |
+| 384×640 | — | — | 40.66 fps | 768×1280 | 1.69× |
+| 480×800 | 33.09 fps | 1.38× | 26.99 fps | 960×1600 | 1.12× |
+| 512×864 | 27.47 fps | 1.14× | 22.90 fps | 1024×1728 | 0.95× |
+| 640×1056 | 17.66 fps | 0.74× | 14.67 fps | 1280×2112 | 0.61× |
+| 768×1280 | 11.45 fps | 0.48× | 9.68 fps | 1536×2560 | 0.40× |
+
+Real time holds to a 512 short side without upscaling and to 480 with it. Cost grows slightly faster than pixel count because attention is quadratic in tokens: 768×1280 has 4.0× the pixels of 384×640 and takes 4.3× the warm time. NanoVSR itself scales with output pixels and stays a small share, from 0.82 s at a 480 base to 1.92 s at 768.
+
+The backbone caps the latent grid at 4096 tokens. At 16× downsampling, 768×1280 occupies 3840 of them, which is why it is the largest size listed.
+
+NanoVSR runs at 2× or 4× only. It is a ×4 network built from two pixel-shuffle stages, and 2× folds a halving resample into the final convolution's weights, which works because the factor is an integer. A fractional scale cannot fold that way and would need a separate resample pass over the ×4 output, costing more than 2× rather than less. A size between two of the rows above belongs to the base size, not the upscale factor.
+
 ### Reading SSIM on an autoregressive pipeline
 
 Whole-clip SSIM against a reference video measures trajectory divergence here, not image quality. The pipeline feeds each window's output back into the next window, so a last-bit arithmetic difference compounds across the ten steps. The optimized configuration scores 0.9895 on frame 1, decays to 0.965 by frame 8, and settles into a 0.83–0.93 band. Side-by-side frames show no blur, blocking or tiling seams, and sharpness matches the reference; what differs is head pose and hair position, which is a different sample rather than a worse one.

@@ -34,6 +34,30 @@ cmake --build "$build" -j 4
 
 A standalone CUDA-enabled LibTorch distribution can supply `LOCAVATAR_LIBTORCH_ROOT` instead. Point `LOCAVATAR_CUDNN_ROOT` to cuDNN headers and libraries if cuDNN is installed outside the system paths. Keep the virtual environment on a filesystem that supports symlinks. If `LD_LIBRARY_PATH` contains a different CUDA runtime, remove those entries or put the matching LibTorch CUDA runtime first. In an environment that resolves the GPU driver through the system linker, `env -u LD_LIBRARY_PATH ldd "$build/bin/vidu_generate"` shows the build's default library selection.
 
+### Verified RTX 5090 runtime
+
+The RTX 5090 throughput in the [benchmark guide](BENCHMARKS.md) and the voice demo were both run on this stack. The one virtual environment serves the build, the benchmarks and the bridge, so LibTorch and the bridge's runtime cannot drift apart.
+
+| Component | Version |
+| --- | --- |
+| Driver | 595.84 |
+| LibTorch / PyTorch | 2.8.0 `cu128` |
+| cuDNN | 9.10.2 (from `nvidia-cudnn-cu12`) |
+| `CMAKE_CUDA_ARCHITECTURES` | 120 |
+| CMake / Ninja | 3.26.3 / 1.10.0 |
+| Python | 3.10.13 |
+| Node / npm | 26.14.0 / 11.21.3 |
+
+The bridge resolves `aiohttp` 3.14.5, `aiortc` 1.15.0, `av` 17.1.0, `numpy` 2.2.6, `onnxruntime` 1.23.2, `piper-tts` 1.9.0 and `vosk` 0.3.45 from the ranges in `apps/web/server/vidu_live_requirements.txt`. Run the CLI and the bridge with the LibTorch CUDA libraries ahead of anything else, and give OpenMP a thread count that matches the benchmark runs:
+
+```bash
+nv="$venv/lib/python3.10/site-packages/nvidia"
+export LD_LIBRARY_PATH="$nv/cudnn/lib:$nv/cuda_nvrtc/lib:$nv/nvjitlink/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export OMP_NUM_THREADS=12 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+```
+
+A host configured for a regional package mirror needs the index named explicitly, because several mirrors no longer carry these packages or have been retired outright. Pass `--index-url https://pypi.org/simple` to `pip install` and `--registry=https://registry.npmjs.org` to `npm ci` when the configured mirror resolves but serves nothing. Check the build output rather than the exit status: `npm run build` runs `tsc --noEmit && vite build`, and piping it into another command hides a missing `tsc` behind the pipeline's exit code. The build is finished when `apps/web/dist` contains `index.html` and an `assets` directory.
+
 ## Native CLI
 
 The existing `avatar-mini-int4` bundle can be used in place. Its `diffusion_models` contains the INT4 backbone and INT8 Refiner. `vae` contains separate Wan encoder, LightVAE decoder, and DAC artifacts. `text_encoders`, `audio_encoders`, and `upscale_models` provide T5Gemma, wav2vec, and the NanoVSR-644k weights. Keep the bundle and associated model metadata together. For model and demo asset terms, see [third-party notices](../assets/demo/THIRD_PARTY_NOTICES.md).
@@ -86,6 +110,14 @@ Open `http://localhost:8894` on the host. Wait for warmup, choose a language, cl
 Warmup renders a crossfaded idle loop from three seeds, the introduction, common replies and short acknowledgements such as “嗯，我想想。”. Common replies play immediately. When a reply has to be generated, the acknowledgement plays at once and covers part of the wait. Clip boundaries crossfade over five frames. A new utterance cancels an outdated render at the worker's next half-second chunk. The worker accepts `{"cancel": id}` on stdin for this.
 
 A remote browser needs HTTPS for microphone access. Set `--allowed-origin` to the public HTTPS origin and forward WebSocket upgrades at `/api/avatar-live/stream`. The direct local path uses WebRTC. The HTTPS reverse-proxy path carries microphone PCM and fragmented media over the WebSocket. Put authentication on that proxy if exposing the demo to untrusted clients.
+
+The flag does more than admit the origin. The status response reports the allowed origins, and a page whose own origin appears there switches to the WebSocket transport. Without it the page falls back to WebRTC, which needs UDP that an HTTP proxy does not carry, so naming the origin is what selects the transport that works.
+
+A proxy terminating TLS is the usual reason the page loads but **开始对话** fails with `Avatar origin is not allowed`. The browser sends `https://host:port` while the bridge, behind the proxy, sees `http` and compares against its own scheme, so host and port match and only the scheme differs. The rejected origin is logged at warning level; name it verbatim, including the port:
+
+```bash
+--allowed-origin https://proxy.example.com:29136
+```
 
 A conversation takes its replies from the first source that is configured: the **实时 LLM 接口** form on the page, then `LOCAVATAR_LLM_*` in `.env`, and otherwise the built-in replies. Copy `.env.example` to `.env` in the project root to set a provider for every conversation. An endpoint named there is trusted, so it may use plain HTTP and a private address. `--env` selects another file.
 
