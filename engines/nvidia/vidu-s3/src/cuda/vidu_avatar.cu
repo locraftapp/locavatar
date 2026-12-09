@@ -49,6 +49,22 @@ struct MatmulPlan {
 
 int blocks_for(int64_t count) { return (count + threads - 1) / threads; }
 
+// swizzled_grouped_dot uses ldmatrix + mma.m8n8k16, which only beats the m16n8k32 path
+// on Turing. Ampere and newer keep tiled_grouped_dot.
+bool prefers_swizzled_dot() {
+    static std::array<int, 16> cache{};
+    int device = 0;
+    check_cuda(cudaGetDevice(&device));
+    if (device < 0 || device >= int(cache.size())) return false;
+    if (cache[device] == 0) {
+        int major = 0, minor = 0;
+        check_cuda(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+        check_cuda(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device));
+        cache[device] = (major == 7 && minor >= 5) ? 1 : -1;
+    }
+    return cache[device] == 1;
+}
+
 __device__ __forceinline__ BF16 bf16_add(BF16 a, BF16 b) {
 #if __CUDA_ARCH__ >= 800
     return __hadd(a, b);
@@ -146,6 +162,177 @@ __device__ void int8_mma(int (&dot)[4], uint32_t a0, uint32_t a1, uint32_t a2, u
                  "{%0,%1}, {%2}, {%3}, {%0,%1};"
                  : "+r"(dot[2]), "+r"(dot[3]) : "r"(a3), "r"(b1));
 #endif
+}
+
+__device__ __forceinline__ void mma_m8n8k16(int& d0, int& d1, uint32_t a, uint32_t b) {
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 "
+                 "{%0,%1}, {%2}, {%3}, {%0,%1};"
+                 : "+r"(d0), "+r"(d1) : "r"(a), "r"(b));
+}
+
+__device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
+                                            const void* smem_ptr) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+}
+
+// Turing W8A8: 128x128 tile, ldmatrix fragments, 2-stage double-buffered SMEM and a
+// swizzled CTA order so the weight panel stays resident in L2 across row blocks.
+// Bit-identical to tiled_grouped_dot (same per-group accumulate order), 1.2-1.7x faster
+// on every shape with >= 256 rows. See docs/BENCHMARKS.md.
+template<int Group>
+__global__ __launch_bounds__(256, 1)
+void swizzled_grouped_dot(const int8_t* __restrict__ input, const float* __restrict__ input_scale,
+                          const int8_t* __restrict__ weight, const float* __restrict__ weight_scale,
+                          const BF16* __restrict__ bias, BF16* __restrict__ output,
+                          int rows, int columns, int width) {
+    constexpr int BM = 128, BN = 128, BK = 32;
+    constexpr int SKEW = 12;
+    constexpr int SUBS = Group / BK;
+
+    __shared__ __align__(16) uint32_t smem_a[2][BM][SKEW];
+    __shared__ __align__(16) uint32_t smem_b[2][BN][SKEW];
+    __shared__ float s_ascale[2][BM];
+    __shared__ float s_bscale[2][BN];
+
+    const int tid = threadIdx.x;
+    const int warp = tid / 32;
+    const int lane = tid % 32;
+    const int warp_m = warp / 2;
+    const int warp_n = warp % 2;
+    const int lane_r = lane / 4;
+    const int lane_k = lane % 4;
+
+    const int grid_n = gridDim.x;
+    const int grid_m = gridDim.y;
+    const int linear = blockIdx.y * grid_n + blockIdx.x;
+    constexpr int SW = 8;
+    const int panel_m = (grid_m < SW) ? grid_m : SW;
+    const int panel_size = panel_m * grid_n;
+    const int panel_id = linear / panel_size;
+    const int in_panel = linear % panel_size;
+    const int bm_rem = grid_m - panel_id * SW;
+    const int cur_pm = bm_rem < SW ? bm_rem : SW;
+    const int by = panel_id * SW + (in_panel % cur_pm);
+    const int bx = in_panel / cur_pm;
+
+    const int row_base = by * BM;
+    const int col_base = bx * BN;
+    const int groups = width / Group;
+    const int total_steps = groups * SUBS;
+
+    float acc[4][8][2]{};
+    int idot[4][8][2]{};
+
+    const int a_r = tid >> 1;
+    const int a_c = tid & 1;
+    const bool valid_a = (row_base + a_r) < rows;
+    const bool valid_b = (col_base + a_r) < columns;
+
+    const int ld_mat = lane >> 3;
+    const int ld_row = lane & 7;
+    const int a_ld_row = warp_m * 32 + ld_mat * 8 + ld_row;
+    const int b0_ld_row = warp_n * 64 + ld_mat * 8 + ld_row;
+    const int b1_ld_row = warp_n * 64 + 32 + ld_mat * 8 + ld_row;
+
+    {
+        *reinterpret_cast<uint4*>(smem_a[0][a_r] + a_c * 4) =
+            valid_a ? *reinterpret_cast<const uint4*>(input + int64_t(row_base + a_r) * Group + a_c * 16) : uint4{};
+        *reinterpret_cast<uint4*>(smem_b[0][a_r] + a_c * 4) =
+            valid_b ? *reinterpret_cast<const uint4*>(weight + int64_t(col_base + a_r) * Group + a_c * 16) : uint4{};
+    }
+    __syncthreads();
+
+    for (int step = 0; step < total_steps; ++step) {
+        const int cur = step & 1;
+        const int nxt = cur ^ 1;
+        const int sub = step % SUBS;
+
+        uint4 ra{}, rb{};
+        float r_sc = 0.f;
+        const bool has_next = (step + 1) < total_steps;
+        const int next_sub = (step + 1) % SUBS;
+        if (has_next) {
+            const int ng = (step + 1) / SUBS;
+            const int nk = next_sub * BK;
+            const int8_t* a_grp = input + int64_t(ng) * rows * Group + nk;
+            const int8_t* b_grp = weight + int64_t(ng) * columns * Group + nk;
+            if (valid_a) ra = *reinterpret_cast<const uint4*>(a_grp + int64_t(row_base + a_r) * Group + a_c * 16);
+            if (valid_b) rb = *reinterpret_cast<const uint4*>(b_grp + int64_t(col_base + a_r) * Group + a_c * 16);
+            if (next_sub == SUBS - 1) {
+                if (tid < BM) {
+                    const int r = row_base + tid;
+                    r_sc = r < rows ? input_scale[int64_t(ng) * rows + r] : 0.f;
+                } else {
+                    const int c = col_base + (tid - BM);
+                    r_sc = c < columns ? weight_scale[int64_t(ng) * columns + c] : 0.f;
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            uint32_t a[4], b[8];
+            ldmatrix_x4(a[0], a[1], a[2], a[3], smem_a[cur][a_ld_row] + ks * 4);
+            ldmatrix_x4(b[0], b[1], b[2], b[3], smem_b[cur][b0_ld_row] + ks * 4);
+            ldmatrix_x4(b[4], b[5], b[6], b[7], smem_b[cur][b1_ld_row] + ks * 4);
+            #pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                #pragma unroll
+                for (int n = 0; n < 8; ++n) {
+                    mma_m8n8k16(idot[m][n][0], idot[m][n][1], a[m], b[n]);
+                }
+            }
+        }
+
+        if (sub == SUBS - 1) {
+            float a_sc[4];
+            #pragma unroll
+            for (int m = 0; m < 4; ++m) a_sc[m] = s_ascale[cur][warp_m * 32 + m * 8 + lane_r];
+            #pragma unroll
+            for (int n = 0; n < 8; ++n) {
+                const int col0 = warp_n * 64 + n * 8 + lane_k * 2;
+                const float bs0 = s_bscale[cur][col0];
+                const float bs1 = s_bscale[cur][col0 + 1];
+                #pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    acc[m][n][0] = fmaf(float(idot[m][n][0]), a_sc[m] * bs0, acc[m][n][0]);
+                    acc[m][n][1] = fmaf(float(idot[m][n][1]), a_sc[m] * bs1, acc[m][n][1]);
+                    idot[m][n][0] = 0;
+                    idot[m][n][1] = 0;
+                }
+            }
+        }
+
+        if (has_next) {
+            *reinterpret_cast<uint4*>(smem_a[nxt][a_r] + a_c * 4) = ra;
+            *reinterpret_cast<uint4*>(smem_b[nxt][a_r] + a_c * 4) = rb;
+            if (next_sub == SUBS - 1) {
+                if (tid < BM) s_ascale[nxt][tid] = r_sc;
+                else s_bscale[nxt][tid - BM] = r_sc;
+            }
+            __syncthreads();
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const int r = row_base + warp_m * 32 + m * 8 + lane_r;
+        if (r >= rows) continue;
+        #pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            const int c0 = col_base + warp_n * 64 + n * 8 + lane_k * 2;
+            if (c0 < columns) {
+                auto v0 = __float2bfloat16_rn(acc[m][n][0]);
+                output[int64_t(r) * columns + c0] = bias ? bf16_add(v0, bias[c0]) : v0;
+            }
+            if (c0 + 1 < columns) {
+                auto v1 = __float2bfloat16_rn(acc[m][n][1]);
+                output[int64_t(r) * columns + c0 + 1] = bias ? bf16_add(v1, bias[c0 + 1]) : v1;
+            }
+        }
+    }
 }
 
 template<int Group>
@@ -413,6 +600,12 @@ Tensor w8a8_group(const Tensor& input, const Tensor& weight, const Tensor& scale
     const auto* weight_scale = static_cast<const float*>(scale.data());
     const auto* offset = static_cast<const BF16*>(bias.data());
     auto* destination = static_cast<BF16*>(output.data());
+    if (prefers_swizzled_dot() && rows >= 256 && columns >= 128) {
+        swizzled_grouped_dot<Group><<<dim3((columns + 127) / 128, (rows + 127) / 128), threads>>>(
+            activation, activation_scale, quantized_weight, weight_scale, offset, destination, rows, columns, width);
+        check_cuda(cudaGetLastError());
+        return output;
+    }
     const bool wide_tiles = (rows >= 512 && rows <= 576) || rows == 2880 || rows == 3840;
     if (wide_tiles && columns >= 128) {
         tiled_grouped_dot<Group, 3><<<dim3((columns + 63) / 64, (rows + 191) / 192), threads>>>(
