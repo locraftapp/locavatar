@@ -37,7 +37,7 @@ WINDOW_FRAMES = FPS // 2
 START_LEAD_FRAMES = 4
 NATIVE_AUDIO_LEAD_FRAMES = 1
 ASR_RATE = 16000
-WIDTH, HEIGHT = 576, 960
+WIDTH, HEIGHT = 960, 1600
 SILENT = bytes(SAMPLES * 4)
 # Clip boundaries (idle <-> reply, acknowledgement -> reply, idle loop seams) blend over this many frames.
 CROSSFADE_FRAMES = 5
@@ -202,8 +202,9 @@ class NativeWorker:
         config = self.config
         weights = config.models / "upscale_models/nanovsr_644k_x4.safetensors"
         command = [str(config.engine), "--live-worker", "--model-root", str(config.models), "--image", str(config.image),
-                   "--avatar-size", "288", "480", "--nanovsr", str(weights), "--upscale", "2", "--output", str(config.work),
-                   "--cache-backbone-bf16", "--cache-text-bf16", "--prompt",
+                   "--avatar-size", "480", "800", "--nanovsr", str(weights), "--upscale", "2", "--output", str(config.work),
+                   "--cache-backbone-mxfp8", "--cache-refiner-mxfp8", "--cache-text-bf16",
+                   "--sage-attention", "all", "--prompt",
                    "Locked tripod portrait. Keep the face centered at a constant size and the background still. "
                    "Relaxed posture, with very small head movements, natural blinks and subtle breathing."]
         with (config.work / "native.log").open("ab", buffering=0) as log:
@@ -906,6 +907,8 @@ class Service:
     def check_origin(self, request):
         origin = request.headers.get("Origin")
         if origin and origin != f"{request.scheme}://{request.host}" and origin not in self.config.allowed_origin:
+            LOG.warning("Rejected origin %s: expected %s://%s, or name it with --allowed-origin",
+                        origin, request.scheme, request.host)
             raise web.HTTPForbidden(text="Avatar origin is not allowed")
 
     def parse_dialogue(self, payload):
