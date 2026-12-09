@@ -48,7 +48,7 @@ The RTX 5090 throughput in the [benchmark guide](BENCHMARKS.md) and the voice de
 | Python | 3.10.13 |
 | Node / npm | 26.14.0 / 11.21.3 |
 
-The bridge resolves `aiohttp` 3.14.5, `aiortc` 1.15.0, `av` 17.1.0, `numpy` 2.2.6, `onnxruntime` 1.23.2, `piper-tts` 1.9.0 and `vosk` 0.3.45 from the ranges in `apps/web/server/vidu_live_requirements.txt`. Run the CLI and the bridge with the LibTorch CUDA libraries ahead of anything else, and give OpenMP a thread count that matches the benchmark runs:
+The bridge resolves `aiohttp` 3.14.5, `aiortc` 1.15.0, `av` 17.1.0, `numpy` 2.2.6, `onnxruntime-gpu` 1.23.2, `sentencepiece` 0.2.1, `PyYAML` 6.0.3 and `vosk` 0.3.45 from the ranges in `apps/web/server/vidu_live_requirements.txt`. Install `onnxruntime-gpu`, not `onnxruntime`: the two packages provide the same module, so a CPU build already in the environment has to be uninstalled first or the CUDA provider is missing with no error other than the fallback. Run the CLI and the bridge with the LibTorch CUDA libraries ahead of anything else, and give OpenMP a thread count that matches the benchmark runs:
 
 ```bash
 nv="$venv/lib/python3.10/site-packages/nvidia"
@@ -89,23 +89,36 @@ for model in vosk-model-small-cn-0.22 vosk-model-small-en-us-0.15; do
   curl -fL "https://alphacephei.com/vosk/models/$model.zip" -o "$speech/$model.zip"
   unzip -q "$speech/$model.zip" -d "$speech"
 done
-"$venv/bin/python" -m piper.download_voices zh_CN-huayan-medium en_US-lessac-medium --download-dir "$speech"
 curl -fL https://raw.githubusercontent.com/snakers4/silero-vad/v5.1.2/src/silero_vad/data/silero_vad.onnx \
   -o "$speech/silero_vad.onnx"
 ```
+
+Speech synthesis is [MOSS-TTS-Nano-100M](https://huggingface.co/OpenMOSS-Team/MOSS-TTS-Nano-100M) in its ONNX export, passed to the bridge with `--moss`. The folder holds the three TTS graphs, the audio-tokenizer decoder, the SentencePiece tokenizer and `browser_poc_manifest.json`, whose `builtin_voices` carry each voice as reference audio codes rather than a speaker id. The model emits 48 kHz stereo at 3840 samples a frame, which is already the driving track's format, so the bridge only scales to 16-bit and interleaves. On an RTX 5090 it synthesizes at about 4.5× real time once warm. The very first CUDA call after a driver or package change can take over a minute while PTX is JIT-compiled into `~/.nv/ComputeCache`; later runs load in about a second.
 
 The MIT-licensed [Silero VAD](https://github.com/snakers4/silero-vad) model detects speech and ends a turn after 0.4 seconds of silence. Without `silero_vad.onnx` the bridge logs a warning, falls back to an energy threshold and waits 0.55 seconds.
 
 Start the bridge after the CLI exits so the persistent worker has the GPU to itself.
 
 ```bash
+apps/web/run-demo.sh --host 0.0.0.0 --port 8894
+```
+
+`run-demo.sh` fills in the engine, model, speech, MOSS and work paths (each overridable through the environment variable named in the script) and, importantly, puts **every** `nvidia/*/lib` directory of the toolchain venv on `LD_LIBRARY_PATH`. LibTorch needs only cudnn, nvrtc and nvjitlink, but onnxruntime's CUDA provider also loads cufft, curand, cusparse and cublas; with those missing it logs one line about `libcufft.so.11` and silently runs the TTS on the CPU. The equivalent call by hand is:
+
+```bash
 "$venv/bin/python" apps/web/server/vidu_live.py \
   --host 0.0.0.0 --port 8894 --engine "$build/bin/vidu_generate" \
   --models "$models" --image assets/demo/avatar_example_image.png \
-  --speech "$speech" --work "$work/web"
+  --speech "$speech" --moss "$moss" --work "$work/web"
 ```
 
 Open `http://localhost:8894` on the host. Wait for warmup, choose a language, click **开始对话**, and grant the microphone permission. Lola introduces herself after connecting. Ask “现在几点？” to exercise on-demand synthesis and video generation. The server can host one active conversation. `--language zh` or `--language en` reduces warmup to one language.
+
+### Portrait and avatar size
+
+**数字人形象** takes an image upload and a short side. The upload is scaled so its short side lands exactly on the chosen value and its long side is put on the 32-pixel grid, which is what the engine's patch size requires. **居中裁剪** rounds the long side down and centre-crops; **镜像模糊** rounds it up and fills the margin by reflecting the picture outward and blurring only the filler, so a portrait is never stretched. The sizes ending in `×2` generate at the short side and upscale with NanoVSR, which has only integer scales; the rest stream the generated size. Whatever the aspect ratio, the result is clamped to the backbone's 4096-token latent grid (`width × height ≤ 1,048,576`), so an extreme panorama comes back less wide than the ratio asks.
+
+Applying a portrait or a size restarts the worker, because the idle loop, introductions, quick replies and acknowledgements are all frames at the old geometry. The page returns to the loading phases while they are regenerated. The voice picker in **设置** restarts the same way, since those clips also carry the old voice.
 
 Warmup renders a crossfaded idle loop from three seeds, the introduction, common replies and short acknowledgements such as “嗯，我想想。”. Common replies play immediately. When a reply has to be generated, the acknowledgement plays at once and covers part of the wait. Clip boundaries crossfade over five frames. A new utterance cancels an outdated render at the worker's next half-second chunk. The worker accepts `{"cancel": id}` on stdin for this.
 

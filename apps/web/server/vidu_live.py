@@ -24,10 +24,11 @@ import onnxruntime
 from aiohttp import web
 from aiortc import AudioStreamTrack, RTCConfiguration, RTCPeerConnection, RTCSessionDescription, VideoStreamTrack
 from aiortc.mediastreams import MediaStreamError
-from piper_tts import PiperVoice
-from vosk import KaldiRecognizer, Model, SetLogLevel
 from yarl import URL
 
+import vidu_live_asr as asr_engine
+import vidu_live_portrait as portraits
+import vidu_live_tts as tts
 from vidu_live_llm import DialogueConfig, DialogueError
 
 FPS = 24
@@ -37,7 +38,21 @@ WINDOW_FRAMES = FPS // 2
 START_LEAD_FRAMES = 4
 NATIVE_AUDIO_LEAD_FRAMES = 1
 ASR_RATE = 16000
-WIDTH, HEIGHT = 960, 1600
+class Geometry:
+    """Size of the frames the worker streams, fixed for as long as a worker lives.
+
+    The portrait and the chosen avatar size decide it, so it changes whenever the worker
+    is restarted for a new portrait. The media paths read it per frame rather than
+    capturing it, so a restart cannot leave a track reshaping to a stale size.
+    """
+
+    __slots__ = ("width", "height")
+
+    def __init__(self, width, height):
+        self.width, self.height = width, height
+
+
+GEOMETRY = Geometry(960, 1600)
 SILENT = bytes(SAMPLES * 4)
 # Clip boundaries (idle <-> reply, acknowledgement -> reply, idle loop seams) blend over this many frames.
 CROSSFADE_FRAMES = 5
@@ -53,8 +68,8 @@ VAD_CHUNK = 512
 VAD_CONTEXT = 64
 LOG = logging.getLogger("vidu-live")
 LANGUAGES = {
-    "zh": ("vosk-model-small-cn-0.22", "zh_CN-huayan-medium.onnx", "你好，我是洛洛。今天想聊点什么？"),
-    "en": ("vosk-model-small-en-us-0.15", "en_US-lessac-medium.onnx", "Hi, I'm Lola. What would you like to talk about?"),
+    "zh": "你好，我是洛洛。今天想聊点什么？",
+    "en": "Hi, I'm Lola. What would you like to talk about?",
 }
 DIALOGUE_PROMPTS = {
     "zh": "你叫洛洛，是正在和用户语音聊天的数字人。你的回答会被直接朗读出来。"
@@ -198,11 +213,12 @@ class NativeWorker:
         if owner is not None and self.owner is owner and self.process is not None and self.process.returncode is None:
             self.process.stdin.write((json.dumps({"cancel": self.request_id}) + "\n").encode())
 
-    async def start(self):
+    async def start(self, portrait, width, height, scale):
         config = self.config
         weights = config.models / "upscale_models/nanovsr_644k_x4.safetensors"
-        command = [str(config.engine), "--live-worker", "--model-root", str(config.models), "--image", str(config.image),
-                   "--avatar-size", "480", "800", "--nanovsr", str(weights), "--upscale", "2", "--output", str(config.work),
+        upscale = ["--nanovsr", str(weights), "--upscale", str(scale)] if scale > 1 else []
+        command = [str(config.engine), "--live-worker", "--model-root", str(config.models), "--image", str(portrait),
+                   "--avatar-size", str(width), str(height), *upscale, "--output", str(config.work),
                    "--cache-backbone-mxfp8", "--cache-refiner-mxfp8", "--cache-text-bf16",
                    "--sage-attention", "all", "--prompt",
                    "Locked tripod portrait. Keep the face centered at a constant size and the background still. "
@@ -213,8 +229,10 @@ class NativeWorker:
                 env={**os.environ, "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"},
             )
         ready = await asyncio.wait_for(self.message(), 360)
-        if (ready.get("event"), ready.get("width"), ready.get("height"), ready.get("fps")) != ("ready", WIDTH, HEIGHT, FPS):
+        if (ready.get("event"), ready.get("fps")) != ("ready", FPS) or \
+                (ready.get("width"), ready.get("height")) != (width * scale, height * scale):
             raise RuntimeError("Unexpected Vidu worker configuration")
+        GEOMETRY.width, GEOMETRY.height = ready["width"], ready["height"]
 
     async def message(self):
         line = await self.process.stdout.readline()
@@ -254,7 +272,7 @@ class NativeWorker:
                 gaps.append(now - previous)
             previous = now
             count = message.get("count", 0)
-            frame_bytes = WIDTH * HEIGHT * 3
+            frame_bytes = GEOMETRY.width * GEOMETRY.height * 3
             if message["event"] != "frames" or not 0 < count <= 13 or message["rgb_bytes"] != count * frame_bytes or message["pcm_bytes"] != count * len(SILENT):
                 raise RuntimeError("Invalid Vidu media window")
             rgb = memoryview(await self.process.stdout.readexactly(message["rgb_bytes"]))
@@ -351,7 +369,8 @@ class LiveVideo(VideoStreamTrack):
         await self.playback.pace(self.index / FPS)
         self.index = max(self.index, self.playback.current() - 1)
         rgb, _ = self.playback.frame(self.index)
-        frame = av.VideoFrame.from_ndarray(np.frombuffer(rgb, dtype=np.uint8).reshape(HEIGHT, WIDTH, 3), format="rgb24")
+        frame = av.VideoFrame.from_ndarray(
+            np.frombuffer(rgb, dtype=np.uint8).reshape(GEOMETRY.height, GEOMETRY.width, 3), format="rgb24")
         frame.pts = self.index
         frame.time_base = Fraction(1, FPS)
         self.index += 1
@@ -386,7 +405,7 @@ class LiveMp4:
         self.video = self.container.add_stream("libx264", rate=FPS, options={
             "preset": "ultrafast", "tune": "zerolatency", "profile": "baseline", "level": "3.1",
         })
-        self.video.width, self.video.height, self.video.pix_fmt = WIDTH, HEIGHT, "yuv420p"
+        self.video.width, self.video.height, self.video.pix_fmt = GEOMETRY.width, GEOMETRY.height, "yuv420p"
         self.video.bit_rate, self.video.gop_size, self.video.thread_count = 2_100_000, FPS, 2
         self.audio = self.container.add_stream("aac", rate=RATE)
         self.audio.layout, self.audio.bit_rate = "stereo", 96_000
@@ -402,7 +421,8 @@ class LiveMp4:
         return data
 
     def encode(self, index, rgb, pcm):
-        video = av.VideoFrame.from_ndarray(np.frombuffer(rgb, dtype=np.uint8).reshape(HEIGHT, WIDTH, 3), format="rgb24")
+        video = av.VideoFrame.from_ndarray(
+            np.frombuffer(rgb, dtype=np.uint8).reshape(GEOMETRY.height, GEOMETRY.width, 3), format="rgb24")
         video.pts, video.time_base = index, Fraction(1, FPS)
         audio = av.AudioFrame(format="s16", layout="stereo", samples=SAMPLES)
         audio.planes[0].update(pcm)
@@ -615,7 +635,9 @@ class Session:
         """Play a pre-rendered "let me think" clip so the avatar reacts while an uncached reply renders."""
         if self.playback.busy():
             return
-        options = self.service.acknowledgements[self.language]
+        options = self.service.acknowledgements.get(self.language)
+        if not options:
+            return
         frames, audio_start = options[self.acknowledgements % len(options)]
         self.acknowledgements += 1
         start, _ = self.playback.append(frames)
@@ -708,16 +730,15 @@ class Session:
             self.release(turn)
 
     async def microphone(self, packets):
-        recognizer = KaldiRecognizer(self.service.asr[self.language], ASR_RATE)
         resampler = av.AudioResampler(format="s16", layout="mono", rate=ASR_RATE)
         preroll = bytearray()
+        pcm_buf = bytearray()
         onset = 0
         onset_silence = 0
         heard = 0
         silence = 0
         speech_end = 0
         partial_at = 0
-        sentences = []
         mic_receiving = False
         turn_started = False
         previous_partial = ""
@@ -746,22 +767,20 @@ class Session:
                         preroll.extend(raw)
                         del preroll[:-int(0.24 * ASR_RATE * 2)]
                         continue
-                    await asyncio.to_thread(recognizer.Reset)
+                    pcm_buf.clear()
                     if preroll:
-                        await asyncio.to_thread(recognizer.AcceptWaveform, bytes(preroll))
+                        pcm_buf.extend(preroll)
                         preroll.clear()
-                    sentences = []
                     heard = onset - len(sample)
                     partial_at, silence = 0, 0
                     turn_started = False
                     previous_partial = ""
                 heard += len(sample)
                 silence = 0 if voiced else silence + len(sample)
-                if await asyncio.to_thread(recognizer.AcceptWaveform, raw):
-                    sentences.append(json.loads(recognizer.Result()).get("text", ""))
-                if heard - partial_at >= ASR_RATE // 6:
+                pcm_buf.extend(raw)
+                if heard - partial_at >= ASR_RATE // 3 and len(pcm_buf) >= int(0.3 * ASR_RATE * 2):
                     partial_at = heard
-                    text = " ".join((*sentences, json.loads(recognizer.PartialResult()).get("partial", ""))).strip()
+                    text = await asyncio.to_thread(self.service.asr.transcribe, bytes(pcm_buf), self.language)
                     if text and not turn_started:
                         reply_active = self.playback.tail > self.playback.current() or (
                             self.current_turn is not None and self.current_turn.accepted and not self.current_turn.done)
@@ -772,9 +791,8 @@ class Session:
                         self.partial(text, silence < int(0.35 * ASR_RATE), silence / ASR_RATE)
                     previous_partial = text
                 if silence >= int(self.endpoint_silence * ASR_RATE) or heard >= 12 * ASR_RATE:
-                    result = await asyncio.to_thread(recognizer.FinalResult)
-                    sentences.append(json.loads(result).get("text", ""))
-                    text = " ".join(sentences).strip()
+                    text = await asyncio.to_thread(self.service.asr.transcribe, bytes(pcm_buf), self.language)
+                    pcm_buf.clear()
                     if text and not turn_started:
                         self.begin()
                         turn_started = True
@@ -803,7 +821,10 @@ class Service:
     def __init__(self, config):
         self.config = config
         self.worker = NativeWorker(config)
-        self.asr, self.voices, self.intro = {}, {}, {}
+        self.asr = None
+        self.intro = {}
+        self.tts = None
+        self.voice = None
         self.quick_replies = {}
         self.acknowledgements = {}
         self.idle = []
@@ -813,27 +834,36 @@ class Service:
         self.dialogue_tests = asyncio.Semaphore(2)
         self.phase = "loading"
         self.error = None
+        # Portrait currently loaded in the worker. `source` is the upload as received, kept so
+        # that changing only the size refits the original rather than the previous fit's output.
+        self.portrait = config.work / "portrait.png"
+        self.portrait_source = config.work / "portrait-source"
+        self.size_key = portraits.DEFAULT_SIZE
+        self.fit = "pad"
+        self.avatar_size = (0, 0)
+        self.reconfiguring = asyncio.Lock()
+        self.warmup_task = None
+        self.pregen_task = None
+        self.pregen_owner = object()
+        self.pregen_stopping = False
         self.default_dialogue = self.load_dialogue()
         if self.default_dialogue:
             LOG.info("Dialogue endpoint from %s: %s", config.env, self.default_dialogue.url)
 
-    def speech_file(self, language, text, target):
-        """Synthesize with Piper and write the 48 kHz stereo driving track, padded to a half-second duration."""
-        buffer = io.BytesIO()
-        with wave.open(buffer, "wb") as output:
-            self.voices[language].synthesize_wav(text, output)
-        buffer.seek(0)
-        with wave.open(buffer, "rb") as audio:
-            rate = audio.getframerate()
-            voice = np.frombuffer(audio.readframes(audio.getnframes()), dtype="<i2")
-        duration = min(12, max(1, math.ceil((len(voice) / rate + 0.20) * 2) / 2))
-        source = av.AudioFrame.from_ndarray(voice.reshape(1, -1), format="s16", layout="mono")
-        source.sample_rate = rate
-        resampler = av.AudioResampler(format="s16", layout="stereo", rate=RATE)
-        converted = [frame.to_ndarray().reshape(-1) for frame in (*resampler.resample(source), *resampler.resample(None))]
+    def voice_catalog(self):
+        return self.tts.voices() if self.tts else []
+
+    def speech_file(self, text, target):
+        """Synthesize with MOSS and write the driving track, padded to a half-second duration.
+
+        MOSS emits 48 kHz stereo float32 planar, which is already the track's format, so the
+        only conversion here is the scale to signed 16-bit and the interleave.
+        """
+        wave_form = self.tts.synthesize(text, self.voice)
+        duration = min(12, max(1, math.ceil((wave_form.shape[1] / tts.SAMPLE_RATE + 0.20) * 2) / 2))
+        voice = (np.clip(wave_form.T, -1, 1) * 32767).astype("<i2").reshape(-1)
         samples = np.zeros(round(duration * RATE) * 2, dtype="<i2")
-        converted = np.concatenate(converted)[:len(samples)] if converted else samples[:0]
-        samples[:len(converted)] = converted
+        samples[:len(voice)] = voice[:len(samples)]
         with wave.open(str(target), "wb") as output:
             output.setnchannels(2)
             output.setsampwidth(2)
@@ -847,20 +877,24 @@ class Service:
         with tempfile.TemporaryDirectory(dir=self.config.work, prefix="speech-") as directory:
             speech_started = time.monotonic()
             target = Path(directory) / "drive.wav"
-            duration, audio_start = await asyncio.to_thread(self.speech_file, language, text, target)
+            duration, audio_start = await asyncio.to_thread(self.speech_file, text, target)
             tts_ms = round((time.monotonic() - speech_started) * 1000)
             on_started = (lambda frames: started(frames, audio_start, tts_ms)) if started else None
             return await self.worker.generate(duration=duration, audio=target, seed=seed, receive=receive,
                                               started=on_started, owner=owner)
 
-    async def prerender(self, language, text):
+    async def prerender(self, language, text, owner=None):
         frames, onset = [], []
-        await self.render_speech(language, text, 42, frames.extend,
-                                 lambda _frames, audio_start, _tts_ms: onset.append(audio_start))
+        result = await self.render_speech(language, text, 42, frames.extend,
+                                          lambda _frames, audio_start, _tts_ms: onset.append(audio_start), owner=owner)
+        if result.get("event") == "cancelled" or not onset:
+            return None
         return frames, onset[0]
 
     def load_vad(self):
-        path = self.config.speech / "silero_vad.onnx"
+        path = self.config.vad
+        if not path.is_file() and self.config.speech is not None:
+            path = self.config.speech / "silero_vad.onnx"
         if not path.is_file():
             LOG.warning("%s not found; using the energy threshold for speech detection", path)
             return None
@@ -869,9 +903,25 @@ class Service:
         options.log_severity_level = 3
         return onnxruntime.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
 
+    def fit_portrait(self, data=None):
+        """Fit the current source portrait to the chosen size, writing the worker's input image.
+
+        With no upload yet, the bundled demo portrait is the source. Returns the avatar size,
+        which is the generated size before any upscale.
+        """
+        if data is not None:
+            self.portrait_source.write_bytes(data)
+        source = self.portrait_source if self.portrait_source.is_file() else self.config.image
+        spec = portraits.SIZES[self.size_key]
+        png, width, height = portraits.fit_portrait(source.read_bytes(), spec["short"], self.fit)
+        self.portrait.write_bytes(png)
+        return width, height
+
     async def warmup(self):
         try:
-            await self.worker.start()
+            self.avatar_size = await asyncio.to_thread(self.fit_portrait)
+            scale = portraits.SIZES[self.size_key]["scale"]
+            await self.worker.start(self.portrait, *self.avatar_size, scale)
             self.vad = await asyncio.to_thread(self.load_vad)
             self.phase = "generating_idle"
             clips = []
@@ -880,28 +930,192 @@ class Service:
                 measured = await self.worker.generate(duration=IDLE_SECONDS, seed=seed, receive=clips[-1].extend)
                 LOG.info("Generated silent motion %s in %.3fs", seed, measured["seconds"])
             self.idle = crossfade_loop(clips)
+            if self.tts is None:
+                self.tts = await asyncio.to_thread(tts.MossTts, self.config.moss)
+                self.voice = self.voice if self.voice in self.tts.offered else self.tts.default_voice
+            if self.asr is None:
+                self.asr = await asyncio.to_thread(asr_engine.SenseVoiceAsr, self.config.asr)
+                LOG.info("SenseVoice ASR ready from %s", self.config.asr)
             for language in self.config.language:
-                model, voice, introduction = LANGUAGES[language]
-                self.asr[language] = await asyncio.to_thread(Model, str(self.config.speech / model))
-                self.voices[language] = await asyncio.to_thread(PiperVoice.load, self.config.speech / voice)
+                if self.pregen_stopping:
+                    return
+                introduction = LANGUAGES[language]
                 self.phase = "generating_intro"
                 self.intro[language] = []
-                elapsed = await self.render_speech(language, introduction, 42, self.intro[language].extend)
+                elapsed = await self.render_speech(language, introduction, 42, self.intro[language].extend,
+                                                   owner=self.pregen_owner)
+                if self.pregen_stopping or elapsed.get("event") == "cancelled":
+                    return
                 LOG.info("Generated %s introduction in %.3fs", language, elapsed["seconds"])
-                self.phase = "generating_quick_replies"
-                for replies in QUICK_REPLIES:
-                    self.quick_replies[language, replies[language]] = await self.prerender(language, replies[language])
-                self.acknowledgements[language] = [await self.prerender(language, text) for text in ACKNOWLEDGEMENTS[language]]
             LOG.info("Window gap profile %s", [round(gap, 3) for gap in self.worker.gap_profile(0, 6)])
             self.phase = "ready"
+            self.pregen_task = asyncio.create_task(self.pregenerate_replies())
         except Exception as error:
             self.phase, self.error = "error", str(error)
             LOG.exception("Avatar warmup failed")
+
+    async def rewarm_voice(self):
+        """Regenerate only the voice-dependent intros (and background replies) without restarting the worker."""
+        try:
+            if self.asr is None:
+                self.asr = await asyncio.to_thread(asr_engine.SenseVoiceAsr, self.config.asr)
+            for language in self.config.language:
+                if self.pregen_stopping:
+                    return
+                introduction = LANGUAGES[language]
+                self.phase = "generating_intro"
+                self.intro[language] = []
+                elapsed = await self.render_speech(language, introduction, 42, self.intro[language].extend,
+                                                   owner=self.pregen_owner)
+                if self.pregen_stopping or elapsed.get("event") == "cancelled":
+                    return
+                LOG.info("Generated %s introduction in %.3fs", language, elapsed["seconds"])
+            self.phase = "ready"
+            self.pregen_task = asyncio.create_task(self.pregenerate_replies())
+        except Exception as error:
+            self.phase, self.error = "error", str(error)
+            LOG.exception("Voice rewarm failed")
+
+    async def pregenerate_replies(self):
+        """Warm acknowledgements and quick replies in the background once the demo is ready.
+
+        Waiting for `self.session is None` and taking `self.turn_lock` per clip keeps a live
+        conversation from ever queuing behind background pre-generation.
+        """
+        try:
+            for language in self.config.language:
+                for text in ACKNOWLEDGEMENTS[language]:
+                    if self.pregen_stopping:
+                        return
+                    while self.session is not None:
+                        if self.pregen_stopping:
+                            return
+                        await asyncio.sleep(0.5)
+                    async with self.turn_lock:
+                        clip = await self.prerender(language, text, owner=self.pregen_owner)
+                    if clip is None or self.pregen_stopping:
+                        return
+                    self.acknowledgements.setdefault(language, []).append(clip)
+                for replies in QUICK_REPLIES:
+                    if self.pregen_stopping:
+                        return
+                    text = replies[language]
+                    while self.session is not None:
+                        if self.pregen_stopping:
+                            return
+                        await asyncio.sleep(0.5)
+                    async with self.turn_lock:
+                        clip = await self.prerender(language, text, owner=self.pregen_owner)
+                    if clip is None or self.pregen_stopping:
+                        return
+                    self.quick_replies[language, text] = clip
+            LOG.info("Background quick-reply pre-generation complete")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOG.exception("Background quick-reply pre-generation failed")
+
+    async def reconfigure(self, data, size_key, fit):
+        """Swap the portrait or the avatar size and warm up again.
+
+        Everything prerendered — the idle loop, the introductions, the quick replies and the
+        acknowledgements — is frames at the old geometry, so all of it is dropped before the
+        worker restarts. An active conversation is closed first: its tracks are already
+        publishing the old size.
+        """
+        async with self.reconfiguring:
+            if self.session is not None:
+                await self.session.close()
+            for task in (self.warmup_task, self.pregen_task):
+                if task is not None:
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+            self.warmup_task = self.pregen_task = None
+            await self.worker.close()
+            self.size_key, self.fit = size_key, fit
+            if data is not None:
+                await asyncio.to_thread(self.portrait_source.write_bytes, data)
+            self.idle = []
+            self.intro.clear()
+            self.quick_replies.clear()
+            self.acknowledgements.clear()
+            self.phase, self.error = "loading", None
+            self.worker = NativeWorker(self.config)
+            self.warmup_task = asyncio.create_task(self.warmup())
+
+    async def set_portrait(self, request):
+        """Accept a portrait upload and/or a size change, then rebuild the worker."""
+        self.check_origin(request)
+        size_key, fit, data = self.size_key, self.fit, None
+        reader = await request.multipart()
+        while (part := await reader.next()) is not None:
+            if part.name == "size":
+                size_key = (await part.text()).strip()
+            elif part.name == "fit":
+                fit = (await part.text()).strip()
+            elif part.name == "portrait":
+                data = await part.read(decode=False)
+        if size_key not in portraits.SIZES:
+            raise web.HTTPBadRequest(text=f"Unknown size {size_key}")
+        if fit not in portraits.FIT_MODES:
+            raise web.HTTPBadRequest(text=f"Unknown fit {fit}")
+        if data is not None:
+            if not data:
+                raise web.HTTPBadRequest(text="Portrait upload is empty")
+            # Fit it once here so a bad upload is reported to the page instead of
+            # failing later inside warmup, where the only signal is the error phase.
+            try:
+                await asyncio.to_thread(portraits.fit_portrait, data, portraits.SIZES[size_key]["short"], fit)
+            except Exception as error:
+                raise web.HTTPBadRequest(text=f"Portrait could not be used: {error}") from error
+        await self.reconfigure(data, size_key, fit)
+        return web.json_response({"size": size_key, "fit": fit, "phase": self.phase})
+
+    async def set_voice(self, request):
+        """Pick the TTS voice. Only the prerendered speech clips depend on the voice, so when the
+        worker and idle loop are already warm we keep them alive and only re-render intros."""
+        self.check_origin(request)
+        payload = await request.json()
+        voice = str(payload.get("voice", "")).strip()
+        if self.tts is None:
+            raise web.HTTPConflict(text="Speech is still loading")
+        if voice not in self.tts.offered:
+            raise web.HTTPBadRequest(text=f"Unknown voice {voice}")
+        if voice != self.voice:
+            if not self.idle:
+                self.voice = voice
+                await self.reconfigure(None, self.size_key, self.fit)
+            else:
+                async with self.reconfiguring:
+                    if self.session is not None:
+                        await self.session.close()
+                    self.pregen_stopping = True
+                    self.worker.cancel(self.pregen_owner)
+                    for task in (self.warmup_task, self.pregen_task):
+                        if task is not None:
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await task
+                    self.warmup_task = self.pregen_task = None
+                    self.pregen_stopping = False
+                    self.voice = voice
+                    self.intro.clear()
+                    self.quick_replies.clear()
+                    self.acknowledgements.clear()
+                    self.phase, self.error = "generating_intro", None
+                    self.warmup_task = asyncio.create_task(self.rewarm_voice())
+        return web.json_response({"voice": voice, "phase": self.phase})
 
     async def status(self, _request):
         return web.json_response({"phase": self.phase, "error": self.error, "languages": self.config.language,
                                   "busy": self.session is not None, "proxy_origins": self.config.allowed_origin,
                                   "configured_dialogue": self.default_dialogue is not None,
+                                  "sizes": [{"key": key, "short": spec["short"], "scale": spec["scale"]}
+                                            for key, spec in portraits.SIZES.items()],
+                                  "size": self.size_key, "fit": self.fit,
+                                  "avatar_width": self.avatar_size[0], "avatar_height": self.avatar_size[1],
+                                  "output_width": GEOMETRY.width, "output_height": GEOMETRY.height,
+                                  "voices": self.voice_catalog(), "voice": self.voice,
                                   "server_clock_ms": time.monotonic() * 1000}, headers={"Cache-Control": "no-store"})
 
     def check_origin(self, request):
@@ -1083,8 +1297,10 @@ class Service:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for argument in ("engine", "models", "image", "speech", "work"):
+    for argument in ("engine", "models", "image", "work"):
         parser.add_argument(f"--{argument}", type=lambda value: Path(value).resolve(), required=True)
+    for argument in ("speech", "moss", "asr", "vad"):
+        parser.add_argument(f"--{argument}", type=lambda value: Path(value).resolve(), default=None)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8894)
     parser.add_argument("--allowed-origin", action="append", default=[], help="Allow an external page origin served through a reverse proxy. Repeat for additional origins.")
@@ -1095,11 +1311,18 @@ def main():
     parser.add_argument("--env", type=Path, default=Path(__file__).resolve().parents[3] / ".env",
                         help="Optional file holding LOCAVATAR_LLM_* settings. See .env.example.")
     config = parser.parse_args()
+    if config.moss is None:
+        config.moss = config.models / "tts" / "moss-tts-nano-onnx"
+    if config.asr is None:
+        config.asr = config.models / "asr" / "sensevoice-small-int8"
+    if config.vad is None:
+        config.vad = config.models / "vad" / "silero_vad.onnx"
     config.work.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    SetLogLevel(-1)
     service = Service(config)
-    app = web.Application(client_max_size=96 * 1024)
+    # 96 KiB covers an SDP offer and the LLM form; a portrait upload is the only large body,
+    # and 24 MiB is well past any camera JPEG while still refusing a file meant to exhaust memory.
+    app = web.Application(client_max_size=24 * 1024 * 1024)
 
     async def lifetime(_app):
         warmup = asyncio.create_task(service.warmup())
@@ -1115,7 +1338,9 @@ def main():
         return web.FileResponse(config.dist / "index.html")
 
     async def poster(_request):
-        return web.FileResponse(config.image)
+        """The fitted portrait, which is what the worker was started from — the raw upload
+        would be the wrong aspect ratio for the page's preview."""
+        return web.FileResponse(service.portrait if service.portrait.is_file() else config.image)
 
     async def shutdown(_app):
         if service.session:
@@ -1126,6 +1351,8 @@ def main():
     app.router.add_get("/api/avatar-live/status", service.status)
     app.router.add_post("/api/avatar-live/llm/test", service.test_dialogue)
     app.router.add_get("/api/avatar-live/poster", poster)
+    app.router.add_post("/api/avatar-live/portrait", service.set_portrait)
+    app.router.add_post("/api/avatar-live/voice", service.set_voice)
     app.router.add_post("/api/avatar-live/offer", service.offer)
     app.router.add_get("/api/avatar-live/stream", service.stream)
     app.router.add_get("/", index)

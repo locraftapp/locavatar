@@ -38,7 +38,7 @@ In a direct Chromium WebRTC session, Vosk recognized “Who are you?” and the 
 
 ### Conversation latency
 
-The live bridge was then measured over its WebSocket path with a synthetic microphone that speaks Piper-rendered Mandarin into the session. The interval runs from the last detected speech to scheduled server playout. A reply the warmup already rendered plays from memory. Otherwise a pre-rendered acknowledgement answers first while the reply generates, and playback starts on the first media window rather than waiting for half the reply.
+The live bridge was then measured over its WebSocket path with a synthetic microphone that speaks pre-rendered Mandarin into the session. The interval runs from the last detected speech to scheduled server playout. A reply the warmup already rendered plays from memory. Otherwise a pre-rendered acknowledgement answers first while the reply generates, and playback starts on the first media window rather than waiting for half the reply.
 
 | Reply | First reaction | Reply audio | Frames buffered at start | Held frames |
 | --- | ---: | ---: | ---: | ---: |
@@ -98,6 +98,12 @@ Real time holds to a 512 short side without upscaling and to 480 with it. Cost g
 The backbone caps the latent grid at 4096 tokens. At 16× downsampling, 768×1280 occupies 3840 of them, which is why it is the largest size listed.
 
 NanoVSR runs at 2× or 4× only. It is a ×4 network built from two pixel-shuffle stages, and 2× folds a halving resample into the final convolution's weights, which works because the factor is an integer. A fractional scale cannot fold that way and would need a separate resample pass over the ×4 output, costing more than 2× rather than less. A size between two of the rows above belongs to the base size, not the upscale factor.
+
+### Speech synthesis
+
+MOSS-TTS-Nano-100M in ONNX, through onnxruntime's CUDA provider on the RTX 5090, synthesizes at about 4.5× real time: 2.24 s of audio in 0.50 s, 6.96 s in 1.58 s, 6.88 s in 1.50 s. The same graphs on the CPU provider run at 0.35–0.45×, so the avatar cannot be driven without the GPU provider — and the fallback is silent apart from one `libcufft.so.11` line, which is why `run-demo.sh` puts every `nvidia/*/lib` directory of the venv on `LD_LIBRARY_PATH`.
+
+The model is autoregressive at 12.5 frames a second (3840 samples of 48 kHz stereo a frame), so cost tracks the length of the reply rather than the length of the text. Loading all four graphs takes about 7 s. The first CUDA call on a machine whose PTX cache is cold took 70 s; after that warmup is 1.0 s.
 
 ### Reading SSIM on an autoregressive pipeline
 

@@ -103,8 +103,10 @@ Options options(int argc, char** argv) {
         else throw std::invalid_argument("Unknown or unsupported option " + key);
     }
     if (args.live_worker) {
-        if (args.root.empty() || args.image.empty() || args.nanovsr.empty() || args.output.empty() ||
-            !args.width || args.threads < 1 || args.sr_scale != 2 || args.benchmark)
+        // NanoVSR is optional here: without it the worker streams the generated size directly,
+        // which is how the larger avatar sizes stay within their frame budget.
+        if (args.root.empty() || args.image.empty() || args.output.empty() ||
+            !args.width || args.threads < 1 || (!args.nanovsr.empty() && args.sr_scale != 2) || args.benchmark)
             throw std::invalid_argument("Live worker requires model root, image, explicit size, NanoVSR x2 and a scratch directory in --output");
         return args;
     }
@@ -573,9 +575,12 @@ int live_worker(Options args) {
     auto refinement = open_refinement(args, bundle, setup);
     refiner_weights.finish_allocation();
     refiner_weights.prefetch(cudaCpuDeviceId);
-    auto upscaler = vidu::NanoVsr(args.nanovsr);
+    const int live_scale = args.nanovsr.empty() ? 1 : args.sr_scale;
+    std::optional<vidu::NanoVsr> upscaler;
+    if (!args.nanovsr.empty()) upscaler.emplace(args.nanovsr);
     backbone_weights.prefetch(device);
-    live_message({{"event", "ready"}, {"width", args.width * 2}, {"height", args.height * 2}, {"fps", fps}});
+    live_message({{"event", "ready"}, {"width", args.width * live_scale},
+                  {"height", args.height * live_scale}, {"fps", fps}});
     // Requests are read on a separate thread so that {"cancel": id} can stop the active request between 0.5 s chunks.
     struct Cancelled {};
     std::mutex input_mutex;
@@ -639,7 +644,8 @@ int live_worker(Options args) {
                 poll();
                 const auto count = std::min<int64_t>(decoded.size(0), samples / frame_samples - sent);
                 if (!count) return;
-                const auto frames = upscaler.upscale(decoded.narrow(0, 0, count), 2);
+                const auto window = decoded.narrow(0, 0, count);
+                const auto frames = upscaler ? upscaler->upscale(window, live_scale) : window;
                 const auto rgb = ((frames.clamp(-1, 1) + 1) * 127.5).round().to(at::kByte)
                     .permute({0, 2, 3, 1}).contiguous().cpu();
                 const auto pcm = (sync_audio.narrow(1, sent * frame_samples, count * frame_samples) * 32768)

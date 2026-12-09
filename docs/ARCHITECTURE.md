@@ -14,7 +14,7 @@ flowchart LR
     Browser -->|Microphone and controls| Bridge[Voice and media bridge]
     Bridge --> ASR[Vosk]
     Bridge --> Dialogue[Built-in replies or Chat Completions]
-    Bridge --> TTS[Piper]
+    Bridge --> TTS[MOSS-TTS-Nano]
     Bridge -->|JSON request and driving WAV| Worker[Vidu worker]
     Models[Model bundle] --> Worker
     Worker -->|RGB and PCM windows| Bridge
