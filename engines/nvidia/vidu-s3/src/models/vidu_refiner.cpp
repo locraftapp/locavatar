@@ -1,6 +1,9 @@
 #include "models/vidu_avatar.h"
 
 #include "cuda/flash_attention.h"
+#ifdef LOCRAFT_VIDU_USE_ATEN
+#include "models/vidu_backbone_aten.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -20,6 +23,27 @@ namespace {
 bool valid_fp32(const Tensor& value) {
     return value.backend() == Backend::CUDA && value.dtype() == DataType::FP32 &&
            value.is_contiguous() && value.data() && value.numel() > 0;
+}
+
+void check_cuda_ref(cudaError_t status) {
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+
+int current_device_major_ref() {
+    int dev = 0, major = 8;
+    check_cuda_ref(cudaGetDevice(&dev));
+    check_cuda_ref(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+    return major;
+}
+
+int choose_refiner_shard_count() {
+    int count = 1;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 1) return 1;
+    size_t free_mem = 0, total_mem = 0;
+    check_cuda_ref(cudaSetDevice(0));
+    check_cuda_ref(cudaMemGetInfo(&free_mem, &total_mem));
+    constexpr size_t single_gpu_threshold = size_t{20} << 30;
+    return total_mem >= single_gpu_threshold ? 1 : count;
 }
 
 void copy_rows(Tensor& output, int64_t output_offset, int64_t output_pitch,
@@ -160,7 +184,13 @@ struct RefinerBlock {
             const auto input = audio.qkv.forward(kernels::rms(sound, audio.modulation[0]));
             kernels::refiner_qkv(input, audio.qnorm, audio.knorm, query, key, value, tokens, audio_rope);
         }
+#ifdef LOCRAFT_VIDU_USE_ATEN
+        auto attention = current_device_major_ref() < 8
+            ? backbone_aten::attend(query, {&key}, {&value})
+            : h3::cuda::flash_attention_rect_bf16_output(query, key, value);
+#else
         auto attention = h3::cuda::flash_attention_rect_bf16_output(query, key, value);
+#endif
         visual = video.forward_mlp(visual, attention.slice_first_dim(0, tokens), prefix);
         if (update_audio) sound = audio.forward_mlp(sound, attention.slice_first_dim(tokens, sound.size(0)), 0);
     }
@@ -175,6 +205,8 @@ struct AvatarRefiner::Impl {
     LatentUpscaler upscaler;
     Tensor final_scale;
     std::vector<RefinerBlock> blocks;
+    std::vector<int> block_device;
+    int num_devices = 1;
     Tensor previous_lr, dac_tail;
     int64_t next_start = 0;
 
@@ -185,13 +217,23 @@ struct AvatarRefiner::Impl {
           video(checkpoint, "patch_embed", channels, heads * 128), audio(checkpoint, "a_embed", dac_channels, heads * 128),
           output(checkpoint, "final_layer.linear", heads * 128, channels),
           upscaler(checkpoint, channels, config.at("upscaler_channels"), config.at("upscaler_blocks")) {
+        num_devices = choose_refiner_shard_count();
+        check_cuda_ref(cudaSetDevice(0));
         const auto embedding = timestep(checkpoint, heads * 128);
         const Linear final_mod(checkpoint, "final_layer.adaln_modulation.1", heads * 128, heads * 128);
         final_scale = kernels::modulation(final_mod.forward(embedding), false);
         const auto depth = config.at("num_layers").get<int>();
+        std::vector<Tensor> embedding_dev(num_devices);
+        for (int dev = 0; dev < num_devices; ++dev) embedding_dev[dev] = embedding.to_device(dev);
         blocks.reserve(depth);
-        for (int index = 0; index < depth; ++index)
-            blocks.emplace_back(checkpoint, index, embedding, heads * 128, config.at("ffn_hidden_size"));
+        block_device.resize(depth, 0);
+        for (int index = 0; index < depth; ++index) {
+            const int dev = (index * num_devices) / depth;
+            block_device[index] = dev;
+            check_cuda_ref(cudaSetDevice(dev));
+            blocks.emplace_back(checkpoint, index, embedding_dev[dev], heads * 128, config.at("ffn_hidden_size"));
+        }
+        check_cuda_ref(cudaSetDevice(0));
     }
 };
 
@@ -221,17 +263,38 @@ Tensor AvatarRefiner::velocity(const Tensor& state, const Tensor& audio) const {
         state.size(2) < 2 || state.size(2) > 4 || !valid_fp32(audio) || audio.ndim() != 2 ||
         audio.size(1) != impl_->dac_channels)
         throw std::invalid_argument("Expected Vidu Refiner state [1,48,T,H,W] and DAC audio [A,64]");
+    check_cuda_ref(cudaSetDevice(0));
     auto visual = impl_->video.forward(kernels::tokens(state));
     auto sound = impl_->audio.forward(kernels::to_bf16(audio));
     const std::vector<int64_t> dimensions{impl_->heads, visual.size(0) + sound.size(0), 128};
-    Tensor query(dimensions, DataType::BF16, Backend::CUDA), key(dimensions, DataType::BF16, Backend::CUDA),
-           value(dimensions, DataType::BF16, Backend::CUDA);
     const int height = state.size(3), width = state.size(4);
-    const auto video_rope = kernels::refiner_rope(visual.size(0), height, width, 1.f);
-    const auto audio_rope = kernels::refiner_rope(sound.size(0), 0, 0, impl_->inverse_interpolation);
-    for (size_t index = 0; index < impl_->blocks.size(); ++index)
+    const auto video_rope0 = kernels::refiner_rope(visual.size(0), height, width, 1.f);
+    const auto audio_rope0 = kernels::refiner_rope(sound.size(0), 0, 0, impl_->inverse_interpolation);
+    int active_dev = -1;
+    Tensor query, key, value;
+    std::pair<Tensor, Tensor> video_rope, audio_rope;
+    for (size_t index = 0; index < impl_->blocks.size(); ++index) {
+        const int dev = impl_->block_device[index];
+        if (dev != active_dev) {
+            query = {}; key = {}; value = {};
+            video_rope = {}; audio_rope = {};
+            check_cuda_ref(cudaSetDevice(dev));
+            if (visual.device() != dev) visual = visual.to_device(dev);
+            if (sound.device() != dev) sound = sound.to_device(dev);
+            query = Tensor(dimensions, DataType::BF16, Backend::CUDA);
+            key = Tensor(dimensions, DataType::BF16, Backend::CUDA);
+            value = Tensor(dimensions, DataType::BF16, Backend::CUDA);
+            video_rope = {video_rope0.first.to_device(dev), video_rope0.second.to_device(dev)};
+            audio_rope = {audio_rope0.first.to_device(dev), audio_rope0.second.to_device(dev)};
+            active_dev = dev;
+        }
         impl_->blocks[index].forward(visual, sound, query, key, value, height * width, video_rope, audio_rope,
                                      index + 1 < impl_->blocks.size());
+    }
+    query = {}; key = {}; value = {};
+    video_rope = {}; audio_rope = {};
+    check_cuda_ref(cudaSetDevice(0));
+    if (visual.device() != 0) visual = visual.to_device(0);
     return kernels::latent(impl_->output.forward(kernels::rms(visual, impl_->final_scale, height * width)), state.shape());
 }
 

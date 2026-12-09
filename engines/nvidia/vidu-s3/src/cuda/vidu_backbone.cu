@@ -18,6 +18,22 @@ void check(cudaError_t status) {
 
 int blocks_for(int64_t count) { return (count + threads - 1) / threads; }
 
+__device__ __forceinline__ BF16 bf16_add(BF16 a, BF16 b) {
+#if __CUDA_ARCH__ >= 800
+    return __hadd(a, b);
+#else
+    return __float2bfloat16_rn(__bfloat162float(a) + __bfloat162float(b));
+#endif
+}
+
+__device__ __forceinline__ BF16 bf16_mul(BF16 a, BF16 b) {
+#if __CUDA_ARCH__ >= 800
+    return __hmul(a, b);
+#else
+    return __float2bfloat16_rn(__bfloat162float(a) * __bfloat162float(b));
+#endif
+}
+
 __device__ float warp_sum(float value) {
     for (int offset = 16; offset; offset /= 2) value += __shfl_xor_sync(0xffffffff, value, offset);
     return value;
@@ -41,8 +57,8 @@ __global__ void scale_norm(const BF16* input, const BF16* scale, const BF16* res
     }
     __syncthreads();
     for (int channel = lane; channel < width; channel += threads) {
-        auto value = __hmul(__float2bfloat16_rn(__bfloat162float(input[base + channel]) * factor), scale[channel]);
-        if (residual) value = __hadd(residual[base + channel], value);
+        auto value = bf16_mul(__float2bfloat16_rn(__bfloat162float(input[base + channel]) * factor), scale[channel]);
+        if (residual) value = bf16_add(residual[base + channel], value);
         output[base + channel] = value;
     }
 }
@@ -113,7 +129,7 @@ __global__ void apply_rope(const BF16* input, const float2* phases, const unsign
         const float alternate = __bfloat162float(input[index + (first ? half : -half)]);
         value = __float2bfloat16_rn(__bfloat162float(value) * phase.x + alternate * (first ? -phase.y : phase.y));
     }
-    if (identity) value = __hadd(value, identity[(ids ? ids[token] : 0) * head_dim + channel]);
+    if (identity) value = bf16_add(value, identity[(ids ? ids[token] : 0) * head_dim + channel]);
     output[index] = value;
 }
 

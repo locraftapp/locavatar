@@ -30,6 +30,30 @@ void check(cudaError_t status) {
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }
 
+int current_device_major() {
+    int dev = 0, major = 8;
+    check(cudaGetDevice(&dev));
+    check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+    return major;
+}
+
+int choose_shard_count() {
+    int count = 1;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 1) return 1;
+    size_t free_mem = 0, total_mem = 0;
+    check(cudaSetDevice(0));
+    check(cudaMemGetInfo(&free_mem, &total_mem));
+    constexpr size_t single_gpu_threshold = size_t{20} << 30;
+    return total_mem >= single_gpu_threshold ? 1 : count;
+}
+
+Rope rope_to_device(const Rope& rope, int target) {
+    if (!rope.phases.data()) return rope;
+    return {rope.phases.to_device(target),
+            rope.identity_ids.data() ? rope.identity_ids.to_device(target) : Tensor{},
+            rope.video};
+}
+
 bool valid(const Tensor& tensor, const std::vector<int64_t>& shape, DataType type = DataType::BF16) {
     return tensor.data() && tensor.backend() == Backend::CUDA && tensor.dtype() == type &&
            tensor.is_contiguous() && tensor.shape() == shape;
@@ -109,7 +133,7 @@ Tensor modifiers(h3::SafetensorsLoader& checkpoint, const std::string& name, con
 Tensor attend(const Tensor& query, const std::vector<const Tensor*>& keys, const std::vector<const Tensor*>& values,
               bool split_kv, bool aligned_math) {
 #ifdef LOCRAFT_VIDU_USE_ATEN
-    if (aligned_math) return backbone_aten::attend(query, keys, values);
+    if (aligned_math || current_device_major() < 8) return backbone_aten::attend(query, keys, values);
 #endif
     const auto key = backbone::join_heads(keys);
     const auto value = backbone::join_heads(values);
@@ -274,6 +298,8 @@ struct AvatarBackbone::Impl {
     Linear caption, final;
     Tensor final_scale, prompt;
     std::vector<Layer> layers;
+    std::vector<int> layer_device;
+    int num_devices = 1;
     std::vector<ChunkCache> cache;
     std::vector<KV> caption_cache;
     bool aligned_math;
@@ -286,14 +312,21 @@ struct AvatarBackbone::Impl {
           caption(checkpoint, "c_embed.y_proj", caption_width, hidden_size),
           final(checkpoint, "final_layer.linear", hidden_size, video_channels), aligned_math(aligned_math),
           inverse_interpolation(1.0 / config.at("rope_interpolate_factor").get<double>()) {
+        num_devices = choose_shard_count();
         const auto time = time_features(checkpoint, aligned_math);
         final_scale = modifiers(checkpoint, "final_layer.adaln_modulation.1", time, false);
         layers.reserve(depth);
+        layer_device.resize(depth, 0);
         for (int index = 0; index < depth; ++index) {
-            layers.emplace_back(checkpoint, "vidu_blocks." + std::to_string(index), time, index == depth - 1,
+            const int dev = (index * num_devices) / depth;
+            layer_device[index] = dev;
+            check(cudaSetDevice(dev));
+            const auto layer_time = time.backend() == Backend::CUDA ? time.to_device(dev) : time;
+            layers.emplace_back(checkpoint, "vidu_blocks." + std::to_string(index), layer_time, index == depth - 1,
                                 config.at("reference_embeddings").get<int>(), split_kv, aligned_math);
+            if (cache_bf16) layers.back().video.cache_bf16();
         }
-        if (cache_bf16) for (auto& layer : layers) layer.video.cache_bf16();
+        check(cudaSetDevice(0));
     }
 };
 
@@ -380,28 +413,57 @@ Tensor AvatarBackbone::infer(const Tensor& video, const Tensor& caption, const T
         }
         refs = model.video.forward(input, model.aligned_math);
     }
+    check(cudaSetDevice(0));
     if (caption.data() || model.caption_cache.empty()) {
         auto text = model.caption.forward(prompt, model.aligned_math);
         model.caption_cache.clear();
         model.caption_cache.reserve(depth);
-        for (const auto& layer : model.layers) model.caption_cache.push_back(layer.prepare_caption(text));
+        for (int index = 0; index < depth; ++index) {
+            const int dev = model.layer_device[index];
+            check(cudaSetDevice(dev));
+            if (text.device() != dev) text = text.to_device(dev);
+            model.caption_cache.push_back(model.layers[index].prepare_caption(text));
+        }
+        check(cudaSetDevice(0));
+    }
+    std::vector<Rope> positions_dev(model.num_devices), history_dev(model.num_devices),
+        audio_pos_dev(model.num_devices), audio_hist_dev(model.num_devices), ref_rope_dev(model.num_devices);
+    for (int dev = 0; dev < model.num_devices; ++dev) {
+        positions_dev[dev] = rope_to_device(positions, dev);
+        history_dev[dev] = rope_to_device(history, dev);
+        audio_pos_dev[dev] = rope_to_device(audio_positions, dev);
+        audio_hist_dev[dev] = rope_to_device(audio_history, dev);
+        ref_rope_dev[dev] = rope_to_device(reference_rope, dev);
     }
     auto sound = model.audio.forward(audio, model.aligned_math);
     std::vector<Conditions> conditions;
     ChunkCache current(depth);
     conditions.reserve(depth);
     for (int index = 0; index < depth; ++index) {
+        const int dev = model.layer_device[index];
+        check(cudaSetDevice(dev));
+        if (sound.device() != dev) sound = sound.to_device(dev);
+        if (refs.data() && refs.device() != dev) refs = refs.to_device(dev);
+        const auto* cached_hist_dev = cached_history ? &history_dev[dev] : nullptr;
         conditions.push_back(model.layers[index].prepare(model.caption_cache[index], sound, refs, model.cache, index,
-                                                         audio_positions, audio_history, cached_history, reference_rope,
-                                                         current[index].audio));
+                                                         audio_pos_dev[dev], audio_hist_dev[dev], cached_hist_dev,
+                                                         ref_rope_dev[dev], current[index].audio));
     }
+    check(cudaSetDevice(0));
     const auto forward = [&](const Tensor& state, int step, bool write) {
+        check(cudaSetDevice(0));
         auto value = model.video.forward(state, model.aligned_math);
         for (int index = 0; index < depth; ++index) {
-            value = model.layers[index].forward(value, step, conditions[index], model.cache, index, positions, history,
-                                                 write ? &current[index].video : nullptr, step != 0 || index + 1 < depth);
+            const int dev = model.layer_device[index];
+            check(cudaSetDevice(dev));
+            if (value.device() != dev) value = value.to_device(dev);
+            value = model.layers[index].forward(value, step, conditions[index], model.cache, index,
+                                                positions_dev[dev], history_dev[dev],
+                                                write ? &current[index].video : nullptr, step != 0 || index + 1 < depth);
         }
+        check(cudaSetDevice(0));
         if (step == 0) return Tensor{};
+        if (value.device() != 0) value = value.to_device(0);
         return model.final.forward(scaled_rms(value, model.final_scale.slice_first_dim(step, 1), model.aligned_math), model.aligned_math);
     };
     Tensor state(video.shape(), video.dtype(), video.backend());

@@ -3,18 +3,32 @@
 #include <c10/core/InferenceMode.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <cuda_runtime.h>
 #include <optional>
 
 namespace vidu {
 void unpack_int4(const void* packed, const void* scale, void* output, int64_t count, cudaStream_t stream);
+void unpack_int4_fp16(const void* packed, const void* scale, void* output, int64_t count, cudaStream_t stream);
 }
 
 namespace vidu::backbone_aten {
 namespace {
+bool use_sm75_fp16(int device) {
+    static const bool disabled = std::getenv("LOCAVATAR_SM75_BF16_MATH") != nullptr;
+    if (disabled) return false;
+    static int majors[16] = {};
+    if (device >= 0 && device < 16 && majors[device] != 0) return majors[device] < 8;
+    int major = 8;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+    if (device >= 0 && device < 16) majors[device] = major;
+    return major < 8;
+}
+
 at::Tensor view(const h3::Tensor& tensor) {
     auto options = at::TensorOptions().dtype(at::kBFloat16)
-        .device(tensor.backend() == h3::Backend::CPU ? at::kCPU : at::kCUDA);
+        .device(tensor.backend() == h3::Backend::CPU ? at::Device(at::kCPU) : at::Device(at::kCUDA, tensor.device()));
     return at::from_blob(const_cast<void*>(tensor.data()), tensor.shape(), options);
 }
 
@@ -87,7 +101,8 @@ h3::Tensor modifiers(h3::SafetensorsLoader& checkpoint, const std::string& name,
 
 h3::Tensor attend(const h3::Tensor& query, const std::vector<const h3::Tensor*>& keys, const std::vector<const h3::Tensor*>& values) {
     c10::InferenceMode inference;
-    c10::cuda::CUDAStreamGuard stream(c10::cuda::getDefaultCUDAStream());
+    c10::cuda::CUDAGuard device_guard(query.device());
+    c10::cuda::CUDAStreamGuard stream(c10::cuda::getDefaultCUDAStream(query.device()));
     const auto heads = [](const at::Tensor& sequence) { return sequence.transpose(0, 1).unsqueeze(0); };
     const auto pack = [&](const std::vector<const h3::Tensor*>& parts) {
         if (parts.size() == 1) return heads(view(*parts.front()).transpose(0, 1).contiguous());
@@ -96,7 +111,15 @@ h3::Tensor attend(const h3::Tensor& query, const std::vector<const h3::Tensor*>&
         for (const auto* part : parts) rows.push_back(view(*part).transpose(0, 1));
         return heads(at::cat(rows, 0));
     };
-    const auto output = at::scaled_dot_product_attention(heads(view(query).transpose(0, 1).contiguous()), pack(keys), pack(values));
+    at::Tensor q = heads(view(query).transpose(0, 1).contiguous());
+    at::Tensor k = pack(keys);
+    at::Tensor v = pack(values);
+    at::Tensor output;
+    if (use_sm75_fp16(query.device())) {
+        output = at::scaled_dot_product_attention(q.to(at::kHalf), k.to(at::kHalf), v.to(at::kHalf)).to(at::kBFloat16);
+    } else {
+        output = at::scaled_dot_product_attention(q, k, v);
+    }
     h3::Tensor result({query.size(1), query.size(0) * query.size(2)}, h3::DataType::BF16, h3::Backend::CUDA);
     view(result).view({query.size(1), query.size(0), query.size(2)}).copy_(output.squeeze(0).transpose(0, 1));
     return result;
@@ -104,7 +127,24 @@ h3::Tensor attend(const h3::Tensor& query, const std::vector<const h3::Tensor*>&
 
 h3::Tensor linear(const h3::Tensor& input, const h3::Tensor& weight, const h3::Tensor& bias, const h3::Tensor& scales) {
     c10::InferenceMode inference;
-    c10::cuda::CUDAStreamGuard stream(c10::cuda::getDefaultCUDAStream());
+    c10::cuda::CUDAGuard device_guard(input.device());
+    c10::cuda::CUDAStreamGuard stream(c10::cuda::getDefaultCUDAStream(input.device()));
+    if (use_sm75_fp16(input.device())) {
+        const auto half_opts = at::TensorOptions().dtype(at::kHalf).device(at::Device(at::kCUDA, input.device()));
+        at::Tensor unpacked;
+        if (scales.data()) {
+            unpacked = at::empty({weight.size(0), weight.size(1) * 2}, half_opts);
+            vidu::unpack_int4_fp16(weight.data(), scales.data(), unpacked.data_ptr(), weight.numel(), stream.current_stream().stream());
+        } else {
+            unpacked = view(weight).to(at::kHalf);
+        }
+        const auto in_half = view(input).to(at::kHalf);
+        const auto w_t = unpacked.transpose(0, 1);
+        at::Tensor out_half = bias.data() ? at::addmm(view(bias).to(at::kHalf), in_half, w_t) : at::mm(in_half, w_t);
+        h3::Tensor result({input.size(0), unpacked.size(0)}, h3::DataType::BF16, h3::Backend::CUDA);
+        view(result).copy_(out_half);
+        return result;
+    }
     at::Tensor unpacked;
     if (scales.data()) {
         unpacked = at::empty({weight.size(0), weight.size(1) * 2}, view(input).options());
@@ -128,27 +168,31 @@ h3::Tensor unpacked_weight(const h3::Tensor& packed, const h3::Tensor& scales) {
 
 h3::Tensor rms(const h3::Tensor& input, const h3::Tensor& scale) {
     c10::InferenceMode inference;
-    c10::cuda::CUDAStreamGuard stream(c10::cuda::getDefaultCUDAStream());
+    c10::cuda::CUDAGuard device_guard(input.device());
+    c10::cuda::CUDAStreamGuard stream(c10::cuda::getDefaultCUDAStream(input.device()));
     return copy_device(normalize(view(input), view(scale)));
 }
 
 h3::Tensor scaled_rms(const h3::Tensor& input, const h3::Tensor& scale, const h3::Tensor& residual) {
     c10::InferenceMode inference;
-    c10::cuda::CUDAStreamGuard stream(c10::cuda::getDefaultCUDAStream());
+    c10::cuda::CUDAGuard device_guard(input.device());
+    c10::cuda::CUDAStreamGuard stream(c10::cuda::getDefaultCUDAStream(input.device()));
     auto scaled = normalize(view(input)) * view(scale);
     return copy_device(residual.data() ? view(residual) + scaled : scaled);
 }
 
 h3::Tensor swiglu(const h3::Tensor& input) {
     c10::InferenceMode inference;
-    c10::cuda::CUDAStreamGuard stream(c10::cuda::getDefaultCUDAStream());
+    c10::cuda::CUDAGuard device_guard(input.device());
+    c10::cuda::CUDAStreamGuard stream(c10::cuda::getDefaultCUDAStream(input.device()));
     const auto halves = view(input).chunk(2, -1);
     return copy_device((at::silu(halves[0].to(at::kFloat)) * halves[1].to(at::kFloat)).to(at::kBFloat16));
 }
 
 backbone::QKV unpack_qkv(const h3::Tensor& input, const h3::Tensor& qnorm, const h3::Tensor& knorm) {
     c10::InferenceMode inference;
-    c10::cuda::CUDAStreamGuard stream(c10::cuda::getDefaultCUDAStream());
+    c10::cuda::CUDAGuard device_guard(input.device());
+    c10::cuda::CUDAStreamGuard stream(c10::cuda::getDefaultCUDAStream(input.device()));
     auto parts = view(input).reshape({input.size(0), input.size(1) / (3 * 128), 3, 128}).unbind(2);
     return {copy_device(normalize(parts[0], view(qnorm)).transpose(0, 1)),
             {copy_device(normalize(parts[1], view(knorm)).transpose(0, 1)), copy_device(parts[2].transpose(0, 1))}};

@@ -1,9 +1,13 @@
 #include "models/vidu_avatar.h"
+#ifdef LOCRAFT_VIDU_USE_ATEN
+#include "models/vidu_backbone_aten.h"
+#endif
 
 #include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <array>
 #include <stdexcept>
 
 namespace vidu {
@@ -45,6 +49,14 @@ struct MatmulPlan {
 
 int blocks_for(int64_t count) { return (count + threads - 1) / threads; }
 
+__device__ __forceinline__ BF16 bf16_add(BF16 a, BF16 b) {
+#if __CUDA_ARCH__ >= 800
+    return __hadd(a, b);
+#else
+    return __float2bfloat16_rn(__bfloat162float(a) + __bfloat162float(b));
+#endif
+}
+
 __global__ void unpack(const uint8_t* packed, const __half* scale, BF16* weight, int64_t count) {
     const int64_t index = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index >= count) return;
@@ -52,6 +64,15 @@ __global__ void unpack(const uint8_t* packed, const __half* scale, BF16* weight,
     const float factor = __half2float(scale[index / (backbone_group / 2)]);
     weight[2 * index] = __float2bfloat16_rn((int((pair & 15) ^ 8) - 8) * factor);
     weight[2 * index + 1] = __float2bfloat16_rn((int((pair >> 4) ^ 8) - 8) * factor);
+}
+
+__global__ void unpack_fp16(const uint8_t* packed, const __half* scale, __half* weight, int64_t count) {
+    const int64_t index = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= count) return;
+    const unsigned pair = packed[index];
+    const float factor = __half2float(scale[index / (backbone_group / 2)]);
+    weight[2 * index] = __float2half_rn((int((pair & 15) ^ 8) - 8) * factor);
+    weight[2 * index + 1] = __float2half_rn((int((pair >> 4) ^ 8) - 8) * factor);
 }
 
 template<int Group, bool SwiGLU>
@@ -106,10 +127,25 @@ __global__ void pack_groups(const int8_t* weight, const float* scale, int8_t* pa
 
 __device__ void int8_mma(int (&dot)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                         uint32_t b0, uint32_t b1) {
+#if __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+r"(dot[0]), "+r"(dot[1]), "+r"(dot[2]), "+r"(dot[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 "
+                 "{%0,%1}, {%2}, {%3}, {%0,%1};"
+                 : "+r"(dot[0]), "+r"(dot[1]) : "r"(a0), "r"(b0));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 "
+                 "{%0,%1}, {%2}, {%3}, {%0,%1};"
+                 : "+r"(dot[0]), "+r"(dot[1]) : "r"(a2), "r"(b1));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 "
+                 "{%0,%1}, {%2}, {%3}, {%0,%1};"
+                 : "+r"(dot[2]), "+r"(dot[3]) : "r"(a1), "r"(b0));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 "
+                 "{%0,%1}, {%2}, {%3}, {%0,%1};"
+                 : "+r"(dot[2]), "+r"(dot[3]) : "r"(a3), "r"(b1));
+#endif
 }
 
 template<int Group>
@@ -156,7 +192,7 @@ __global__ void grouped_dot(const int8_t* input, const float* input_scale, const
         const int col = column + index % 2;
         if (row < rows && col < columns) {
             const auto rounded = __float2bfloat16_rn(results[index]);
-            output[int64_t(row) * columns + col] = bias ? __hadd(rounded, bias[col]) : rounded;
+            output[int64_t(row) * columns + col] = bias ? bf16_add(rounded, bias[col]) : rounded;
         }
     }
 }
@@ -237,7 +273,7 @@ __global__ void tiled_grouped_dot(const int8_t* input, const float* input_scale,
                 const int col = column_base + warp_column + sub * 8 + pack * 2 + cell % 2;
                 if (row < rows && col < columns) {
                     const auto rounded = __float2bfloat16_rn(result[tile][sub][cell]);
-                    output[int64_t(row) * columns + col] = bias ? __hadd(rounded, bias[col]) : rounded;
+                    output[int64_t(row) * columns + col] = bias ? bf16_add(rounded, bias[col]) : rounded;
                 }
             }
         }
@@ -279,9 +315,18 @@ __global__ void bilinear_skip(const float* input, const float* skip, float* outp
 }
 
 Tensor kernels::bf16_linear(const Tensor& input, const Tensor& weight, const Tensor& bias) {
+    int dev = 0, major = 0;
+    check_cuda(cudaGetDevice(&dev));
+    check_cuda(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+#ifdef LOCRAFT_VIDU_USE_ATEN
+    if (major < 8) return backbone_aten::linear(input, weight, bias);
+#endif
     const int rows = input.size(0), columns = weight.size(0), width = input.size(1);
     Tensor output({rows, columns}, DataType::BF16, Backend::CUDA);
-    static thread_local BlasHandle handle;
+    static thread_local std::array<cublasLtHandle_t, 16> handles{};
+    if (dev < 0 || dev >= int(handles.size())) throw std::runtime_error("Unsupported CUDA device index");
+    if (!handles[dev]) check_blas(cublasLtCreate(&handles[dev]));
+    cublasLtHandle_t handle = handles[dev];
     MatmulPlan plan;
     check_blas(cublasLtMatmulDescCreate(&plan.operation, CUBLAS_COMPUTE_32F, CUDA_R_32F));
     const cublasOperation_t transpose = CUBLAS_OP_T;
@@ -301,12 +346,12 @@ Tensor kernels::bf16_linear(const Tensor& input, const Tensor& weight, const Ten
                                                    &workspace_bytes, sizeof(workspace_bytes)));
     cublasLtMatmulHeuristicResult_t heuristic{};
     int found = 0;
-    check_blas(cublasLtMatmulAlgoGetHeuristic(handle.value, plan.operation, plan.weight, plan.input, plan.output,
+    check_blas(cublasLtMatmulAlgoGetHeuristic(handle, plan.operation, plan.weight, plan.input, plan.output,
                                            plan.output, plan.preference, 1, &heuristic, &found));
     if (found != 1) throw std::runtime_error("No cuBLASLt algorithm for Vidu BF16 projection");
     Tensor workspace({static_cast<int64_t>(workspace_bytes)}, DataType::UINT8, Backend::CUDA);
     const float one = 1, zero = 0;
-    check_blas(cublasLtMatmul(handle.value, plan.operation, &one, weight.data(), plan.weight, input.data(), plan.input,
+    check_blas(cublasLtMatmul(handle, plan.operation, &one, weight.data(), plan.weight, input.data(), plan.input,
         &zero, output.data(), plan.output, output.data(), plan.output, &heuristic.algo, workspace.data(), workspace_bytes, nullptr));
     return output;
 }
@@ -314,6 +359,12 @@ Tensor kernels::bf16_linear(const Tensor& input, const Tensor& weight, const Ten
 void unpack_int4(const void* packed, const void* scale, void* output, int64_t count, cudaStream_t stream) {
     unpack<<<blocks_for(count), threads, 0, stream>>>(static_cast<const uint8_t*>(packed),
         static_cast<const __half*>(scale), static_cast<BF16*>(output), count);
+    check_cuda(cudaGetLastError());
+}
+
+void unpack_int4_fp16(const void* packed, const void* scale, void* output, int64_t count, cudaStream_t stream) {
+    unpack_fp16<<<blocks_for(count), threads, 0, stream>>>(static_cast<const uint8_t*>(packed),
+        static_cast<const __half*>(scale), static_cast<__half*>(output), count);
     check_cuda(cudaGetLastError());
 }
 

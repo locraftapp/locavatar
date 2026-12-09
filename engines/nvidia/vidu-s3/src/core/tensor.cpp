@@ -25,6 +25,7 @@ namespace {
 struct CachedCudaBlock {
     void* ptr = nullptr;
     size_t bytes = 0;
+    int device = 0;
 };
 std::mutex cuda_cache_mutex;
 std::vector<CachedCudaBlock> cuda_cache;
@@ -32,13 +33,13 @@ thread_local CudaWeightSet* weight_set = nullptr;
 size_t cuda_cache_bytes = 0;
 size_t cuda_cache_limit_override = 0;
 size_t cuda_cache_limit() { return cuda_cache_limit_override; }
-void* acquire_cuda_block(size_t bytes) {
+void* acquire_cuda_block(size_t bytes, int device) {
     const size_t limit = cuda_cache_limit();
     if (limit == 0) return nullptr;
     std::lock_guard<std::mutex> lock(cuda_cache_mutex);
     size_t best = cuda_cache.size();
     for (size_t i = 0; i < cuda_cache.size(); ++i) {
-        if (cuda_cache[i].bytes >= bytes &&
+        if (cuda_cache[i].device == device && cuda_cache[i].bytes >= bytes &&
             (best == cuda_cache.size() || cuda_cache[i].bytes < cuda_cache[best].bytes)) best = i;
     }
     if (best == cuda_cache.size()) return nullptr;
@@ -47,18 +48,22 @@ void* acquire_cuda_block(size_t bytes) {
     cuda_cache.erase(cuda_cache.begin() + static_cast<std::ptrdiff_t>(best));
     return ptr;
 }
-void release_cuda_block(void* ptr, size_t bytes) {
+void release_cuda_block(void* ptr, size_t bytes, int device) {
     if (ptr == nullptr) return;
     const size_t limit = cuda_cache_limit();
     if (limit != 0) {
         std::lock_guard<std::mutex> lock(cuda_cache_mutex);
         if (bytes <= limit && cuda_cache_bytes <= limit - bytes) {
-            cuda_cache.push_back({ptr, bytes});
+            cuda_cache.push_back({ptr, bytes, device});
             cuda_cache_bytes += bytes;
             return;
         }
     }
+    int prev = 0;
+    cudaGetDevice(&prev);
+    if (prev != device) cudaSetDevice(device);
     cudaFreeAsync(ptr, nullptr);
+    if (prev != device) cudaSetDevice(prev);
 }
 }
 
@@ -96,20 +101,28 @@ void CudaWeightSet::prefetch(int device) const {
 
 void configure_cuda_memory_pool(size_t release_threshold_bytes) {
     if (release_threshold_bytes == 0) return;
-    cudaMemPool_t pool = nullptr;
-    int device = 0;
-    cudaError_t status = cudaGetDevice(&device);
-    if (status != cudaSuccess) throw std::runtime_error("CUDA device query failed");
-    status = cudaDeviceGetDefaultMemPool(&pool, device);
-    if (status != cudaSuccess) throw std::runtime_error("CUDA default memory pool query failed");
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count < 1)
+        throw std::runtime_error("CUDA device query failed");
     uint64_t threshold = static_cast<uint64_t>(release_threshold_bytes);
-    status = cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold);
-    if (status != cudaSuccess) throw std::runtime_error("CUDA memory pool threshold setup failed");
+    for (int device = 0; device < count; ++device) {
+        cudaMemPool_t pool = nullptr;
+        if (cudaDeviceGetDefaultMemPool(&pool, device) != cudaSuccess)
+            throw std::runtime_error("CUDA default memory pool query failed");
+        if (cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold) != cudaSuccess)
+            throw std::runtime_error("CUDA memory pool threshold setup failed");
+    }
 }
 
 void configure_cuda_tensor_cache(size_t cache_bytes) {
     std::lock_guard<std::mutex> lock(cuda_cache_mutex);
-    for (const auto& block : cuda_cache) cudaFreeAsync(block.ptr, nullptr);
+    int prev = 0;
+    cudaGetDevice(&prev);
+    for (const auto& block : cuda_cache) {
+        if (block.device != prev) cudaSetDevice(block.device);
+        cudaFreeAsync(block.ptr, nullptr);
+        if (block.device != prev) cudaSetDevice(prev);
+    }
     cuda_cache.clear();
     cuda_cache_bytes = 0;
     cuda_cache_limit_override = cache_bytes;
@@ -117,7 +130,13 @@ void configure_cuda_tensor_cache(size_t cache_bytes) {
 
 void release_cuda_tensor_cache() {
     std::lock_guard<std::mutex> lock(cuda_cache_mutex);
-    for (const auto& block : cuda_cache) cudaFreeAsync(block.ptr, nullptr);
+    int prev = 0;
+    cudaGetDevice(&prev);
+    for (const auto& block : cuda_cache) {
+        if (block.device != prev) cudaSetDevice(block.device);
+        cudaFreeAsync(block.ptr, nullptr);
+        if (block.device != prev) cudaSetDevice(prev);
+    }
     cuda_cache.clear();
     cuda_cache_bytes = 0;
 }
@@ -250,6 +269,7 @@ void Tensor::allocate_memory() {
     size_t bytes = size_bytes();
 
     if (backend_ == Backend::CUDA) {
+        cudaGetDevice(&device_);
         if (weight_set && bytes >= 64 * 1024) {
             void* ptr = nullptr;
             const auto status = cudaMallocManaged(&ptr, bytes);
@@ -258,7 +278,8 @@ void Tensor::allocate_memory() {
             weight_set->track(data_, bytes);
             return;
         }
-        void* ptr = acquire_cuda_block(bytes);
+        const int dev = device_;
+        void* ptr = acquire_cuda_block(bytes, dev);
         if (ptr == nullptr) {
             // Stream ordered allocation avoids the device-wide synchronization
             // hidden in cudaFree. H3 launches work on the legacy default
@@ -270,10 +291,10 @@ void Tensor::allocate_memory() {
                 std::string shape;
                 for (const auto dim : shape_) shape += (shape.empty() ? "" : ",") + std::to_string(dim);
                 throw std::runtime_error("CUDA memory allocation failed: bytes=" + std::to_string(bytes) +
-                    " shape=[" + shape + "]: " + cudaGetErrorString(err));
+                    " shape=[" + shape + "] dev=" + std::to_string(dev) + ": " + cudaGetErrorString(err));
             }
         }
-        data_ = std::shared_ptr<void>(ptr, [bytes](void* p) { release_cuda_block(p, bytes); });
+        data_ = std::shared_ptr<void>(ptr, [bytes, dev](void* p) { release_cuda_block(p, bytes, dev); });
     } else if (pinned_host_) {
         void* ptr = nullptr;
         cudaError_t err = cudaHostAlloc(&ptr, bytes, cudaHostAllocPortable);
@@ -347,6 +368,50 @@ Tensor Tensor::to_cuda() const {
     if (err != cudaSuccess) {
         throw std::runtime_error("CUDA memory copy failed");
     }
+    return result;
+}
+
+Tensor Tensor::to_device(int target_device) const {
+    if (!data_) return *this;
+    if (backend_ != Backend::CUDA) throw std::invalid_argument("to_device requires a CUDA tensor");
+    if (device_ == target_device) return *this;
+    const size_t bytes = size_bytes();
+    int prev = 0;
+    cudaGetDevice(&prev);
+    cudaSetDevice(device_);
+    cudaStreamSynchronize(nullptr);
+    cudaSetDevice(target_device);
+    Tensor result(shape_, dtype_, Backend::CUDA);
+    if (bytes > 0) {
+        cudaError_t err = cudaMemcpyPeer(result.data(), target_device, data(), device_, bytes);
+        if (err != cudaSuccess) {
+            cudaGetLastError();
+            static thread_local void* staging = nullptr;
+            static thread_local size_t staging_cap = 0;
+            if (bytes > staging_cap) {
+                if (staging) cudaFreeHost(staging);
+                staging = nullptr;
+                staging_cap = 0;
+                const auto alloc_err = cudaHostAlloc(&staging, bytes, cudaHostAllocPortable);
+                if (alloc_err != cudaSuccess) {
+                    if (prev != target_device) cudaSetDevice(prev);
+                    throw std::runtime_error(std::string("Pinned staging alloc failed: ") + cudaGetErrorString(alloc_err));
+                }
+                staging_cap = bytes;
+            }
+            cudaSetDevice(device_);
+            err = cudaMemcpy(staging, data(), bytes, cudaMemcpyDeviceToHost);
+            if (err == cudaSuccess) {
+                cudaSetDevice(target_device);
+                err = cudaMemcpy(result.data(), staging, bytes, cudaMemcpyHostToDevice);
+            }
+        }
+        if (err != cudaSuccess) {
+            if (prev != target_device) cudaSetDevice(prev);
+            throw std::runtime_error(std::string("CUDA cross-device copy failed: ") + cudaGetErrorString(err));
+        }
+    }
+    if (prev != target_device) cudaSetDevice(prev);
     return result;
 }
 
