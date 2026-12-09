@@ -1,0 +1,5 @@
+set(CMAKE_CUDA_ARCHITECTURES 89 CACHE STRING "CUDA architectures (89 for RTX 4090, 120 for RTX 5090)")
+enable_language(CUDA)
+if(CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)120" AND CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.8)
+    message(FATAL_ERROR "The RTX 5090 build requires CUDA Toolkit 12.8 or newer.")
+endif()

@@ -1,0 +1,84 @@
+# Build and run on Linux with NVIDIA
+
+Install CMake 3.25+, a CUDA-supported C++20 compiler, Rust with Cargo, OpenSSL development headers, FFmpeg with `libx264` and AAC, and FFprobe. On Ubuntu, install `build-essential libssl-dev ffmpeg` from the system packages. The optional Web demo also needs Python 3.10+ and Node.js 22+ with npm. Use 64 GB host RAM as the starting point for the live demo. The verified configuration has one RTX 4090 and approximately 62 GiB of usable host RAM.
+
+| GPU | `CMAKE_CUDA_ARCHITECTURES` | Toolchain |
+| --- | --- | --- |
+| RTX 4090 | `89` | Verified with CUDA Toolkit 12.1, PyTorch 2.8.0 `cu126` C++ libraries, cuDNN 8 for native convolution, and driver 560.35.03 |
+| RTX 5090 | `120` | Use a driver supporting RTX 5090, CUDA Toolkit 12.8+, CUDA 12.8+ LibTorch with `sm_120` kernels, and matching cuDNN 9 |
+
+Run from the project root. The following commands select a CUDA 12.8 profile for RTX 5090. The same toolchain profile can target an RTX 4090 by setting `cuda_arch=89`. On the RTX 5090, the PyTorch check must report `(12, 0)` and successfully allocate the CUDA tensor. See the [NVIDIA CUDA 12.8 release notes](https://docs.nvidia.com/cuda/archive/12.8.0/cuda-toolkit-release-notes/index.html) and [PyTorch wheel versions](https://pytorch.org/get-started/previous-versions/).
+
+```bash
+cuda_arch=120
+cuda_root=/usr/local/cuda-12.8
+work=/mnt/WujieAITeam/private/zgp/locraft/locavatar
+models=/mnt/WujieAITeam/private/zgp/locraft/locraft-models/avatar-mini-int4
+speech=/mnt/WujieAITeam/private/zgp/locraft/locraft-models/vidu-live-speech
+build="$work/build-sm$cuda_arch"
+mkdir -p "$work"
+venv="$PWD/.venv"
+python3 -m venv "$venv"
+"$venv/bin/python" -m pip install 'torch==2.8.0' --index-url https://download.pytorch.org/whl/cu128
+nvidia-smi
+"$venv/bin/python" -c 'import torch; print(torch.__version__, torch.cuda.get_device_capability(), torch.cuda.get_arch_list()); torch.empty(1, device="cuda")'
+torch_root=$("$venv/bin/python" -c 'import torch; from pathlib import Path; print(Path(torch.__file__).parent)')
+cudnn_root="$torch_root/../nvidia/cudnn"
+
+cmake -S . -B "$build" -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_COMPILER="$cuda_root/bin/nvcc" -DCUDAToolkit_ROOT="$cuda_root" \
+  -DCMAKE_CUDA_ARCHITECTURES="$cuda_arch" \
+  -DLOCAVATAR_LIBTORCH_ROOT="$torch_root" -DLOCAVATAR_CUDNN_ROOT="$cudnn_root"
+cmake --build "$build" -j 4
+```
+
+A standalone CUDA-enabled LibTorch distribution can supply `LOCAVATAR_LIBTORCH_ROOT` instead. Point `LOCAVATAR_CUDNN_ROOT` to cuDNN headers and libraries if cuDNN is installed outside the system paths. Keep the virtual environment on a filesystem that supports symlinks. If `LD_LIBRARY_PATH` contains a different CUDA runtime, remove those entries or put the matching LibTorch CUDA runtime first. In an environment that resolves the GPU driver through the system linker, `env -u LD_LIBRARY_PATH ldd "$build/bin/vidu_generate"` shows the build's default library selection.
+
+## Native CLI
+
+The existing `avatar-mini-int4` bundle can be used in place. Its `diffusion_models` contains the INT4 backbone and INT8 Refiner. `vae` contains separate Wan encoder, LightVAE decoder, and DAC artifacts. `text_encoders`, `audio_encoders`, and `upscale_models` provide T5Gemma, wav2vec, and the NanoVSR-644k weights. Keep the bundle and associated model metadata together. For model and demo asset terms, see [third-party notices](../assets/demo/THIRD_PARTY_NOTICES.md).
+
+```bash
+"$build/bin/vidu_validate" "$models" inspect
+"$build/bin/vidu_generate" --model-root "$models" \
+  --image assets/demo/avatar_example_image.png --audio assets/demo/avatar_example_audio.wav \
+  --prompt-file assets/demo/avatar_example_prompt.json --duration 5 --exact-duration \
+  --avatar-size 288 480 --seed 42 --benchmark --cache-backbone-bf16 --cache-text-bf16 \
+  --nanovsr "$models/upscale_models/nanovsr_644k_x4.safetensors" --upscale 2 \
+  --output "$work/avatar-288-x2.mp4"
+ffprobe -v error -show_entries stream=codec_name,width,height,r_frame_rate,nb_frames,duration \
+  -of compact "$work/avatar-288-x2.mp4"
+ffmpeg -v error -i "$work/avatar-288-x2.mp4" -f null -
+```
+
+Expect 576×960 at 24 fps, 120 frames, and 5.000 seconds of audio and video. The JSON beside the MP4 contains per-model load and inference timings. Use a fresh output path for each run. Omit `--nanovsr` and `--upscale` for base output. Pass `--upscale 4` with the same weights for native 4× output. `--inference-only` writes timing JSON and skips MP4 production.
+
+## Voice demo
+
+Use the existing speech asset folder or populate an empty one with the following commands.
+
+```bash
+"$venv/bin/python" -m pip install -r apps/web/server/vidu_live_requirements.txt
+(cd apps/web && npm ci && npm run build)
+mkdir -p "$speech"
+for model in vosk-model-small-cn-0.22 vosk-model-small-en-us-0.15; do
+  curl -fL "https://alphacephei.com/vosk/models/$model.zip" -o "$speech/$model.zip"
+  unzip -q "$speech/$model.zip" -d "$speech"
+done
+"$venv/bin/python" -m piper.download_voices zh_CN-huayan-medium en_US-lessac-medium --download-dir "$speech"
+```
+
+Start the bridge after the CLI exits so the persistent worker has the GPU to itself.
+
+```bash
+"$venv/bin/python" apps/web/server/vidu_live.py \
+  --host 0.0.0.0 --port 8894 --engine "$build/bin/vidu_generate" \
+  --models "$models" --image assets/demo/avatar_example_image.png \
+  --speech "$speech" --work "$work/web"
+```
+
+Open `http://localhost:8894` on the host. Wait for warmup, choose a language, click **开始对话**, and grant the microphone permission. Lola introduces herself after connecting. Ask “现在几点？” to exercise on-demand synthesis and video generation. The server can host one active conversation. `--language zh` or `--language en` reduces warmup to one language.
+
+A remote browser needs HTTPS for microphone access. Set `--allowed-origin` to the public HTTPS origin and forward WebSocket upgrades at `/api/avatar-live/stream`. The direct local path uses WebRTC. The HTTPS reverse-proxy path carries microphone PCM and fragmented media over the WebSocket. Put authentication on that proxy if exposing the demo to untrusted clients.
+
+The **实时 LLM 接口** form accepts a Chat Completions URL, model ID, and optional key. **测试接口** sends a short test prompt. Public providers use HTTPS. Use `--allowed-llm-origin` to allow a specific trusted private endpoint. When configured, the provider receives the transcript and recent dialogue turns.

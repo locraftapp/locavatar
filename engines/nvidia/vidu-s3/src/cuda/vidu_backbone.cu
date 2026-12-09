@@ -1,0 +1,205 @@
+#include "models/vidu_avatar.h"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <stdexcept>
+
+namespace vidu::backbone {
+namespace {
+using BF16 = __nv_bfloat16;
+using h3::Backend;
+using h3::DataType;
+constexpr int threads = 256;
+constexpr int head_dim = 128;
+
+void check(cudaError_t status) {
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+
+int blocks_for(int64_t count) { return (count + threads - 1) / threads; }
+
+__device__ float warp_sum(float value) {
+    for (int offset = 16; offset; offset /= 2) value += __shfl_xor_sync(0xffffffff, value, offset);
+    return value;
+}
+
+__global__ void scale_norm(const BF16* input, const BF16* scale, const BF16* residual, BF16* output, int width) {
+    const int lane = threadIdx.x;
+    const int64_t base = int64_t(blockIdx.x) * width;
+    __shared__ float sums[threads / 32], factor;
+    float sum = 0;
+    for (int channel = lane; channel < width; channel += threads) {
+        const float value = __bfloat162float(input[base + channel]);
+        sum += value * value;
+    }
+    sum = warp_sum(sum);
+    if (lane % 32 == 0) sums[lane / 32] = sum;
+    __syncthreads();
+    if (lane < 32) {
+        sum = warp_sum(lane < threads / 32 ? sums[lane] : 0.f);
+        if (lane == 0) factor = rsqrtf(sum / width + 1e-6f);
+    }
+    __syncthreads();
+    for (int channel = lane; channel < width; channel += threads) {
+        auto value = __hmul(__float2bfloat16_rn(__bfloat162float(input[base + channel]) * factor), scale[channel]);
+        if (residual) value = __hadd(residual[base + channel], value);
+        output[base + channel] = value;
+    }
+}
+
+__global__ void unpack_normalize(const BF16* input, const BF16* qnorm, const BF16* knorm,
+                                 BF16* query, BF16* key, BF16* value, int tokens, int heads) {
+    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (warp_id >= tokens * heads) return;
+    const int lane = threadIdx.x % 32;
+    const auto* source = input + int64_t(warp_id) * 3 * head_dim;
+    const int64_t base = (int64_t(warp_id % heads) * tokens + warp_id / heads) * head_dim;
+    float query_sum = 0, key_sum = 0;
+    for (int channel = lane; channel < head_dim; channel += 32) {
+        const float raw_query = __bfloat162float(source[channel]);
+        const float raw_key = __bfloat162float(source[channel + head_dim]);
+        query_sum += raw_query * raw_query;
+        key_sum += raw_key * raw_key;
+    }
+    const float query_scale = rsqrtf(warp_sum(query_sum) / head_dim + 1e-6f);
+    const float key_scale = rsqrtf(warp_sum(key_sum) / head_dim + 1e-6f);
+    for (int channel = lane; channel < head_dim; channel += 32) {
+        query[base + channel] = __float2bfloat16_rn(__bfloat162float(source[channel]) * query_scale *
+                                                    __bfloat162float(qnorm[channel]));
+        key[base + channel] = __float2bfloat16_rn(__bfloat162float(source[channel + head_dim]) * key_scale *
+                                                  __bfloat162float(knorm[channel]));
+        value[base + channel] = source[channel + 2 * head_dim];
+    }
+}
+
+__global__ void build_rope(float2* phases, unsigned char* identities, int tokens, Grid grid, int start,
+                           float inverse_interpolation, int identity, bool pinned) {
+    const int table_width = grid.height ? 64 : 16;
+    const int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= tokens * table_width) return;
+    const int token = index / table_width, pair = index % table_width;
+    int local = pair;
+    float inverse_width = 1.f / 32;
+    float position = float(token + start) * inverse_interpolation;
+    if (grid.height) {
+        if (pair < 16) {
+            position = pinned ? 0.f : float(token / (grid.height * grid.width) + start);
+        } else if (pair < 40) {
+            local -= 16;
+            inverse_width = 1.f / 48;
+            position = float(token / grid.width % grid.height);
+        } else {
+            local -= 40;
+            inverse_width = 1.f / 48;
+            position = float(token % grid.width);
+        }
+    }
+    const float angle = position * exp2f((-16.f * local) * inverse_width);
+    phases[index] = make_float2(cosf(angle), sinf(angle));
+    if (identities && pair == 0) identities[token] = identity;
+}
+
+__global__ void apply_rope(const BF16* input, const float2* phases, const unsigned char* ids, const BF16* identity,
+                           BF16* output, int64_t count, int tokens, bool video) {
+    const int64_t index = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= count) return;
+    const int channel = index % head_dim, token = index / head_dim % tokens;
+    auto value = input[index];
+    if (video || channel < 32) {
+        const int band = channel < 32 ? 0 : channel < 80 ? 32 : 80;
+        const int half = band ? 24 : 16, local = channel - band;
+        const bool first = local < half;
+        const float2 phase = phases[token * (video ? 64 : 16) + band / 2 + local % half];
+        const float alternate = __bfloat162float(input[index + (first ? half : -half)]);
+        value = __float2bfloat16_rn(__bfloat162float(value) * phase.x + alternate * (first ? -phase.y : phase.y));
+    }
+    if (identity) value = __hadd(value, identity[(ids ? ids[token] : 0) * head_dim + channel]);
+    output[index] = value;
+}
+
+__global__ void update(float* state, const BF16* velocity, int64_t count, float delta) {
+    const int64_t index = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= count) return;
+    state[index] += __bfloat162float(__float2bfloat16_rn(__bfloat162float(velocity[index]) * delta));
+}
+}
+
+Tensor scaled_rms(const Tensor& input, const Tensor& scale, const Tensor& residual) {
+    Tensor output(input.shape(), DataType::BF16, Backend::CUDA);
+    scale_norm<<<input.size(0), threads>>>(static_cast<const BF16*>(input.data()), static_cast<const BF16*>(scale.data()),
+        static_cast<const BF16*>(residual.data()), static_cast<BF16*>(output.data()), input.size(1));
+    check(cudaGetLastError());
+    return output;
+}
+
+QKV unpack_qkv(const Tensor& input, const Tensor& qnorm, const Tensor& knorm) {
+    const int tokens = input.size(0), heads = input.size(1) / (3 * head_dim);
+    const std::vector<int64_t> shape{heads, tokens, head_dim};
+    QKV output{Tensor(shape, DataType::BF16, Backend::CUDA), {Tensor(shape, DataType::BF16, Backend::CUDA),
+        Tensor(shape, DataType::BF16, Backend::CUDA)}};
+    unpack_normalize<<<blocks_for(int64_t(tokens) * heads * 32), threads>>>(static_cast<const BF16*>(input.data()),
+        static_cast<const BF16*>(qnorm.data()), static_cast<const BF16*>(knorm.data()),
+        static_cast<BF16*>(output.query.data()), static_cast<BF16*>(output.kv.key.data()),
+        static_cast<BF16*>(output.kv.value.data()), tokens, heads);
+    check(cudaGetLastError());
+    return output;
+}
+
+Rope video_rope(const std::vector<Grid>& grids, int start, bool pinned) {
+    int tokens = 0;
+    for (const auto& grid : grids) tokens += grid.frames * grid.height * grid.width;
+    Rope output{Tensor({tokens, 64, 2}, DataType::FP32, Backend::CUDA), {}, true};
+    if (pinned) output.identity_ids = Tensor({tokens}, DataType::UINT8, Backend::CUDA);
+    int offset = 0, identity = 1;
+    for (const auto& grid : grids) {
+        const int size = grid.frames * grid.height * grid.width;
+        auto* ids = pinned ? static_cast<unsigned char*>(output.identity_ids.data()) + offset : nullptr;
+        build_rope<<<blocks_for(int64_t(size) * 64), threads>>>(static_cast<float2*>(output.phases.data()) + offset * 64,
+            ids, size, grid, start, 1.f, identity++, pinned);
+        check(cudaGetLastError());
+        offset += size;
+        start += grid.frames;
+    }
+    return output;
+}
+
+Rope audio_rope(int tokens, int start, float inverse_interpolation) {
+    Rope output{Tensor({tokens, 16, 2}, DataType::FP32, Backend::CUDA), {}, false};
+    build_rope<<<blocks_for(int64_t(tokens) * 16), threads>>>(static_cast<float2*>(output.phases.data()), nullptr,
+        tokens, Grid{0, 0, 0}, start, inverse_interpolation, 0, false);
+    check(cudaGetLastError());
+    return output;
+}
+
+Tensor rotate(const Tensor& input, const Rope& rope, const Tensor& identity) {
+    Tensor output(input.shape(), DataType::BF16, Backend::CUDA);
+    apply_rope<<<blocks_for(input.numel()), threads>>>(static_cast<const BF16*>(input.data()),
+        static_cast<const float2*>(rope.phases.data()), static_cast<const unsigned char*>(rope.identity_ids.data()),
+        static_cast<const BF16*>(identity.data()), static_cast<BF16*>(output.data()), input.numel(), input.size(1), rope.video);
+    check(cudaGetLastError());
+    return output;
+}
+
+Tensor join_heads(const std::vector<const Tensor*>& parts) {
+    if (parts.size() == 1) return *parts.front();
+    int64_t length = 0;
+    for (const auto* part : parts) length += part->size(1);
+    const auto heads = parts.front()->size(0);
+    Tensor output({heads, length, head_dim}, DataType::BF16, Backend::CUDA);
+    size_t offset = 0;
+    const size_t pitch = length * head_dim * sizeof(BF16);
+    for (const auto* part : parts) {
+        const size_t bytes = part->size(1) * head_dim * sizeof(BF16);
+        check(cudaMemcpy2DAsync(static_cast<char*>(output.data()) + offset, pitch, part->data(), bytes,
+                               bytes, heads, cudaMemcpyDeviceToDevice));
+        offset += bytes;
+    }
+    return output;
+}
+
+void euler(Tensor& state, const Tensor& velocity, float delta) {
+    update<<<blocks_for(state.numel()), threads>>>(static_cast<float*>(state.data()),
+        static_cast<const BF16*>(velocity.data()), state.numel(), delta);
+    check(cudaGetLastError());
+}
+}

@@ -1,0 +1,428 @@
+#include "models/vidu_avatar.h"
+
+#include "cuda/flash_attention.h"
+#ifdef LOCRAFT_VIDU_USE_ATEN
+#include "models/vidu_backbone_aten.h"
+#endif
+
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <cuda_runtime.h>
+#include <fstream>
+#include <nlohmann/json.hpp>
+#include <stdexcept>
+
+namespace vidu {
+namespace {
+using backbone::Grid;
+using backbone::KV;
+using backbone::QKV;
+using backbone::Rope;
+using h3::Backend;
+using h3::DataType;
+constexpr int hidden_size = 4096, depth = 24, head_dim = 128, video_channels = 48;
+constexpr int caption_width = 3584, audio_width = 832, sink_chunks = 2, window_chunks = 5;
+constexpr int ffn_width = 10880;
+constexpr std::array<float, 4> schedule{0.f, 0.75f, 0.953125f, 1.f};
+
+void check(cudaError_t status) {
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+
+bool valid(const Tensor& tensor, const std::vector<int64_t>& shape, DataType type = DataType::BF16) {
+    return tensor.data() && tensor.backend() == Backend::CUDA && tensor.dtype() == type &&
+           tensor.is_contiguous() && tensor.shape() == shape;
+}
+
+Tensor weight(h3::SafetensorsLoader& checkpoint, const std::string& name, const std::vector<int64_t>& shape) {
+    if (checkpoint.tensor_dtype(name) != DataType::BF16 || checkpoint.tensor_shape(name) != shape)
+        throw std::runtime_error("Invalid Avatar Mini backbone weight: " + name);
+    return checkpoint.get_tensor_cuda(name);
+}
+
+struct Linear {
+    Tensor matrix, bias;
+    Linear(h3::SafetensorsLoader& checkpoint, const std::string& name, int input, int output)
+        : matrix(weight(checkpoint, name + ".weight", {output, input})), bias(weight(checkpoint, name + ".bias", {output})) {}
+
+    Tensor forward(const Tensor& input, bool aligned_math = false) const {
+#ifdef LOCRAFT_VIDU_USE_ATEN
+        if (aligned_math) return backbone_aten::linear(input, matrix, bias);
+#endif
+        return kernels::bf16_linear(input, matrix, bias);
+    }
+};
+
+struct Embedding {
+    Linear linear;
+    Tensor norm;
+    Embedding(h3::SafetensorsLoader& checkpoint, const std::string& name, int input)
+        : linear(checkpoint, name + ".0", input, hidden_size), norm(weight(checkpoint, name + ".1.weight", {hidden_size})) {}
+
+    Tensor forward(const Tensor& input, bool aligned_math) const {
+        auto projected = linear.forward(input, aligned_math);
+#ifdef LOCRAFT_VIDU_USE_ATEN
+        if (aligned_math) return backbone_aten::rms(projected, norm);
+#endif
+        return kernels::rms(projected, norm);
+    }
+};
+
+uint16_t bf16_bits(float value) {
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return uint16_t((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
+}
+
+Tensor time_features(h3::SafetensorsLoader& checkpoint) {
+    const Linear first(checkpoint, "timestep_embed.linear1", 256, hidden_size);
+    const Linear second(checkpoint, "timestep_embed.linear2", hidden_size, hidden_size);
+    Tensor features({int64_t(schedule.size()), 256}, DataType::BF16, Backend::CPU);
+    auto* values = static_cast<uint16_t*>(features.data());
+    for (size_t step = 0; step < schedule.size(); ++step) {
+        const float time = h3::bf16_to_float(bf16_bits(schedule[step] * 1000.f));
+        for (int index = 0; index < 128; ++index) {
+            const float position = time * std::exp((-std::log(10000.f) * index) / 128.f);
+            values[step * 256 + index] = bf16_bits(std::cos(position));
+            values[step * 256 + index + 128] = bf16_bits(std::sin(position));
+        }
+    }
+    return kernels::silu(second.forward(kernels::silu(first.forward(features.to_cuda()))));
+}
+
+Tensor time_features(h3::SafetensorsLoader& checkpoint, bool aligned_math) {
+#ifdef LOCRAFT_VIDU_USE_ATEN
+    if (aligned_math) return backbone_aten::time_features(checkpoint, {schedule.begin(), schedule.end()});
+#endif
+    return time_features(checkpoint);
+}
+
+Tensor modifiers(h3::SafetensorsLoader& checkpoint, const std::string& name, const Tensor& time, bool gated) {
+#ifdef LOCRAFT_VIDU_USE_ATEN
+    if (time.backend() == Backend::CPU) return backbone_aten::modifiers(checkpoint, name, time, gated);
+#endif
+    const auto value = Linear(checkpoint, name, hidden_size, gated ? 4 * hidden_size : hidden_size).forward(time);
+    return kernels::to_bf16(kernels::modulation(value, gated)).reshape({value.numel() / hidden_size, hidden_size});
+}
+
+Tensor attend(const Tensor& query, const std::vector<const Tensor*>& keys, const std::vector<const Tensor*>& values,
+              bool split_kv, bool aligned_math) {
+#ifdef LOCRAFT_VIDU_USE_ATEN
+    if (aligned_math) return backbone_aten::attend(query, keys, values);
+#endif
+    const auto key = backbone::join_heads(keys);
+    const auto value = backbone::join_heads(values);
+    return h3::cuda::flash_attention_rect_bf16_output(query, key, value, split_kv);
+}
+
+Tensor scaled_rms(const Tensor& input, const Tensor& scale, bool aligned_math, const Tensor& residual = {}) {
+#ifdef LOCRAFT_VIDU_USE_ATEN
+    if (aligned_math) return backbone_aten::scaled_rms(input, scale, residual);
+#endif
+    return backbone::scaled_rms(input, scale, residual);
+}
+
+struct ProjectionBranch {
+    PackedProjection qkv;
+    Tensor qnorm, knorm, params;
+    std::unique_ptr<PackedProjection> project, fc1, fc2;
+    bool aligned_math;
+
+    ProjectionBranch(h3::SafetensorsLoader& checkpoint, const std::string& prefix, const std::string& name,
+                     const Tensor& time, bool active)
+        : qkv(checkpoint, prefix + ".self_attention." + name + "_qkv"), aligned_math(time.backend() == Backend::CPU) {
+        const auto norm = prefix + ".self_attention." + (name == "x" ? "" : name + "_");
+        qnorm = weight(checkpoint, norm + "q_layernorm.weight", {head_dim});
+        knorm = weight(checkpoint, norm + "k_layernorm.weight", {head_dim});
+        params = modifiers(checkpoint, prefix + "." + name + "_adamod.modulate_proj", time, true);
+        if (active) {
+            project = std::make_unique<PackedProjection>(checkpoint, prefix + ".self_attention." + name + "_proj");
+            fc1 = std::make_unique<PackedProjection>(checkpoint, prefix + "." + name + "_mlp.linear_fc1");
+            fc2 = std::make_unique<PackedProjection>(checkpoint, prefix + "." + name + "_mlp.linear_fc2");
+        }
+        const auto matches = [](const PackedProjection& projection, int input, int output) {
+            return projection.is_int4() && projection.input_width() == input && projection.output_width() == output;
+        };
+        if (!matches(qkv, hidden_size, 3 * hidden_size) ||
+            (active && (!matches(*project, hidden_size, hidden_size) || !matches(*fc1, hidden_size, 2 * ffn_width) ||
+                        !matches(*fc2, ffn_width, hidden_size))))
+            throw std::runtime_error("Invalid Vidu backbone projection dimensions: " + prefix + "." + name);
+    }
+
+    QKV prepare(const Tensor& input, int step = 0) const {
+        auto packed = qkv.forward(scaled_rms(input, params.slice_first_dim(step * 4, 1), aligned_math), aligned_math);
+#ifdef LOCRAFT_VIDU_USE_ATEN
+        if (aligned_math) return backbone_aten::unpack_qkv(packed, qnorm, knorm);
+#endif
+        return backbone::unpack_qkv(packed, qnorm, knorm);
+    }
+
+    Tensor update(const Tensor& input, const Tensor& attended, int step = 0) const {
+        auto residual = scaled_rms(project->forward(attended, aligned_math), params.slice_first_dim(step * 4 + 1, 1), aligned_math, input);
+        auto expanded = fc1->forward(scaled_rms(residual, params.slice_first_dim(step * 4 + 2, 1), aligned_math), aligned_math);
+#ifdef LOCRAFT_VIDU_USE_ATEN
+        auto activated = aligned_math ? backbone_aten::swiglu(expanded) : kernels::swiglu(expanded);
+#else
+        auto activated = kernels::swiglu(expanded);
+#endif
+        auto projected = fc2->forward(activated, aligned_math);
+        return scaled_rms(projected, params.slice_first_dim(step * 4 + 3, 1), aligned_math, residual);
+    }
+
+    void cache_bf16() {
+        qkv.cache_bf16();
+        project->cache_bf16();
+        fc1->cache_bf16();
+        fc2->cache_bf16();
+    }
+};
+
+struct Conditions { KV caption, audio, references, history; };
+struct LayerCache { KV video, audio; };
+using ChunkCache = std::vector<LayerCache>;
+
+Tensor history_tensor(const std::vector<ChunkCache>& cache, int layer, bool video, bool key) {
+    std::vector<const Tensor*> parts;
+    for (const auto& chunk : cache) {
+        const auto& pair = video ? chunk[layer].video : chunk[layer].audio;
+        parts.push_back(key ? &pair.key : &pair.value);
+    }
+    return backbone::join_heads(parts);
+}
+
+struct Layer {
+    ProjectionBranch video, audio, caption;
+    Tensor identity;
+    bool split_kv, aligned_math;
+
+    Layer(h3::SafetensorsLoader& checkpoint, const std::string& prefix, const Tensor& time, bool last, int identities,
+          bool split_kv, bool aligned_math)
+        : video(checkpoint, prefix, "x", time, true), audio(checkpoint, prefix, "a", time.slice_first_dim(0, 1), !last),
+          caption(checkpoint, prefix, "c", time.slice_first_dim(0, 1), !last),
+          identity(weight(checkpoint, prefix + ".self_attention.r_embed.weight", {identities, head_dim})),
+          split_kv(split_kv), aligned_math(aligned_math) {}
+
+    KV prepare_caption(Tensor& text) const {
+        auto qkv = caption.prepare(text);
+        if (caption.project) text = caption.update(text, attend(qkv.query, {&qkv.kv.key}, {&qkv.kv.value}, split_kv, aligned_math));
+        return qkv.kv;
+    }
+
+    Conditions prepare(const KV& text, Tensor& sound, Tensor& refs, const std::vector<ChunkCache>& cache, int layer,
+                       const Rope& audio_rope, const Rope& audio_history, const Rope* video_history,
+                       const Rope& reference_rope, KV& saved_audio) const {
+        auto aqkv = audio.prepare(sound);
+        Conditions conditions{text, {backbone::rotate(aqkv.kv.key, audio_rope), aqkv.kv.value}, {}, {}};
+        saved_audio = aqkv.kv;
+
+        if (video_history && !cache.empty()) conditions.history = {
+            backbone::rotate(history_tensor(cache, layer, true, true), *video_history, identity),
+            history_tensor(cache, layer, true, false)};
+        Tensor history_key, history_value;
+        std::vector<const Tensor*> keys, values;
+        if (audio.project && !cache.empty()) {
+            history_key = backbone::rotate(history_tensor(cache, layer, false, true), audio_history);
+            history_value = history_tensor(cache, layer, false, false);
+            keys.push_back(&history_key);
+            values.push_back(&history_value);
+        }
+        if (audio.project) {
+            keys.insert(keys.end(), {&conditions.audio.key, &conditions.caption.key});
+            values.insert(values.end(), {&conditions.audio.value, &conditions.caption.value});
+            sound = audio.update(sound, attend(backbone::rotate(aqkv.query, audio_rope), keys, values, split_kv, aligned_math));
+        }
+
+        if (refs.data()) {
+            auto rqkv = video.prepare(refs);
+            conditions.references = {backbone::rotate(rqkv.kv.key, reference_rope, identity), rqkv.kv.value};
+            if (audio.project) refs = video.update(refs, attend(backbone::rotate(rqkv.query, reference_rope, identity),
+                                                               {&conditions.references.key}, {&conditions.references.value}, split_kv, aligned_math));
+        }
+        return conditions;
+    }
+
+    Tensor forward(const Tensor& tokens, int step, const Conditions& conditions, const std::vector<ChunkCache>& cache,
+                   int layer, const Rope& positions, const Rope& history, KV* saved, bool need_output) const {
+        auto qkv = video.prepare(tokens, step);
+        if (saved) *saved = qkv.kv;
+        if (!need_output) return {};
+        const auto query = backbone::rotate(qkv.query, positions, identity);
+        const auto key = backbone::rotate(qkv.kv.key, positions, identity);
+        std::vector<const Tensor*> keys, values;
+        if (conditions.references.key.data()) {
+            keys.push_back(&conditions.references.key);
+            values.push_back(&conditions.references.value);
+        }
+        auto history_kv = conditions.history;
+        if (!cache.empty()) {
+            if (!history_kv.key.data()) history_kv = {
+                backbone::rotate(history_tensor(cache, layer, true, true), history, identity),
+                history_tensor(cache, layer, true, false)};
+            keys.push_back(&history_kv.key);
+            values.push_back(&history_kv.value);
+        }
+        keys.insert(keys.end(), {&key, &conditions.audio.key, &conditions.caption.key});
+        values.insert(values.end(), {&qkv.kv.value, &conditions.audio.value, &conditions.caption.value});
+        return video.update(tokens, attend(query, keys, values, split_kv, aligned_math), step);
+    }
+};
+}
+
+struct AvatarBackbone::Impl {
+    Embedding video, audio;
+    Linear caption, final;
+    Tensor final_scale, prompt;
+    std::vector<Layer> layers;
+    std::vector<ChunkCache> cache;
+    std::vector<KV> caption_cache;
+    bool aligned_math;
+    float inverse_interpolation;
+    size_t chunk_index = 0;
+    int height = 0, width = 0;
+
+    Impl(h3::SafetensorsLoader& checkpoint, const nlohmann::json& config, bool split_kv, bool aligned_math, bool cache_bf16)
+        : video(checkpoint, "patch_embed", video_channels), audio(checkpoint, "a_embed", audio_width),
+          caption(checkpoint, "c_embed.y_proj", caption_width, hidden_size),
+          final(checkpoint, "final_layer.linear", hidden_size, video_channels), aligned_math(aligned_math),
+          inverse_interpolation(1.0 / config.at("rope_interpolate_factor").get<double>()) {
+        const auto time = time_features(checkpoint, aligned_math);
+        final_scale = modifiers(checkpoint, "final_layer.adaln_modulation.1", time, false);
+        layers.reserve(depth);
+        for (int index = 0; index < depth; ++index) {
+            layers.emplace_back(checkpoint, "vidu_blocks." + std::to_string(index), time, index == depth - 1,
+                                config.at("reference_embeddings").get<int>(), split_kv, aligned_math);
+        }
+        if (cache_bf16) for (auto& layer : layers) layer.video.cache_bf16();
+    }
+};
+
+AvatarBackbone::AvatarBackbone(const std::filesystem::path& checkpoint_path, bool split_kv, bool aligned_math, bool cache_bf16) {
+#ifndef LOCRAFT_VIDU_USE_ATEN
+    if (aligned_math) throw std::invalid_argument("Aligned Vidu backbone requires the LibTorch build");
+#endif
+    auto config_path = checkpoint_path;
+    std::ifstream file(config_path.replace_extension(".json"));
+    const auto config = nlohmann::json::parse(file);
+    if (config.at("task") != "avatar" || config.at("gemm_backend") != "int4" || config.at("num_layers") != depth ||
+        config.at("hidden_size") != hidden_size || config.at("num_attention_heads") != hidden_size / head_dim ||
+        config.at("video_channels") != video_channels || config.at("text_dim") != caption_width ||
+        config.at("dac_channels") != 64 || config.at("speech_channels") != 768 || config.at("caption_length") != 4096 ||
+        config.at("ffn_hidden_size") != ffn_width ||
+        config.at("reference_embeddings").get<int>() < 4 || !std::isfinite(config.at("rope_interpolate_factor").get<double>()) ||
+        config.at("rope_interpolate_factor") <= 0)
+        throw std::runtime_error("Unsupported Vidu Avatar Mini backbone configuration");
+    h3::SafetensorsLoader checkpoint;
+    if (!checkpoint.load(checkpoint_path.string())) throw std::runtime_error("Cannot load Vidu backbone checkpoint");
+    checkpoint.enable_mmap_cuda();
+    impl_ = std::make_unique<Impl>(checkpoint, config, split_kv, aligned_math, cache_bf16);
+}
+
+AvatarBackbone::~AvatarBackbone() = default;
+
+void AvatarBackbone::reset() {
+    impl_->prompt = {};
+    impl_->cache.clear();
+    impl_->caption_cache.clear();
+    impl_->chunk_index = 0;
+    impl_->height = impl_->width = 0;
+}
+
+Tensor AvatarBackbone::infer(const Tensor& video, const Tensor& caption, const Tensor& audio,
+                             const std::vector<Tensor>& references, int height, int width, bool prefill) {
+    auto& model = *impl_;
+    const int frames = prefill ? 1 : 3;
+    const int samples = prefill ? 8 : 25;
+    if (prefill != (model.chunk_index == 0) || height < 1 || width < 1 || int64_t(height) * width > 4096 ||
+        (!prefill && (height != model.height || width != model.width)) ||
+        !valid(video, {int64_t(frames) * height * width, video_channels}, DataType::FP32) ||
+        !valid(audio, {samples, audio_width}) || references.size() > 3)
+        throw std::invalid_argument("Invalid Vidu backbone chunk or prefill state");
+    if (caption.data() && (caption.ndim() != 2 || caption.size(0) < 1 || caption.size(0) > 4096 ||
+                           !valid(caption, {caption.size(0), caption_width})))
+        throw std::invalid_argument("Invalid Vidu backbone caption");
+    const auto prompt = caption.data() ? caption : model.prompt;
+    if (!prompt.data()) throw std::invalid_argument("Vidu Avatar Mini prefill requires a caption");
+
+    int history_frames = 0, history_samples = 0;
+    for (const auto& chunk : model.cache) {
+        history_frames += chunk.front().video.key.size(1) / (height * width);
+        history_samples += chunk.front().audio.key.size(1);
+    }
+    const auto positions = backbone::video_rope({{frames, height, width}}, history_frames);
+    const auto history = history_frames ? backbone::video_rope({{history_frames, height, width}}, 0) : Rope{};
+    constexpr int64_t history_budget = 1LL << 30;
+    const auto history_bytes = int64_t(history_frames) * height * width * hidden_size * depth * 4;
+    const auto* cached_history = history_bytes <= history_budget ? &history : nullptr;
+    const auto audio_positions = backbone::audio_rope(samples, history_samples, model.inverse_interpolation);
+    const auto audio_history = history_samples ? backbone::audio_rope(history_samples, 0, model.inverse_interpolation) : Rope{};
+    int reference_tokens = 0;
+    std::vector<Grid> reference_grids;
+    for (const auto& reference : references) {
+        if (reference.ndim() != 5 || reference.size(3) < 1 || reference.size(4) < 1 ||
+            reference.size(3) * reference.size(4) > 4096 ||
+            !valid(reference, {1, video_channels, 1, reference.size(3), reference.size(4)}, DataType::FP32))
+            throw std::invalid_argument("Invalid Vidu backbone image reference");
+        const int ref_height = reference.size(3), ref_width = reference.size(4);
+        reference_grids.push_back({1, ref_height, ref_width});
+        reference_tokens += ref_height * ref_width;
+    }
+    const auto reference_rope = reference_tokens ? backbone::video_rope(reference_grids, 0, true) : Rope{};
+    Tensor refs;
+    if (reference_tokens) {
+        Tensor input({reference_tokens, video_channels}, DataType::BF16, Backend::CUDA);
+        int offset = 0;
+        for (const auto& reference : references) {
+            const auto tokens = kernels::tokens(reference);
+            auto destination = input.slice_first_dim(offset, tokens.size(0));
+            check(cudaMemcpyAsync(destination.data(), tokens.data(), tokens.size_bytes(), cudaMemcpyDeviceToDevice));
+            offset += tokens.size(0);
+        }
+        refs = model.video.forward(input, model.aligned_math);
+    }
+    if (caption.data() || model.caption_cache.empty()) {
+        auto text = model.caption.forward(prompt, model.aligned_math);
+        model.caption_cache.clear();
+        model.caption_cache.reserve(depth);
+        for (const auto& layer : model.layers) model.caption_cache.push_back(layer.prepare_caption(text));
+    }
+    auto sound = model.audio.forward(audio, model.aligned_math);
+    std::vector<Conditions> conditions;
+    ChunkCache current(depth);
+    conditions.reserve(depth);
+    for (int index = 0; index < depth; ++index) {
+        conditions.push_back(model.layers[index].prepare(model.caption_cache[index], sound, refs, model.cache, index,
+                                                         audio_positions, audio_history, cached_history, reference_rope,
+                                                         current[index].audio));
+    }
+    const auto forward = [&](const Tensor& state, int step, bool write) {
+        auto value = model.video.forward(state, model.aligned_math);
+        for (int index = 0; index < depth; ++index) {
+            value = model.layers[index].forward(value, step, conditions[index], model.cache, index, positions, history,
+                                                 write ? &current[index].video : nullptr, step != 0 || index + 1 < depth);
+        }
+        if (step == 0) return Tensor{};
+        return model.final.forward(scaled_rms(value, model.final_scale.slice_first_dim(step, 1), model.aligned_math), model.aligned_math);
+    };
+    Tensor state(video.shape(), video.dtype(), video.backend());
+    check(cudaMemcpyAsync(state.data(), video.data(), video.size_bytes(), cudaMemcpyDeviceToDevice));
+    if (prefill) {
+        forward(kernels::to_bf16(state), 0, true);
+    } else {
+        const bool clean_sink = model.chunk_index < sink_chunks;
+        for (int step = schedule.size() - 1; step > 0; --step) {
+            const auto velocity = forward(kernels::to_bf16(state), step, step == 1 && !clean_sink);
+            backbone::euler(state, velocity, schedule[step - 1] - schedule[step]);
+        }
+        if (clean_sink) forward(kernels::to_bf16(state), 0, true);
+    }
+    auto result = kernels::latent(kernels::to_bf16(state), {1, video_channels, frames, height, width});
+    model.cache.push_back(std::move(current));
+    if (model.cache.size() > sink_chunks + window_chunks) model.cache.erase(model.cache.begin() + sink_chunks);
+    model.prompt = prompt;
+    model.height = height;
+    model.width = width;
+    ++model.chunk_index;
+    return result;
+}
+}

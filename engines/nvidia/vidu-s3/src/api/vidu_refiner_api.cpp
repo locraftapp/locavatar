@@ -1,0 +1,199 @@
+#include "models/vidu_avatar.h"
+#include "models/vidu_dac.h"
+
+#include <cuda_runtime.h>
+#include <exception>
+#include <memory>
+#include <stdexcept>
+#include <string>
+
+namespace {
+thread_local std::string last_error;
+
+void check(cudaError_t status) {
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+
+vidu::Tensor from_device(const void* source, const std::vector<int64_t>& shape,
+                         h3::DataType dtype = h3::DataType::FP32) {
+    vidu::Tensor tensor(shape, dtype, h3::Backend::CUDA);
+    check(cudaMemcpyAsync(tensor.data(), source, tensor.size_bytes(), cudaMemcpyDeviceToDevice));
+    return tensor;
+}
+}
+
+extern "C" {
+const char* vidu_refiner_error() {
+    return last_error.c_str();
+}
+
+void* vidu_dac_open_with_math(const char* checkpoint, int aligned_math) {
+    try {
+        if (!checkpoint || !*checkpoint) throw std::invalid_argument("Missing Avatar Mini DAC checkpoint");
+        h3::configure_cuda_memory_pool(size_t{1024} << 20);
+        auto model = std::make_unique<vidu::AvatarDacEncoder>(checkpoint, aligned_math != 0);
+        check(cudaStreamSynchronize(nullptr));
+        return model.release();
+    } catch (const std::exception& error) {
+        last_error = error.what();
+        return nullptr;
+    }
+}
+
+void* vidu_dac_open(const char* checkpoint) { return vidu_dac_open_with_math(checkpoint, 0); }
+
+int vidu_dac_encode(void* model, const void* waveform, void* output, int batch, int samples, int tokens) {
+    try {
+        using Encoder = vidu::AvatarDacEncoder;
+        if (!model || !waveform || !output || batch < 1 || samples < Encoder::stride ||
+            int64_t(batch) * samples > INT32_MAX / 128 || tokens != Encoder::output_tokens(samples))
+            throw std::invalid_argument("Invalid Avatar Mini DAC request");
+        const auto input = from_device(waveform, {batch, Encoder::channels, samples});
+        const auto latents = static_cast<Encoder*>(model)->encode(input);
+        check(cudaMemcpyAsync(output, latents.data(), latents.size_bytes(), cudaMemcpyDeviceToDevice));
+        check(cudaStreamSynchronize(nullptr));
+        return 0;
+    } catch (const std::exception& error) {
+        last_error = error.what();
+        return 1;
+    }
+}
+
+void vidu_dac_close(void* model) {
+    delete static_cast<vidu::AvatarDacEncoder*>(model);
+}
+
+void* vidu_refiner_open(const char* model_root) {
+    try {
+        if (!model_root || !*model_root) throw std::invalid_argument("Missing Vidu model root");
+        h3::configure_cuda_memory_pool(size_t{1024} << 20);
+        const vidu::AvatarMiniBundle bundle(model_root);
+        auto model = std::make_unique<vidu::AvatarRefiner>(bundle.component("refiner"));
+        check(cudaStreamSynchronize(nullptr));
+        return model.release();
+    } catch (const std::exception& error) {
+        last_error = error.what();
+        return nullptr;
+    }
+}
+
+int vidu_refiner_velocity(void* model, const void* state, const void* audio, void* output,
+                          int frames, int height, int width, int samples) {
+    try {
+        if (!model || !state || !audio || !output || frames < 2 || frames > 4 || height < 1 || width < 1 ||
+            int64_t(height) * width > 4096 || samples < 1 || samples > 27)
+            throw std::invalid_argument("Invalid Vidu Refiner request");
+        vidu::Tensor video({1, 48, frames, height, width}, h3::DataType::FP32, h3::Backend::CUDA);
+        vidu::Tensor sound({samples, 64}, h3::DataType::FP32, h3::Backend::CUDA);
+        check(cudaMemcpyAsync(video.data(), state, video.size_bytes(), cudaMemcpyDeviceToDevice));
+        check(cudaMemcpyAsync(sound.data(), audio, sound.size_bytes(), cudaMemcpyDeviceToDevice));
+        const auto velocity = static_cast<vidu::AvatarRefiner*>(model)->velocity(video, sound);
+        check(cudaMemcpyAsync(output, velocity.data(), velocity.size_bytes(), cudaMemcpyDeviceToDevice));
+        check(cudaStreamSynchronize(nullptr));
+        return 0;
+    } catch (const std::exception& error) {
+        last_error = error.what();
+        return 1;
+    }
+}
+
+int vidu_refiner_upscale(void* model, const void* state, void* output, int frames, int height, int width) {
+    try {
+        if (!model || !state || !output || frames < 2 || frames > 4 || height < 1 || width < 1 ||
+            int64_t(height) * width > 4096)
+            throw std::invalid_argument("Invalid Vidu latent upscaler request");
+        vidu::Tensor video({1, 48, frames, height, width}, h3::DataType::FP32, h3::Backend::CUDA);
+        check(cudaMemcpyAsync(video.data(), state, video.size_bytes(), cudaMemcpyDeviceToDevice));
+        const auto upscale = static_cast<vidu::AvatarRefiner*>(model)->upscale(video);
+        check(cudaMemcpyAsync(output, upscale.data(), upscale.size_bytes(), cudaMemcpyDeviceToDevice));
+        check(cudaStreamSynchronize(nullptr));
+        return 0;
+    } catch (const std::exception& error) {
+        last_error = error.what();
+        return 1;
+    }
+}
+
+int vidu_refiner_infer(void* model, const void* video, const void* audio, const void* reference, void* output,
+                       int frames, int height, int width, int samples, int64_t start, int64_t seed) {
+    try {
+        if (!model || !video || !audio || !reference || !output || frames < 1 || frames > 4 || height < 1 ||
+            width < 1 || int64_t(height) * width > INT32_MAX / (48 * 4 * 4) || samples < 8 || samples > 25)
+            throw std::invalid_argument("Invalid Vidu Refiner chunk request");
+        const auto low = from_device(video, {1, 48, frames, height, width});
+        const auto sound = from_device(audio, {samples, 64});
+        const auto head = from_device(reference, {1, 48, 1, 2 * height, 2 * width});
+        const auto refined = static_cast<vidu::AvatarRefiner*>(model)->infer(low, sound, head, start, seed);
+        check(cudaMemcpyAsync(output, refined.data(), refined.size_bytes(), cudaMemcpyDeviceToDevice));
+        check(cudaStreamSynchronize(nullptr));
+        return 0;
+    } catch (const std::exception& error) {
+        last_error = error.what();
+        return 1;
+    }
+}
+
+void vidu_refiner_reset(void* model) {
+    if (model) static_cast<vidu::AvatarRefiner*>(model)->reset();
+}
+
+void vidu_refiner_close(void* model) {
+    delete static_cast<vidu::AvatarRefiner*>(model);
+}
+
+void* vidu_backbone_open_with_attention(const char* model_root, int backend) {
+    try {
+        if (!model_root || !*model_root) throw std::invalid_argument("Missing Vidu model root");
+        h3::configure_cuda_memory_pool(size_t{1024} << 20);
+        const vidu::AvatarMiniBundle bundle(model_root);
+        if (backend < 0 || backend > 3) throw std::invalid_argument("Invalid Vidu backbone backend");
+        auto model = std::make_unique<vidu::AvatarBackbone>(bundle.component("backbone"), backend == 1, backend >= 2, backend == 3);
+        check(cudaStreamSynchronize(nullptr));
+        return model.release();
+    } catch (const std::exception& error) {
+        last_error = error.what();
+        return nullptr;
+    }
+}
+
+void* vidu_backbone_open(const char* model_root) {
+    return vidu_backbone_open_with_attention(model_root, 0);
+}
+
+int vidu_backbone_infer(void* model, const void* video, const void* caption, const void* audio, void* output,
+                        int height, int width, int caption_tokens, int prefill,
+                        const void* const* references, const int* reference_grids, int reference_count) {
+    try {
+        if (!model || !video || !audio || !output || height < 1 || width < 1 || int64_t(height) * width > 4096 ||
+            caption_tokens < 0 || caption_tokens > 4096 || (caption_tokens && !caption) || prefill < 0 || prefill > 1 ||
+            reference_count < 0 || reference_count > 3 || (reference_count && (!references || !reference_grids)))
+            throw std::invalid_argument("Invalid Vidu backbone request");
+        const int frames = prefill ? 1 : 3, samples = prefill ? 8 : 25;
+        auto input = from_device(video, {int64_t(frames) * height * width, 48});
+        auto text = caption_tokens ? from_device(caption, {caption_tokens, 3584}, h3::DataType::BF16) : vidu::Tensor{};
+        auto sound = from_device(audio, {samples, 832}, h3::DataType::BF16);
+        std::vector<vidu::Tensor> refs;
+        for (int index = 0; index < reference_count; ++index) {
+            const int ref_height = reference_grids[index * 2], ref_width = reference_grids[index * 2 + 1];
+            if (!references[index] || ref_height < 1 || ref_width < 1 || int64_t(ref_height) * ref_width > 4096)
+                throw std::invalid_argument("Invalid Vidu backbone reference geometry");
+            refs.push_back(from_device(references[index], {1, 48, 1, ref_height, ref_width}));
+        }
+        const auto result = static_cast<vidu::AvatarBackbone*>(model)->infer(input, text, sound, refs, height, width, prefill);
+        check(cudaMemcpyAsync(output, result.data(), result.size_bytes(), cudaMemcpyDeviceToDevice));
+        check(cudaStreamSynchronize(nullptr));
+        return 0;
+    } catch (const std::exception& error) {
+        last_error = error.what();
+        return 1;
+    }
+}
+
+void vidu_backbone_reset(void* model) {
+    if (model) static_cast<vidu::AvatarBackbone*>(model)->reset();
+}
+
+void vidu_backbone_close(void* model) {
+    delete static_cast<vidu::AvatarBackbone*>(model);
+}
+}

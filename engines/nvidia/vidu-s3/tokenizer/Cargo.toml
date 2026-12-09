@@ -1,0 +1,10 @@
+[package]
+name = "vidu-tokenizer"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+serde_json = "1"
+tokenizers = { version = "=0.22.2", default-features = false, features = ["onig"] }

@@ -1,0 +1,8 @@
+/build*/
+/runs/
+/models/
+/.venv/
+.env
+__pycache__/
+node_modules/
+dist/

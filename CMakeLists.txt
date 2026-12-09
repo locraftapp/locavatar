@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.25)
+project(LocAvatar VERSION 0.1.0 LANGUAGES CXX)
+
+set(LOCAVATAR_BACKEND "nvidia" CACHE STRING "GPU backend")
+set_property(CACHE LOCAVATAR_BACKEND PROPERTY STRINGS nvidia amd mlx)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND LOCAVATAR_BACKEND STREQUAL "nvidia")
+    include(platforms/linux/nvidia.cmake)
+    add_subdirectory(engines/nvidia/vidu-s3)
+else()
+    message(FATAL_ERROR "This release implements Linux with the NVIDIA backend. See docs/ARCHITECTURE.md for other profiles.")
+endif()

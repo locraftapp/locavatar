@@ -1,0 +1,292 @@
+#include "models/vidu_avatar.h"
+
+#include "cuda/flash_attention.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <cuda_runtime.h>
+#include <fstream>
+#include <nlohmann/json.hpp>
+#include <openssl/sha.h>
+#include <stdexcept>
+
+namespace vidu {
+using h3::Backend;
+using h3::DataType;
+
+namespace {
+bool valid_fp32(const Tensor& value) {
+    return value.backend() == Backend::CUDA && value.dtype() == DataType::FP32 &&
+           value.is_contiguous() && value.data() && value.numel() > 0;
+}
+
+void copy_rows(Tensor& output, int64_t output_offset, int64_t output_pitch,
+               const Tensor& input, int64_t input_offset, int64_t input_pitch, int64_t columns, int64_t rows) {
+    const auto status = cudaMemcpy2DAsync(static_cast<float*>(output.data()) + output_offset, output_pitch * sizeof(float),
+        static_cast<const float*>(input.data()) + input_offset, input_pitch * sizeof(float), columns * sizeof(float),
+        rows, cudaMemcpyDeviceToDevice);
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+
+uint64_t frame_seed(int64_t seed, int64_t frame) {
+    const auto key = "astra-windowed-refiner-v1:" + std::to_string(seed) + ":" + std::to_string(frame);
+    std::array<unsigned char, SHA256_DIGEST_LENGTH> digest;
+    if (!SHA256(reinterpret_cast<const unsigned char*>(key.data()), key.size(), digest.data()))
+        throw std::runtime_error("Cannot hash Vidu Refiner seed");
+    uint64_t result = 0;
+    for (size_t index = 0; index < sizeof(result); ++index) result |= uint64_t(digest[index]) << (8 * index);
+    return result & INT64_MAX;
+}
+
+Tensor weight(h3::SafetensorsLoader& checkpoint, const std::string& key, const std::vector<int64_t>& shape) {
+    if (checkpoint.tensor_dtype(key) != DataType::BF16 || checkpoint.tensor_shape(key) != shape)
+        throw std::runtime_error("Invalid Vidu Refiner weight: " + key);
+    return checkpoint.get_tensor_cuda(key);
+}
+
+struct Linear {
+    Tensor matrix, bias;
+    Linear(h3::SafetensorsLoader& checkpoint, const std::string& prefix, int input, int output)
+        : matrix(weight(checkpoint, prefix + ".weight", {output, input})),
+          bias(weight(checkpoint, prefix + ".bias", {output})) {}
+
+    Tensor forward(const Tensor& input) const { return kernels::bf16_linear(input, matrix, bias); }
+};
+
+struct Embedding {
+    Linear linear;
+    Tensor scale;
+    Embedding(h3::SafetensorsLoader& checkpoint, const std::string& prefix, int input, int hidden)
+        : linear(checkpoint, prefix + ".0", input, hidden), scale(weight(checkpoint, prefix + ".1.weight", {hidden})) {}
+
+    Tensor forward(const Tensor& input) const { return kernels::rms(linear.forward(input), scale); }
+};
+
+Tensor timestep(h3::SafetensorsLoader& checkpoint, int hidden) {
+    Tensor features({2, 256}, DataType::BF16, Backend::CPU);
+    auto* buffer = static_cast<uint16_t*>(features.data());
+    for (int row = 0; row < 2; ++row) {
+        for (int index = 0; index < 128; ++index) {
+            const float angle = row * 500.f * std::exp(-std::log(10000.f) * index / 128.f);
+            const auto bf16 = [](float value) {
+                uint32_t bits;
+                std::memcpy(&bits, &value, sizeof(bits));
+                return uint16_t((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
+            };
+            buffer[row * 256 + index] = bf16(std::cos(angle));
+            buffer[row * 256 + 128 + index] = bf16(std::sin(angle));
+        }
+    }
+    const Linear first(checkpoint, "timestep_embed.linear1", 256, hidden);
+    const Linear second(checkpoint, "timestep_embed.linear2", hidden, hidden);
+    return kernels::silu(second.forward(kernels::silu(first.forward(features.to_cuda()))));
+}
+
+std::array<Tensor, 4> adaln(h3::SafetensorsLoader& checkpoint, const std::string& prefix,
+                          const Tensor& embedding, int hidden) {
+    const Linear linear(checkpoint, prefix, hidden, hidden * 4);
+    const auto table = kernels::modulation(linear.forward(embedding), true);
+    const auto bytes = size_t(hidden) * sizeof(float);
+    std::array<Tensor, 4> output;
+    for (int index = 0; index < 4; ++index) {
+        output[index] = Tensor({embedding.size(0), hidden}, DataType::FP32, Backend::CUDA);
+        const auto* src = static_cast<const float*>(table.data()) + index * hidden;
+        const auto status = cudaMemcpy2DAsync(output[index].data(), bytes, src, bytes * 4, bytes,
+                                              embedding.size(0), cudaMemcpyDeviceToDevice);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    }
+    return output;
+}
+
+struct RefinerBranch {
+    PackedProjection qkv, project, fc1, fc2;
+    Tensor qnorm, knorm;
+    std::array<Tensor, 4> modulation;
+
+    RefinerBranch(h3::SafetensorsLoader& checkpoint, const std::string& prefix, const std::string& modality,
+                  const Tensor& embedding, int hidden, int ffn)
+        : qkv(checkpoint, prefix + ".self_attention." + modality + "_qkv"),
+          project(checkpoint, prefix + ".self_attention." + modality + "_proj"),
+          fc1(checkpoint, prefix + "." + modality + "_mlp.linear_fc1"),
+          fc2(checkpoint, prefix + "." + modality + "_mlp.linear_fc2"),
+          qnorm(weight(checkpoint, prefix + ".self_attention." + (modality == "a" ? "a_" : "") + "q_layernorm.weight", {128})),
+          knorm(weight(checkpoint, prefix + ".self_attention." + (modality == "a" ? "a_" : "") + "k_layernorm.weight", {128})),
+          modulation(adaln(checkpoint, prefix + "." + modality + "_adamod.modulate_proj", embedding, hidden)) {
+        if (qkv.is_int4() || project.is_int4() || fc1.is_int4() || fc2.is_int4() ||
+            qkv.input_width() != hidden || qkv.output_width() != hidden * 3 || project.input_width() != hidden ||
+            project.output_width() != hidden || fc1.input_width() != hidden || fc1.output_width() != ffn * 2 ||
+            fc2.input_width() != ffn || fc2.output_width() != hidden)
+            throw std::runtime_error("Invalid packed projection dimensions: " + prefix);
+    }
+
+    Tensor forward_mlp(const Tensor& residual, const Tensor& attention, int prefix) const {
+        auto updated = kernels::rms(project.forward(attention), modulation[1], prefix, residual);
+        const auto apply_mlp = [&](const Tensor& rows, int start) {
+            const auto normalized = kernels::rms(rows, modulation[2], prefix, {}, start);
+            return kernels::rms(fc2.forward_swiglu(fc1.forward(normalized)), modulation[3], prefix, rows, start);
+        };
+        constexpr int64_t tile_rows = 2048;
+        if (updated.size(0) <= tile_rows) return apply_mlp(updated, 0);
+        Tensor result(updated.shape(), DataType::BF16, Backend::CUDA);
+        for (int64_t start = 0; start < updated.size(0); start += tile_rows) {
+            const int64_t count = std::min(tile_rows, updated.size(0) - start);
+            const auto part = apply_mlp(updated.slice_first_dim(start, count), start);
+            auto target = result.slice_first_dim(start, count);
+            const auto status = cudaMemcpyAsync(target.data(), part.data(), part.size_bytes(), cudaMemcpyDeviceToDevice);
+            if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+        }
+        return result;
+    }
+};
+
+struct RefinerBlock {
+    RefinerBranch video, audio;
+
+    RefinerBlock(h3::SafetensorsLoader& checkpoint, int index, const Tensor& embedding, int hidden, int ffn)
+        : video(checkpoint, "vidu_blocks." + std::to_string(index), "x", embedding, hidden, ffn),
+          audio(checkpoint, "vidu_blocks." + std::to_string(index), "a", embedding.slice_first_dim(0, 1), hidden, ffn) {}
+
+    void forward(Tensor& visual, Tensor& sound, Tensor& query, Tensor& key, Tensor& value,
+                 int prefix, const std::pair<Tensor, Tensor>& video_rope, const std::pair<Tensor, Tensor>& audio_rope,
+                 bool update_audio) const {
+        const int tokens = visual.size(0);
+        {
+            const auto input = video.qkv.forward(kernels::rms(visual, video.modulation[0], prefix));
+            kernels::refiner_qkv(input, video.qnorm, video.knorm, query, key, value, 0, video_rope);
+        }
+        {
+            const auto input = audio.qkv.forward(kernels::rms(sound, audio.modulation[0]));
+            kernels::refiner_qkv(input, audio.qnorm, audio.knorm, query, key, value, tokens, audio_rope);
+        }
+        auto attention = h3::cuda::flash_attention_rect_bf16_output(query, key, value);
+        visual = video.forward_mlp(visual, attention.slice_first_dim(0, tokens), prefix);
+        if (update_audio) sound = audio.forward_mlp(sound, attention.slice_first_dim(tokens, sound.size(0)), 0);
+    }
+};
+}
+
+struct AvatarRefiner::Impl {
+    int channels, dac_channels, heads;
+    float inverse_interpolation;
+    Embedding video, audio;
+    Linear output;
+    LatentUpscaler upscaler;
+    Tensor final_scale;
+    std::vector<RefinerBlock> blocks;
+    Tensor previous_lr, dac_tail;
+    int64_t next_start = 0;
+
+    Impl(h3::SafetensorsLoader& checkpoint, const nlohmann::json& config)
+        : channels(config.at("video_channels")), dac_channels(config.at("dac_channels")),
+          heads(config.at("num_attention_heads")),
+          inverse_interpolation(1.0 / config.at("rope_interpolate_factor").get<double>()),
+          video(checkpoint, "patch_embed", channels, heads * 128), audio(checkpoint, "a_embed", dac_channels, heads * 128),
+          output(checkpoint, "final_layer.linear", heads * 128, channels),
+          upscaler(checkpoint, channels, config.at("upscaler_channels"), config.at("upscaler_blocks")) {
+        const auto embedding = timestep(checkpoint, heads * 128);
+        const Linear final_mod(checkpoint, "final_layer.adaln_modulation.1", heads * 128, heads * 128);
+        final_scale = kernels::modulation(final_mod.forward(embedding), false);
+        const auto depth = config.at("num_layers").get<int>();
+        blocks.reserve(depth);
+        for (int index = 0; index < depth; ++index)
+            blocks.emplace_back(checkpoint, index, embedding, heads * 128, config.at("ffn_hidden_size"));
+    }
+};
+
+AvatarRefiner::AvatarRefiner(const std::filesystem::path& checkpoint_path) {
+    auto config_path = checkpoint_path;
+    std::ifstream file(config_path.replace_extension(".json"));
+    const auto config = nlohmann::json::parse(file);
+    if (config.at("task") != "avatar" || config.at("gemm_backend") != "int8" ||
+        config.at("hidden_size") != 4096 || config.at("num_attention_heads") != 32 || config.at("num_layers") != 24 ||
+        config.at("video_channels") != 48 || config.at("dac_channels") != 64 || config.at("ffn_hidden_size") != 10880 ||
+        !std::isfinite(config.at("rope_interpolate_factor").get<double>()) || config.at("rope_interpolate_factor") <= 0)
+        throw std::runtime_error("Unsupported Vidu Avatar Mini Refiner configuration");
+    h3::SafetensorsLoader checkpoint;
+    if (!checkpoint.load(checkpoint_path.string())) throw std::runtime_error("Cannot load Vidu Refiner checkpoint");
+    checkpoint.enable_mmap_cuda();
+    impl_ = std::make_unique<Impl>(checkpoint, config);
+}
+
+AvatarRefiner::~AvatarRefiner() = default;
+
+Tensor AvatarRefiner::upscale(const Tensor& input) const {
+    return impl_->upscaler.forward(input);
+}
+
+Tensor AvatarRefiner::velocity(const Tensor& state, const Tensor& audio) const {
+    if (!valid_fp32(state) || state.ndim() != 5 || state.size(0) != 1 || state.size(1) != impl_->channels ||
+        state.size(2) < 2 || state.size(2) > 4 || !valid_fp32(audio) || audio.ndim() != 2 ||
+        audio.size(1) != impl_->dac_channels)
+        throw std::invalid_argument("Expected Vidu Refiner state [1,48,T,H,W] and DAC audio [A,64]");
+    auto visual = impl_->video.forward(kernels::tokens(state));
+    auto sound = impl_->audio.forward(kernels::to_bf16(audio));
+    const std::vector<int64_t> dimensions{impl_->heads, visual.size(0) + sound.size(0), 128};
+    Tensor query(dimensions, DataType::BF16, Backend::CUDA), key(dimensions, DataType::BF16, Backend::CUDA),
+           value(dimensions, DataType::BF16, Backend::CUDA);
+    const int height = state.size(3), width = state.size(4);
+    const auto video_rope = kernels::refiner_rope(visual.size(0), height, width, 1.f);
+    const auto audio_rope = kernels::refiner_rope(sound.size(0), 0, 0, impl_->inverse_interpolation);
+    for (size_t index = 0; index < impl_->blocks.size(); ++index)
+        impl_->blocks[index].forward(visual, sound, query, key, value, height * width, video_rope, audio_rope,
+                                     index + 1 < impl_->blocks.size());
+    return kernels::latent(impl_->output.forward(kernels::rms(visual, impl_->final_scale, height * width)), state.shape());
+}
+
+void AvatarRefiner::reset() {
+    impl_->previous_lr = {};
+    impl_->dac_tail = {};
+    impl_->next_start = 0;
+}
+
+Tensor AvatarRefiner::infer(const Tensor& video, const Tensor& audio, const Tensor& reference, int64_t start, int64_t seed) {
+    auto& model = *impl_;
+    const bool first = model.next_start == 0;
+    if (start != model.next_start || !valid_fp32(video) || video.ndim() != 5 ||
+        video.size(0) != 1 || video.size(1) != model.channels)
+        throw std::invalid_argument("Invalid Vidu Refiner video or latent_start");
+    const int64_t frames = video.size(2), height = video.size(3), width = video.size(4);
+    const int64_t body = frames - first, pixels = height * width;
+    const int64_t samples = (25 * body + 1) / 3;
+    const std::vector<int64_t> head_shape{1, model.channels, 1, height, width};
+    if (body < 1 || body > 3 || start > INT64_MAX - frames || !valid_fp32(audio) ||
+        audio.shape() != std::vector<int64_t>{samples, model.dac_channels} || !valid_fp32(reference) ||
+        reference.shape() != std::vector<int64_t>{1, model.channels, 1, 2 * height, 2 * width} ||
+        (!first && model.previous_lr.shape() != head_shape))
+        throw std::invalid_argument("Invalid Vidu Refiner window geometry, reference or DAC samples");
+
+    Tensor window = video, sound = audio;
+    if (!first) {
+        const int64_t pitch = (frames + 1) * pixels;
+        window = Tensor({1, model.channels, frames + 1, height, width}, DataType::FP32, Backend::CUDA);
+        copy_rows(window, 0, pitch, model.previous_lr, 0, pixels, pixels, model.channels);
+        copy_rows(window, pixels, pitch, video, 0, frames * pixels, frames * pixels, model.channels);
+        sound = Tensor({samples + 2, model.dac_channels}, DataType::FP32, Backend::CUDA);
+        copy_rows(sound, 0, sound.numel(), model.dac_tail, 0, model.dac_tail.numel(), model.dac_tail.numel(), 1);
+        copy_rows(sound, model.dac_tail.numel(), sound.numel(), audio, 0, audio.numel(), audio.numel(), 1);
+    }
+    auto state = upscale(window);
+    const int64_t hr_pixels = 4 * pixels, state_pitch = (body + 1) * hr_pixels;
+    copy_rows(state, 0, state_pitch, reference, 0, hr_pixels, hr_pixels, model.channels);
+    for (int64_t offset = 0; offset < body; ++offset)
+        kernels::refiner_noise(state, offset + 1, frame_seed(seed, start + first + offset));
+    kernels::refiner_euler(state, velocity(state, sound));
+
+    if (!first) {
+        Tensor output({1, model.channels, body, 2 * height, 2 * width}, DataType::FP32, Backend::CUDA);
+        copy_rows(output, 0, body * hr_pixels, state, hr_pixels, state_pitch, body * hr_pixels, model.channels);
+        state = std::move(output);
+    }
+    Tensor next_head(head_shape, DataType::FP32, Backend::CUDA);
+    Tensor next_tail({2, model.dac_channels}, DataType::FP32, Backend::CUDA);
+    copy_rows(next_head, 0, pixels, video, (frames - 1) * pixels, frames * pixels, pixels, model.channels);
+    copy_rows(next_tail, 0, next_tail.numel(), audio, (samples - 2) * model.dac_channels, audio.numel(), next_tail.numel(), 1);
+    model.previous_lr = std::move(next_head);
+    model.dac_tail = std::move(next_tail);
+    model.next_start = start + frames;
+    return state;
+}
+
+} // namespace vidu
