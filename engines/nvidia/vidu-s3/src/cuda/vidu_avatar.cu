@@ -369,6 +369,12 @@ void unpack_int4_fp16(const void* packed, const void* scale, void* output, int64
 }
 
 Tensor w4a16(const Tensor& input, const Tensor& weight, const Tensor& scale, const Tensor& bias) {
+#ifdef LOCRAFT_VIDU_USE_ATEN
+    int dev = 0, major = 8;
+    check_cuda(cudaGetDevice(&dev));
+    check_cuda(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+    if (major < 8) return backbone_aten::linear(input, weight, bias, scale);
+#endif
     Tensor unpacked({weight.size(0), input.size(1)}, DataType::BF16, Backend::CUDA);
     unpack_int4(weight.data(), scale.data(), unpacked.data(), weight.numel(), nullptr);
     return kernels::bf16_linear(input, unpacked, bias);

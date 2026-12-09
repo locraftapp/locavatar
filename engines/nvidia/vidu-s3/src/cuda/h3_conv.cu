@@ -2,6 +2,7 @@
 #include "kernels.h"
 #include <cudnn.h>
 #include <cuda_runtime.h>
+#include <array>
 #include <stdexcept>
 #include <string>
 
@@ -14,7 +15,14 @@ void finish() {
         e = cudaStreamSynchronize(nullptr);
     if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
 }
-struct Handle { cudnnHandle_t h; Handle(){check(cudnnCreate(&h));} ~Handle(){cudnnDestroy(h);} };
+cudnnHandle_t current_cudnn_handle() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16)
+        throw std::runtime_error("Invalid CUDA device for cuDNN");
+    static thread_local std::array<cudnnHandle_t, 16> handles{};
+    if (!handles[dev]) check(cudnnCreate(&handles[dev]));
+    return handles[dev];
+}
 struct Descriptors {
     cudnnTensorDescriptor_t x,y; cudnnFilterDescriptor_t w; cudnnConvolutionDescriptor_t conv;
     Descriptors(){check(cudnnCreateTensorDescriptor(&x));check(cudnnCreateTensorDescriptor(&y));check(cudnnCreateFilterDescriptor(&w));check(cudnnCreateConvolutionDescriptor(&conv));}
@@ -35,7 +43,7 @@ Tensor convolution(const Tensor& input,const Tensor& weight,const Tensor& bias,i
     const int ow=transpose?(w-1)*stride-2*padding+dilation*(kw-1)+1:(w+2*padding-dilation*(kw-1)-1)/stride+1;
     if(oh<1||ow<1)throw std::invalid_argument("Convolution output is empty");
     Tensor output({n,co,oh,ow},DataType::FP32,Backend::CUDA);
-    static thread_local Handle handle;
+    cudnnHandle_t handle_h = current_cudnn_handle();
     Descriptors d;
     check(cudnnSetTensor4dDescriptor(d.x,CUDNN_TENSOR_NCHW,CUDNN_DATA_FLOAT,n,ci,h,w));
     check(cudnnSetTensor4dDescriptor(d.y,CUDNN_TENSOR_NCHW,CUDNN_DATA_FLOAT,n,co,oh,ow));
@@ -47,14 +55,14 @@ Tensor convolution(const Tensor& input,const Tensor& weight,const Tensor& bias,i
     size_t workspace_size=0;
     if(transpose) {
         const auto algo=CUDNN_CONVOLUTION_BWD_DATA_ALGO_1;
-        check(cudnnGetConvolutionBackwardDataWorkspaceSize(handle.h,d.w,d.x,d.conv,d.y,algo,&workspace_size));
+        check(cudnnGetConvolutionBackwardDataWorkspaceSize(handle_h,d.w,d.x,d.conv,d.y,algo,&workspace_size));
         Tensor workspace({int64_t(workspace_size?workspace_size:1)},DataType::UINT8,Backend::CUDA);
-        check(cudnnConvolutionBackwardData(handle.h,&one,d.w,weight.data(),d.x,input.data(),d.conv,algo,workspace.data(),workspace_size,&zero,d.y,output.data()));
+        check(cudnnConvolutionBackwardData(handle_h,&one,d.w,weight.data(),d.x,input.data(),d.conv,algo,workspace.data(),workspace_size,&zero,d.y,output.data()));
     } else {
         const auto algo=CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM;
-        check(cudnnGetConvolutionForwardWorkspaceSize(handle.h,d.x,d.w,d.conv,d.y,algo,&workspace_size));
+        check(cudnnGetConvolutionForwardWorkspaceSize(handle_h,d.x,d.w,d.conv,d.y,algo,&workspace_size));
         Tensor workspace({int64_t(workspace_size?workspace_size:1)},DataType::UINT8,Backend::CUDA);
-        check(cudnnConvolutionForward(handle.h,&one,d.x,input.data(),d.w,weight.data(),d.conv,algo,workspace.data(),workspace_size,&zero,d.y,output.data()));
+        check(cudnnConvolutionForward(handle_h,&one,d.x,input.data(),d.w,weight.data(),d.conv,algo,workspace.data(),workspace_size,&zero,d.y,output.data()));
     }
     if(bias.data())add_bias<<<(output.numel()+255)/256,256>>>(static_cast<float*>(output.data()),static_cast<const float*>(bias.data()),output.numel(),co,oh*ow);
     finish();return output;
@@ -154,18 +162,18 @@ static Tensor conv3d(const Tensor& x,const Tensor& w,const Tensor& bias,int st,i
     const int xd[]={n,ci,pt,ph,pw},xs[]={ci*pt*ph*pw,pt*ph*pw,ph*pw,pw,1};
     const int yd[]={n,co,ot,oh,ow},ys[]={co*ot*oh*ow,ot*oh*ow,oh*ow,ow,1};
     const int wd[]={co,ci,kt,int(w.size(3)),int(w.size(4))},pads[]={pad,pad,pad},strides[]={st,ss,ss},dilations[]={1,1,1};
-    static thread_local Handle handle;Descriptors d;
+    cudnnHandle_t handle_h = current_cudnn_handle();Descriptors d;
     check(cudnnSetTensorNdDescriptor(d.x,CUDNN_DATA_FLOAT,5,xd,xs));check(cudnnSetTensorNdDescriptor(d.y,CUDNN_DATA_FLOAT,5,yd,ys));
     check(cudnnSetFilterNdDescriptor(d.w,CUDNN_DATA_FLOAT,CUDNN_TENSOR_NCHW,5,wd));
     check(cudnnSetConvolutionNdDescriptor(d.conv,3,pads,strides,dilations,CUDNN_CROSS_CORRELATION,CUDNN_DATA_FLOAT));
     check(cudnnSetConvolutionMathType(d.conv,std::string(linear_math_mode())=="fp32"?CUDNN_FMA_MATH:CUDNN_TENSOR_OP_MATH_ALLOW_CONVERSION));
     cudnnConvolutionFwdAlgo_t algo=CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM;
     int found=0;cudnnConvolutionFwdAlgoPerf_t candidates[8];
-    check(cudnnGetConvolutionForwardAlgorithm_v7(handle.h,d.x,d.w,d.conv,d.y,8,&found,candidates));
+    check(cudnnGetConvolutionForwardAlgorithm_v7(handle_h,d.x,d.w,d.conv,d.y,8,&found,candidates));
     for(int i=0;i<found;++i)if(candidates[i].status==CUDNN_STATUS_SUCCESS&&candidates[i].memory<=256*1024*1024){algo=candidates[i].algo;break;}
-    size_t size=0;check(cudnnGetConvolutionForwardWorkspaceSize(handle.h,d.x,d.w,d.conv,d.y,algo,&size));
+    size_t size=0;check(cudnnGetConvolutionForwardWorkspaceSize(handle_h,d.x,d.w,d.conv,d.y,algo,&size));
     Tensor workspace({int64_t(size?size:1)},DataType::UINT8,Backend::CUDA);const float one=1,zero=0;
-    check(cudnnConvolutionForward(handle.h,&one,d.x,padded.data(),d.w,w.data(),d.conv,algo,workspace.data(),size,&zero,d.y,y.data()));
+    check(cudnnConvolutionForward(handle_h,&one,d.x,padded.data(),d.w,w.data(),d.conv,algo,workspace.data(),size,&zero,d.y,y.data()));
     if(bias.data())add_bias<<<(y.numel()+255)/256,256>>>(static_cast<float*>(y.data()),static_cast<const float*>(bias.data()),y.numel(),co,ot*oh*ow);
     finish();return y;
 }

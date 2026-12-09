@@ -8,12 +8,15 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <openssl/sha.h>
+#include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace vidu {
 using h3::Backend;
@@ -36,14 +39,29 @@ int current_device_major_ref() {
     return major;
 }
 
-int choose_refiner_shard_count() {
+std::vector<int> choose_refiner_devices() {
     int count = 1;
-    if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 1) return 1;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 1) return {0};
+    if (const char* env = std::getenv("LOCAVATAR_REFINER_DEVICES"); env && *env) {
+        std::vector<int> list;
+        std::stringstream ss(env);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            if (!item.empty()) {
+                int d = std::stoi(item);
+                if (d >= 0 && d < count) list.push_back(d);
+            }
+        }
+        if (!list.empty()) return list;
+    }
     size_t free_mem = 0, total_mem = 0;
     check_cuda_ref(cudaSetDevice(0));
     check_cuda_ref(cudaMemGetInfo(&free_mem, &total_mem));
     constexpr size_t single_gpu_threshold = size_t{20} << 30;
-    return total_mem >= single_gpu_threshold ? 1 : count;
+    if (total_mem >= single_gpu_threshold) return {0};
+    std::vector<int> all(count);
+    for (int i = 0; i < count; ++i) all[i] = i;
+    return all;
 }
 
 void copy_rows(Tensor& output, int64_t output_offset, int64_t output_pitch,
@@ -151,7 +169,7 @@ struct RefinerBranch {
             const auto normalized = kernels::rms(rows, modulation[2], prefix, {}, start);
             return kernels::rms(fc2.forward_swiglu(fc1.forward(normalized)), modulation[3], prefix, rows, start);
         };
-        constexpr int64_t tile_rows = 2048;
+        constexpr int64_t tile_rows = 4096;
         if (updated.size(0) <= tile_rows) return apply_mlp(updated, 0);
         Tensor result(updated.shape(), DataType::BF16, Backend::CUDA);
         for (int64_t start = 0; start < updated.size(0); start += tile_rows) {
@@ -198,6 +216,8 @@ struct RefinerBlock {
 }
 
 struct AvatarRefiner::Impl {
+    std::vector<int> devices;
+    int home_device = 0;
     int channels, dac_channels, heads;
     float inverse_interpolation;
     Embedding video, audio;
@@ -206,34 +226,39 @@ struct AvatarRefiner::Impl {
     Tensor final_scale;
     std::vector<RefinerBlock> blocks;
     std::vector<int> block_device;
-    int num_devices = 1;
     Tensor previous_lr, dac_tail;
     int64_t next_start = 0;
 
+    static int init_home_device(const std::vector<int>& devs) {
+        check_cuda_ref(cudaSetDevice(devs.front()));
+        return devs.front();
+    }
+
     Impl(h3::SafetensorsLoader& checkpoint, const nlohmann::json& config)
-        : channels(config.at("video_channels")), dac_channels(config.at("dac_channels")),
+        : devices(choose_refiner_devices()), home_device(init_home_device(devices)),
+          channels(config.at("video_channels")), dac_channels(config.at("dac_channels")),
           heads(config.at("num_attention_heads")),
           inverse_interpolation(1.0 / config.at("rope_interpolate_factor").get<double>()),
           video(checkpoint, "patch_embed", channels, heads * 128), audio(checkpoint, "a_embed", dac_channels, heads * 128),
           output(checkpoint, "final_layer.linear", heads * 128, channels),
           upscaler(checkpoint, channels, config.at("upscaler_channels"), config.at("upscaler_blocks")) {
-        num_devices = choose_refiner_shard_count();
-        check_cuda_ref(cudaSetDevice(0));
+        check_cuda_ref(cudaSetDevice(home_device));
         const auto embedding = timestep(checkpoint, heads * 128);
         const Linear final_mod(checkpoint, "final_layer.adaln_modulation.1", heads * 128, heads * 128);
         final_scale = kernels::modulation(final_mod.forward(embedding), false);
         const auto depth = config.at("num_layers").get<int>();
-        std::vector<Tensor> embedding_dev(num_devices);
-        for (int dev = 0; dev < num_devices; ++dev) embedding_dev[dev] = embedding.to_device(dev);
+        std::unordered_map<int, Tensor> embedding_dev;
+        for (int dev : devices) embedding_dev.emplace(dev, embedding.to_device(dev));
         blocks.reserve(depth);
-        block_device.resize(depth, 0);
+        block_device.resize(depth, home_device);
+        const int num_devs = static_cast<int>(devices.size());
         for (int index = 0; index < depth; ++index) {
-            const int dev = (index * num_devices) / depth;
+            const int dev = devices[(index * num_devs) / depth];
             block_device[index] = dev;
             check_cuda_ref(cudaSetDevice(dev));
-            blocks.emplace_back(checkpoint, index, embedding_dev[dev], heads * 128, config.at("ffn_hidden_size"));
+            blocks.emplace_back(checkpoint, index, embedding_dev.at(dev), heads * 128, config.at("ffn_hidden_size"));
         }
-        check_cuda_ref(cudaSetDevice(0));
+        check_cuda_ref(cudaSetDevice(home_device));
     }
 };
 
@@ -255,6 +280,7 @@ AvatarRefiner::AvatarRefiner(const std::filesystem::path& checkpoint_path) {
 AvatarRefiner::~AvatarRefiner() = default;
 
 Tensor AvatarRefiner::upscale(const Tensor& input) const {
+    check_cuda_ref(cudaSetDevice(impl_->home_device));
     return impl_->upscaler.forward(input);
 }
 
@@ -263,7 +289,8 @@ Tensor AvatarRefiner::velocity(const Tensor& state, const Tensor& audio) const {
         state.size(2) < 2 || state.size(2) > 4 || !valid_fp32(audio) || audio.ndim() != 2 ||
         audio.size(1) != impl_->dac_channels)
         throw std::invalid_argument("Expected Vidu Refiner state [1,48,T,H,W] and DAC audio [A,64]");
-    check_cuda_ref(cudaSetDevice(0));
+    const int home = impl_->home_device;
+    check_cuda_ref(cudaSetDevice(home));
     auto visual = impl_->video.forward(kernels::tokens(state));
     auto sound = impl_->audio.forward(kernels::to_bf16(audio));
     const std::vector<int64_t> dimensions{impl_->heads, visual.size(0) + sound.size(0), 128};
@@ -293,8 +320,8 @@ Tensor AvatarRefiner::velocity(const Tensor& state, const Tensor& audio) const {
     }
     query = {}; key = {}; value = {};
     video_rope = {}; audio_rope = {};
-    check_cuda_ref(cudaSetDevice(0));
-    if (visual.device() != 0) visual = visual.to_device(0);
+    check_cuda_ref(cudaSetDevice(home));
+    if (visual.device() != home) visual = visual.to_device(home);
     return kernels::latent(impl_->output.forward(kernels::rms(visual, impl_->final_scale, height * width)), state.shape());
 }
 
@@ -306,6 +333,7 @@ void AvatarRefiner::reset() {
 
 Tensor AvatarRefiner::infer(const Tensor& video, const Tensor& audio, const Tensor& reference, int64_t start, int64_t seed) {
     auto& model = *impl_;
+    check_cuda_ref(cudaSetDevice(model.home_device));
     const bool first = model.next_start == 0;
     if (start != model.next_start || !valid_fp32(video) || video.ndim() != 5 ||
         video.size(0) != 1 || video.size(1) != model.channels)

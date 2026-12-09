@@ -27,10 +27,17 @@ const char* vidu_refiner_error() {
     return last_error.c_str();
 }
 
+size_t default_pool_threshold() {
+    size_t free_mem = 0, total_mem = 0;
+    if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess && total_mem < (size_t{20} << 30))
+        return size_t{256} << 20;
+    return size_t{1024} << 20;
+}
+
 void* vidu_dac_open_with_math(const char* checkpoint, int aligned_math) {
     try {
         if (!checkpoint || !*checkpoint) throw std::invalid_argument("Missing Avatar Mini DAC checkpoint");
-        h3::configure_cuda_memory_pool(size_t{1024} << 20);
+        h3::configure_cuda_memory_pool(default_pool_threshold());
         auto model = std::make_unique<vidu::AvatarDacEncoder>(checkpoint, aligned_math != 0);
         check(cudaStreamSynchronize(nullptr));
         return model.release();
@@ -66,7 +73,7 @@ void vidu_dac_close(void* model) {
 void* vidu_refiner_open(const char* model_root) {
     try {
         if (!model_root || !*model_root) throw std::invalid_argument("Missing Vidu model root");
-        h3::configure_cuda_memory_pool(size_t{1024} << 20);
+        h3::configure_cuda_memory_pool(default_pool_threshold());
         const vidu::AvatarMiniBundle bundle(model_root);
         auto model = std::make_unique<vidu::AvatarRefiner>(bundle.component("refiner"));
         check(cudaStreamSynchronize(nullptr));
@@ -144,7 +151,7 @@ void vidu_refiner_close(void* model) {
 void* vidu_backbone_open_with_attention(const char* model_root, int backend) {
     try {
         if (!model_root || !*model_root) throw std::invalid_argument("Missing Vidu model root");
-        h3::configure_cuda_memory_pool(size_t{1024} << 20);
+        h3::configure_cuda_memory_pool(default_pool_threshold());
         const vidu::AvatarMiniBundle bundle(model_root);
         if (backend < 0 || backend > 3) throw std::invalid_argument("Invalid Vidu backbone backend");
         auto model = std::make_unique<vidu::AvatarBackbone>(bundle.component("backbone"), backend == 1, backend >= 2, backend == 3);

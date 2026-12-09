@@ -1,23 +1,36 @@
 #include "models/model_loader.h"
 #include "models/vidu_conditioning_internal.h"
 #include <ATen/ATen.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <unordered_map>
 
 namespace vidu {
 void unpack_int4(const void* packed, const void* scale, void* output, int64_t count, cudaStream_t stream);
+void unpack_int4_fp16(const void* packed, const void* scale, void* output, int64_t count, cudaStream_t stream);
 }
 
 namespace {
 using at::Tensor;
 using vidu::conditioning::invoke;
 using nlohmann::json;
+
+bool use_sm75_fp16_text() {
+    static const bool disabled = std::getenv("LOCAVATAR_SM75_BF16_TEXT") != nullptr;
+    if (disabled) return false;
+    int dev = 0, major = 8;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    return major < 8;
+}
 
 at::TensorOptions gpu(at::ScalarType dtype) {
     return at::TensorOptions().device(at::kCUDA).dtype(dtype);
@@ -77,6 +90,12 @@ public:
     Tensor linear(const Tensor& input, const std::string& name, bool bias) const {
         auto weight = at(name + ".weight");
         if (weight.scalar_type() == at::kByte) {
+            if (use_sm75_fp16_text()) {
+                auto w16 = unpack_fp16(weight, at(name + ".weight_scale"), name);
+                auto x16 = input.to(at::kHalf);
+                auto out16 = at::linear(x16, w16, bias ? at(name + ".bias").to(at::kHalf) : Tensor{});
+                return out16.to(at::kBFloat16);
+            }
             weight = unpack(weight, at(name + ".weight_scale"), name);
         }
         return at::linear(input, weight, bias ? at(name + ".bias") : Tensor{});
@@ -90,6 +109,16 @@ private:
         auto unpacked = at::empty({rows, columns}, gpu(at::kBFloat16));
         vidu::unpack_int4(weight.data_ptr(), scales.data_ptr(), unpacked.data_ptr(), weight.numel(),
                          c10::cuda::getCurrentCUDAStream().stream());
+        return unpacked;
+    }
+
+    static Tensor unpack_fp16(const Tensor& weight, const Tensor& scales, const std::string& name) {
+        const auto rows = weight.size(0), columns = weight.size(1) * 2;
+        if (columns % 128 || scales.size(0) != rows || scales.size(1) != columns / 128 || scales.scalar_type() != at::kHalf)
+            throw std::runtime_error("Invalid Vidu T5Gemma INT4 projection " + name);
+        auto unpacked = at::empty({rows, columns}, gpu(at::kHalf));
+        vidu::unpack_int4_fp16(weight.data_ptr(), scales.data_ptr(), unpacked.data_ptr(), weight.numel(),
+                               c10::cuda::getCurrentCUDAStream().stream());
         return unpacked;
     }
 
@@ -134,7 +163,10 @@ public:
                       .reshape({batch, heads, tokens, head_size});
             value = value.unsqueeze(2).expand({batch, kv_heads, heads / kv_heads, tokens, head_size})
                         .reshape({batch, heads, tokens, head_size});
-            auto attended = at::scaled_dot_product_attention(query, key, value, attention_mask, 0., false, attention_scale);
+            auto attended = use_sm75_fp16_text()
+                ? at::scaled_dot_product_attention(query.to(at::kHalf), key.to(at::kHalf), value.to(at::kHalf),
+                                                   attention_mask, 0., false, attention_scale).to(at::kBFloat16)
+                : at::scaled_dot_product_attention(query, key, value, attention_mask, 0., false, attention_scale);
             attended = weights_.linear(attended.transpose(1, 2).contiguous().view({batch, tokens, heads * head_size}),
                                        attn + "o_proj", false);
             hidden = hidden + norm(attended, name + "post_self_attn_layernorm");

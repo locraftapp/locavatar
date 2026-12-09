@@ -5,10 +5,13 @@
 #include <ATen/Context.h>
 #include <ATen/autocast_mode.h>
 #include <c10/core/InferenceMode.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda_runtime.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -35,23 +38,32 @@ constexpr std::array<float, channels> deviation{
     .3971f, 1.0600f, .3943f, .5537f, .5444f, .4089f, .7468f, .7744f,
 };
 
-at::TensorOptions cuda_options(at::ScalarType dtype) {
-    return at::TensorOptions().device(at::kCUDA).dtype(dtype);
+at::ScalarType vae_dtype(int device) {
+    static const bool force_bf16 = std::getenv("LOCAVATAR_SM75_BF16_VAE") != nullptr;
+    if (force_bf16) return at::kBFloat16;
+    int major = 8;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+    return major < 8 ? at::kHalf : at::kBFloat16;
 }
 
-Tensor statistic(const std::array<float, channels>& values) {
-    return at::tensor(at::ArrayRef<float>(values)).to(cuda_options(at::kBFloat16)).view({1, channels, 1, 1, 1});
+at::TensorOptions cuda_options(at::ScalarType dtype, int device = -1) {
+    if (device < 0) cudaGetDevice(&device);
+    return at::TensorOptions().device(at::Device(at::kCUDA, device)).dtype(dtype);
 }
 
-class Bf16Autocast {
+Tensor statistic(const std::array<float, channels>& values, int device, at::ScalarType dtype) {
+    return at::tensor(at::ArrayRef<float>(values)).to(cuda_options(dtype, device)).view({1, channels, 1, 1, 1});
+}
+
+class VaeAutocast {
 public:
-    Bf16Autocast() {
-        at::autocast::set_autocast_dtype(at::kCUDA, at::kBFloat16);
+    explicit VaeAutocast(at::ScalarType target) {
+        at::autocast::set_autocast_dtype(at::kCUDA, target);
         at::autocast::set_autocast_enabled(at::kCUDA, true);
         at::autocast::increment_nesting();
     }
 
-    ~Bf16Autocast() {
+    ~VaeAutocast() {
         if (at::autocast::decrement_nesting() == 0) at::autocast::clear_cache();
         at::autocast::set_autocast_enabled(at::kCUDA, enabled_);
         at::autocast::set_autocast_dtype(at::kCUDA, dtype_);
@@ -65,7 +77,12 @@ private:
 class VideoVae {
 public:
     VideoVae(const char* path, bool decoder)
-        : center_(statistic(mean)), inverse_std_(1.0 / statistic(deviation)), decoder_(decoder) {
+        : device_([] { int d = 0; cudaGetDevice(&d); return d; }()),
+          compute_dtype_(vae_dtype(device_)),
+          center_(statistic(mean, device_, compute_dtype_)),
+          inverse_std_(1.0 / statistic(deviation, device_, compute_dtype_)),
+          decoder_(decoder) {
+        c10::cuda::CUDAGuard guard(device_);
         bool ema = false;
         if (decoder) {
             auto config = std::filesystem::path(path).replace_extension(".json");
@@ -88,7 +105,7 @@ public:
                 default: throw std::runtime_error("Unsupported Vidu video VAE weight dtype");
             }
             weights_.emplace(key, at::from_blob(raw.data(), raw.shape(), at::TensorOptions().dtype(dtype))
-                                      .to(cuda_options(at::kBFloat16)));
+                                      .to(cuda_options(compute_dtype_, device_)));
         }
         prefix_ = decoder ? (ema ? "model_ema.aestudent" : "ae.student.") : "";
         ema_ = ema;
@@ -96,7 +113,8 @@ public:
     }
 
     Tensor encode(const Tensor& pixels) {
-        Bf16Autocast autocast;
+        c10::cuda::CUDAGuard guard(device_);
+        VaeAutocast autocast(compute_dtype_);
         const auto height = pixels.size(3) / 2;
         const auto width = pixels.size(4) / 2;
         auto hidden = pixels.reshape({1, 3, 1, height, 2, width, 2})
@@ -127,11 +145,12 @@ public:
     }
 
     Tensor decode(const Tensor& latent) {
-        Bf16Autocast autocast;
+        c10::cuda::CUDAGuard guard(device_);
+        VaeAutocast autocast(compute_dtype_);
         const auto dims = std::array{latent.size(3), latent.size(4)};
         if (!first_ && resolution_ != dims) throw std::invalid_argument("Vidu video VAE stream changed resolution");
         resolution_ = dims;
-        auto projected = conv3(latent.to(at::kBFloat16) / inverse_std_ + center_, "conv2");
+        auto projected = conv3(latent.to(compute_dtype_) / inverse_std_ + center_, "conv2");
         std::vector<Tensor> decoded;
         for (int64_t index = 0; index < projected.size(2); ++index) {
             auto hidden = conv3(projected.slice(2, index, index + 1), "decoder.conv1", true);
@@ -148,7 +167,7 @@ public:
                 const auto height = hidden.size(3), width = hidden.size(4);
                 auto spatial = hidden.transpose(1, 2).reshape({frames, depth, height, width});
                 spatial = at::_upsample_nearest_exact2d(spatial.to(at::kFloat), {height * 2, width * 2}, 2.0, 2.0)
-                              .to(at::kBFloat16);
+                              .to(compute_dtype_);
                 hidden = conv2(spatial, group + "3.resample.1", 1, 1)
                              .reshape({1, frames, depth, height * 2, width * 2}).transpose(1, 2);
                 const auto source_frames = input.size(2);
@@ -168,6 +187,7 @@ public:
             .clamp(-1, 1).to(at::kFloat).transpose(0, 1).contiguous();
     }
 
+    int device() const { return device_; }
     bool decoder() const { return decoder_; }
     bool first() const { return first_; }
     void reset() {
@@ -206,7 +226,7 @@ private:
             previous = hidden.slice(2, -2).clone();
         }
         const auto py = kernel.size(3) / 2, px = kernel.size(4) / 2;
-        return at::conv3d(at::constant_pad_nd(hidden, {px, px, py, py, front, 0}).to(at::kBFloat16),
+        return at::conv3d(at::constant_pad_nd(hidden, {px, px, py, py, front, 0}).to(compute_dtype_),
                           kernel, weight(name + ".bias"), {1, 1, 1}, {0, 0, 0}, {1, 1, 1}, 1);
     }
 
@@ -247,6 +267,8 @@ private:
         return residual(hidden, name + "2");
     }
 
+    int device_ = 0;
+    at::ScalarType compute_dtype_ = at::kBFloat16;
     std::unordered_map<std::string, Tensor> weights_, history_;
     Tensor center_, inverse_std_;
     std::string prefix_;
@@ -254,8 +276,8 @@ private:
     std::array<int64_t, 2> resolution_{};
 };
 
-Tensor device_view(void* pointer, at::IntArrayRef shape, at::ScalarType dtype) {
-    return at::from_blob(pointer, shape, cuda_options(dtype));
+Tensor device_view(void* pointer, at::IntArrayRef shape, at::ScalarType dtype, int device = -1) {
+    return at::from_blob(pointer, shape, cuda_options(dtype, device));
 }
 }
 
@@ -287,8 +309,9 @@ int vidu_video_vae_encode(void* handle, void* input, void* output, int height, i
         auto* model = static_cast<VideoVae*>(handle);
         if (!model || model->decoder() || !input || !output || height < scale || width < scale ||
             height % scale || width % scale) throw std::invalid_argument("Invalid Vidu Wan single-image request");
-        auto dst = device_view(output, {1, channels, 1, height / scale, width / scale}, at::kFloat);
-        dst.copy_(model->encode(device_view(input, {1, 3, 1, height, width}, at::kFloat)));
+        c10::cuda::CUDAGuard guard(model->device());
+        auto dst = device_view(output, {1, channels, 1, height / scale, width / scale}, at::kFloat, model->device());
+        dst.copy_(model->encode(device_view(input, {1, 3, 1, height, width}, at::kFloat, model->device())));
     });
 }
 
@@ -297,9 +320,10 @@ int vidu_video_vae_decode(void* handle, void* input, void* output, int frames, i
         auto* model = static_cast<VideoVae*>(handle);
         if (!model || !model->decoder() || !input || !output || frames < 1 || height < 1 || width < 1)
             throw std::invalid_argument("Invalid Vidu LightVAE streaming request");
+        c10::cuda::CUDAGuard guard(model->device());
         auto dst = device_view(output, {int64_t(frames) * 4 - (model->first() ? 3 : 0), 3,
-                                         int64_t(height) * scale, int64_t(width) * scale}, at::kFloat);
-        dst.copy_(model->decode(device_view(input, {1, channels, frames, height, width}, bf16 ? at::kBFloat16 : at::kFloat)));
+                                         int64_t(height) * scale, int64_t(width) * scale}, at::kFloat, model->device());
+        dst.copy_(model->decode(device_view(input, {1, channels, frames, height, width}, bf16 ? at::kBFloat16 : at::kFloat, model->device())));
     });
 }
 
