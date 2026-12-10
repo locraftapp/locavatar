@@ -3,6 +3,7 @@
 #include "models/model_loader.h"
 
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -62,11 +63,17 @@ private:
 
 class AvatarRefiner {
 public:
+    using BusyQuery = std::function<bool()>;
+    using PrefetchCallback = std::function<bool(const BusyQuery& is_tail_busy, int next_frames,
+                                                int height, int width, void* dst_fp32_device)>;
+
     explicit AvatarRefiner(const std::filesystem::path& checkpoint_path, ProjectionCache cache = ProjectionCache::packed);
     ~AvatarRefiner();
-    Tensor velocity(const Tensor& state, const Tensor& audio) const;
+    Tensor velocity(const Tensor& state, const Tensor& audio,
+                    const std::function<void(const BusyQuery&)>& on_tail_launched = {}) const;
     Tensor upscale(const Tensor& input) const;
-    Tensor infer(const Tensor& video, const Tensor& audio, const Tensor& reference, int64_t start, int64_t seed);
+    Tensor infer(const Tensor& video, const Tensor& audio, const Tensor& reference, int64_t start, int64_t seed,
+                 const PrefetchCallback& prefetch_next = {});
     void reset();
 
 private:
@@ -143,6 +150,15 @@ Tensor w8a8_swiglu(const Tensor& input, const Tensor& weight, const Tensor& scal
 Tensor frames_to_batch(const Tensor& input);
 Tensor spatial_shuffle_2x(const Tensor& input, int64_t batch, int64_t frames);
 Tensor add_bilinear_2x(const Tensor& input, const Tensor& skip);
+void vae_rms_norm_f16_cl(const void* input, const void* gamma, void* output,
+                         int64_t pixels, int channels, bool apply_silu, void* stream = nullptr);
+void vae_temporal_unpack_f16_cl(const void* input, void* output, int frames, int height, int width,
+                                int depth, void* stream = nullptr);
+void vae_add_upsample_shortcut_f16_cl(const void* input, void* dst, int in_channels, int out_channels,
+                                      int out_frames, int skip_frames, int temporal,
+                                      int in_h, int in_w, void* stream = nullptr);
+void vae_decode_finalize_f16_cl_to_fp32_nchw(const void* input, float* output, int frames, int in_h, int in_w,
+                                             void* stream = nullptr);
 void vae_rms_norm_bf16(const void* input, const void* gamma, void* output,
                        int outer, int channels, int spatial, bool apply_silu, void* stream = nullptr);
 void vae_rms_norm_bf16_cl(const void* input, const void* gamma, void* output,

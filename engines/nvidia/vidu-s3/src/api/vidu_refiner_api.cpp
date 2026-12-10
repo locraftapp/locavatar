@@ -27,10 +27,17 @@ const char* vidu_refiner_error() {
     return last_error.c_str();
 }
 
+size_t default_pool_threshold() {
+    size_t free_mem = 0, total_mem = 0;
+    if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess && total_mem < (size_t{20} << 30))
+        return size_t{256} << 20;
+    return size_t{1024} << 20;
+}
+
 void* vidu_dac_open_with_math(const char* checkpoint, int aligned_math) {
     try {
         if (!checkpoint || !*checkpoint) throw std::invalid_argument("Missing Avatar Mini DAC checkpoint");
-        h3::configure_cuda_memory_pool(size_t{1024} << 20);
+        h3::configure_cuda_memory_pool(default_pool_threshold());
         auto model = std::make_unique<vidu::AvatarDacEncoder>(checkpoint, aligned_math != 0);
         check(cudaStreamSynchronize(nullptr));
         return model.release();
@@ -74,8 +81,8 @@ void trim_pool() {
 void* vidu_refiner_open_with_cache(const char* model_root, int cache) {
     try {
         if (!model_root || !*model_root) throw std::invalid_argument("Missing Vidu model root");
-        h3::configure_cuda_memory_pool(size_t{1024} << 20);
-        h3::configure_cuda_tensor_cache(size_t{512} << 20);
+        h3::configure_cuda_memory_pool(default_pool_threshold());
+        h3::configure_cuda_tensor_cache(default_pool_threshold() / 2);
         const vidu::AvatarMiniBundle bundle(model_root);
         if (cache < 0 || cache > 2) throw std::invalid_argument("Invalid Vidu Refiner projection cache");
         auto model = std::make_unique<vidu::AvatarRefiner>(bundle.component("refiner"),
@@ -131,8 +138,10 @@ int vidu_refiner_upscale(void* model, const void* state, void* output, int frame
     }
 }
 
-int vidu_refiner_infer(void* model, const void* video, const void* audio, const void* reference, void* output,
-                       int frames, int height, int width, int samples, int64_t start, int64_t seed) {
+int vidu_refiner_infer_with_prefetch(
+    void* model, const void* video, const void* audio, const void* reference, void* output,
+    int frames, int height, int width, int samples, int64_t start, int64_t seed,
+    int (*prefetch_fn)(void*, int (*)(void*), void*, int, int, int, void*), void* prefetch_ctx) {
     try {
         if (!model || !video || !audio || !reference || !output || frames < 1 || frames > 4 || height < 1 ||
             width < 1 || int64_t(height) * width > INT32_MAX / (48 * 4 * 4) || samples < 8 || samples > 25)
@@ -140,7 +149,19 @@ int vidu_refiner_infer(void* model, const void* video, const void* audio, const 
         const auto low = from_device(video, {1, 48, frames, height, width});
         const auto sound = from_device(audio, {samples, 64});
         const auto head = from_device(reference, {1, 48, 1, 2 * height, 2 * width});
-        const auto refined = static_cast<vidu::AvatarRefiner*>(model)->infer(low, sound, head, start, seed);
+        vidu::AvatarRefiner::PrefetchCallback cb;
+        if (prefetch_fn) {
+            cb = [prefetch_fn, prefetch_ctx](const vidu::AvatarRefiner::BusyQuery& is_busy,
+                                             int next_frames, int h, int w, void* dst) -> bool {
+                auto trampoline = [](void* bctx) -> int {
+                    return (*static_cast<const vidu::AvatarRefiner::BusyQuery*>(bctx))() ? 1 : 0;
+                };
+                return prefetch_fn(prefetch_ctx, trampoline,
+                                   const_cast<vidu::AvatarRefiner::BusyQuery*>(&is_busy),
+                                   next_frames, h, w, dst) != 0;
+            };
+        }
+        const auto refined = static_cast<vidu::AvatarRefiner*>(model)->infer(low, sound, head, start, seed, cb);
         check(cudaMemcpyAsync(output, refined.data(), refined.size_bytes(), cudaMemcpyDeviceToDevice));
         check(cudaStreamSynchronize(nullptr));
         return 0;
@@ -148,6 +169,12 @@ int vidu_refiner_infer(void* model, const void* video, const void* audio, const 
         last_error = error.what();
         return 1;
     }
+}
+
+int vidu_refiner_infer(void* model, const void* video, const void* audio, const void* reference, void* output,
+                       int frames, int height, int width, int samples, int64_t start, int64_t seed) {
+    return vidu_refiner_infer_with_prefetch(model, video, audio, reference, output,
+                                            frames, height, width, samples, start, seed, nullptr, nullptr);
 }
 
 void vidu_refiner_reset(void* model) {
@@ -162,8 +189,8 @@ void vidu_refiner_close(void* model) {
 void* vidu_backbone_open_with_attention(const char* model_root, int backend) {
     try {
         if (!model_root || !*model_root) throw std::invalid_argument("Missing Vidu model root");
-        h3::configure_cuda_memory_pool(size_t{1024} << 20);
-        h3::configure_cuda_tensor_cache(size_t{512} << 20);
+        h3::configure_cuda_memory_pool(default_pool_threshold());
+        h3::configure_cuda_tensor_cache(default_pool_threshold() / 2);
         const vidu::AvatarMiniBundle bundle(model_root);
         if (backend < 0 || backend > 4) throw std::invalid_argument("Invalid Vidu backbone backend");
         auto model = std::make_unique<vidu::AvatarBackbone>(bundle.component("backbone"), backend == 1 || backend == 4,

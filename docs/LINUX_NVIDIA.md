@@ -4,6 +4,7 @@ Install CMake 3.25+, a CUDA-supported C++20 compiler, Rust with Cargo, OpenSSL d
 
 | GPU | `CMAKE_CUDA_ARCHITECTURES` | Toolchain |
 | --- | --- | --- |
+| RTX 2080 Ti | `75` | Single-GPU offline (11 GB VRAM) or 4-GPU pipeline; verified with CUDA Toolkit 12.1 and LibTorch `cu126`/cuDNN 9 |
 | RTX 4090 | `89` | Verified with CUDA Toolkit 12.1, PyTorch 2.8.0 `cu126` C++ libraries, cuDNN 8 for native convolution, and driver 560.35.03 |
 | RTX 5090 | `120` | Use a driver supporting RTX 5090, CUDA Toolkit 12.8+, CUDA 12.8+ LibTorch with `sm_120` kernels, and matching cuDNN 9 |
 
@@ -75,6 +76,60 @@ ffmpeg -v error -i "$work/avatar-288-x2.mp4" -f null -
 ```
 
 Expect 576×960 at 24 fps, 120 frames, and 5.000 seconds of audio and video. The JSON beside the MP4 contains per-model load and inference timings. Use a fresh output path for each run. Omit `--nanovsr` and `--upscale` for base output. Pass `--upscale 4` with the same weights for native 4× output. `--inference-only` writes timing JSON and skips MP4 production.
+
+### Single RTX 2080 Ti (11 GB, offline)
+
+When built with `-DCMAKE_CUDA_ARCHITECTURES=75`, a single 11 GB RTX 2080 Ti can run offline (non-realtime) generation up to **384×640** base resolution, and attach **NanoVSR 2×** to emit **768×1280** (`416×704` and `480×800` OOM in the INT4 backbone activations on 11 GB VRAM). The 16.7 GB INT8 Refiner automatically uses CUDA Unified Memory (`CudaWeightSet`) on `< 20 GB` GPUs so weights page from host RAM without OOM, while the INT4 backbone fits directly in VRAM.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 "$build/bin/vidu_generate" --model-root "$models" \
+  --image assets/demo/avatar_example_image.png --audio assets/demo/avatar_example_audio.wav \
+  --prompt-file assets/demo/avatar_example_prompt.json --duration 1 --exact-duration \
+  --fast-math --no-pipeline --avatar-size 384 640 --seed 42 \
+  --nanovsr "$models/upscale_models/nanovsr_644k_x4.safetensors" --upscale 2 \
+  --output "$work/avatar-1gpu-384-x2.mp4"
+```
+
+Use `--no-pipeline` (or `CUDA_VISIBLE_DEVICES=0`, which disables the 4-GPU pipeline automatically) and `--fast-math` on `sm_75`. Expect ~5.4 minutes per 1-second clip (24 frames) for the Refiner unified-memory pass at `384×640`, plus first-pass cuDNN convolution search on NanoVSR.
+
+### Multi-GPU configuration (`multigpu` branch)
+
+The `multigpu` branch supports two multi-GPU execution modes. Both are architecture-agnostic at the scheduling layer (build with the target `CMAKE_CUDA_ARCHITECTURES`: `75` for RTX 2080 Ti, `86` for RTX 3090, `89` for RTX 4090, `120` for RTX 5090), though only **4× RTX 2080 Ti** has been benchmarked on hardware so far; 3090 / 4090 / 5090 multi-GPU setups are supported in code and pending hardware verification.
+
+| Mode | Supported GPU counts | Auto-enabled when | Notes |
+| --- | --- | --- | --- |
+| **4-GPU concurrent pipeline** (`--pipeline`) | **4** (fixed to GPUs `0,1,2,3`; errors if `< 4` GPUs) | `count >= 4` and GPU 0 VRAM `< 20 GiB` | GPU `0,1` run Backbone; GPU `2,3` run Refiner (`2` also runs VAE, `3` also runs NanoVSR). On 8-GPU hosts, `--pipeline` uses GPUs `0..3` only; run a second process with `CUDA_VISIBLE_DEVICES=4,5,6,7` for data parallelism. |
+| **Layer-sharded sequential** (`--no-pipeline` or `< 4` GPUs) | **2, 3, 4, 8** (any `N` GPUs) | `count` is `2` or `3` and GPU 0 VRAM `< 20 GiB` | Evenly shards Backbone (28 layers) and Refiner (24 layers) across `LOCAVATAR_BACKBONE_DEVICES` / `LOCAVATAR_REFINER_DEVICES`, running Backbone then Refiner sequentially. |
+
+- **4× RTX 2080 Ti (auto-selects 4-GPU pipeline, or pass `--pipeline` explicitly)**:
+
+```bash
+"$build/bin/vidu_generate" --model-root "$models" \
+  --image assets/demo/avatar_example_image.png --audio assets/demo/avatar_example_audio.wav \
+  --prompt-file assets/demo/avatar_example_prompt.json --duration 5 --exact-duration \
+  --fast-math --pipeline --avatar-size 288 480 --seed 42 --benchmark \
+  --nanovsr "$models/upscale_models/nanovsr_644k_x4.safetensors" --upscale 2 \
+  --output "$work/avatar-4gpu-288-x2.mp4"
+```
+
+- **2, 3, or 8 GPUs (layer-sharded sequential mode)**: omit `--pipeline` (or pass `--no-pipeline`) and list the device IDs explicitly when running on ≥ 24 GB cards (RTX 3090 / 4090 / 5090), because cards with `>= 20 GiB` VRAM default to single-GPU `0` unless overridden:
+
+```bash
+# Example: 2 GPUs (e.g. 2x 2080 Ti or 2x 3090/4090/5090)
+LOCAVATAR_BACKBONE_DEVICES=0,1 LOCAVATAR_REFINER_DEVICES=0,1 \
+  "$build/bin/vidu_generate" --model-root "$models" --no-pipeline \
+  --image assets/demo/avatar_example_image.png --audio assets/demo/avatar_example_audio.wav \
+  --prompt-file assets/demo/avatar_example_prompt.json --duration 5 --exact-duration \
+  --avatar-size 384 640 --seed 42 \
+  --nanovsr "$models/upscale_models/nanovsr_644k_x4.safetensors" --upscale 2 \
+  --output "$work/avatar-2gpu.mp4"
+
+# Example: 8 GPUs (sharded sequential; for 4-GPU concurrent pipeline on ≥24 GB cards, pass --pipeline)
+LOCAVATAR_BACKBONE_DEVICES=0,1,2,3,4,5,6,7 LOCAVATAR_REFINER_DEVICES=0,1,2,3,4,5,6,7 \
+  "$build/bin/vidu_generate" --model-root "$models" --no-pipeline ...
+```
+
+On RTX 3090 / 4090 / 5090 (`sm_80+`), drop `--fast-math` and add `--cache-backbone-bf16` (or `--cache-backbone-mxfp8` on Blackwell). Note that `--pipeline` currently opens the Refiner with default packed INT8 weights (`--cache-refiner-bf16` / `--cache-refiner-mxfp8` are wired on the sequential `refine()` path only).
 
 ## Voice demo
 

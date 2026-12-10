@@ -4,7 +4,9 @@
 #include "models/vidu_avatar.h"
 
 #include <c10/core/InferenceMode.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
 #include <algorithm>
 #include <array>
 #include <unordered_map>
@@ -59,11 +61,12 @@ struct Conv {
     }
 };
 
-Conv upload(at::Tensor weight, at::Tensor bias) {
-    return {weight.to(at::kCUDA, at::kHalf).contiguous(at::MemoryFormat::ChannelsLast), bias.to(at::kCUDA, at::kHalf)};
+Conv upload(at::Tensor weight, at::Tensor bias, int device) {
+    const auto opts = at::TensorOptions().device(at::Device(at::kCUDA, device)).dtype(at::kHalf);
+    return {weight.to(opts).contiguous(at::MemoryFormat::ChannelsLast), bias.to(opts)};
 }
 
-Conv fuse(const Weights& state, const std::string& prefix) {
+Conv fuse(const Weights& state, const std::string& prefix, int device) {
     const auto fold = [&](const std::string& bn, const at::Tensor& kernel) {
         const auto gamma = state.at(bn + ".weight");
         const auto deviation = (state.at(bn + ".running_var") + 1e-5).sqrt();
@@ -81,7 +84,7 @@ Conv fuse(const Weights& state, const std::string& prefix) {
         kernel += skip;
         bias += skip_bias;
     }
-    return upload(kernel, bias);
+    return upload(kernel, bias, device);
 }
 
 // Average pooling one 2x2 phase tile after the RGB convolution is a single
@@ -105,6 +108,7 @@ at::Tensor fold_rgb_downsample(const at::Tensor& weight) {
 }
 
 struct NanoVsr::Impl {
+    int device = 0;
     Conv extract, merge, first, second, image, image_2x;
     std::array<std::vector<Conv>, 2> recurrent;
     at::Tensor first_slope, second_slope, second_slope_per_phase;
@@ -113,13 +117,15 @@ struct NanoVsr::Impl {
     bool first_scalar = false, second_scalar = false, merge_is_1x1 = false;
 
     explicit Impl(const Weights& weights) {
-        const auto conv = [&](const std::string& key) { return upload(weights.at(key + ".weight"), weights.at(key + ".bias")); };
-        extract = fuse(weights, "feat_extract");
+        cudaGetDevice(&device);
+        c10::cuda::CUDAGuard guard(device);
+        const auto conv = [&](const std::string& key) { return upload(weights.at(key + ".weight"), weights.at(key + ".bias"), device); };
+        extract = fuse(weights, "feat_extract", device);
         if (extract.weight.size(0) != 48) throw std::invalid_argument("Expected NanoVSR-644k weights");
         for (size_t direction = 0; direction < recurrent.size(); ++direction) {
             const std::string name = direction ? "backward_net." : "forward_net.";
             for (int block = 0; block < 12; ++block)
-                recurrent[direction].push_back(fuse(weights, name + std::to_string(block)));
+                recurrent[direction].push_back(fuse(weights, name + std::to_string(block), device));
         }
         merge = conv("fusion");
         const auto& mw = weights.at("fusion.weight");
@@ -133,15 +139,16 @@ struct NanoVsr::Impl {
         first = conv("upsample1.conv");
         second = conv("upsample2.conv");
         image = conv("conv_last");
-        image_2x = upload(fold_rgb_downsample(weights.at("conv_last.weight")), weights.at("conv_last.bias"));
+        image_2x = upload(fold_rgb_downsample(weights.at("conv_last.weight")), weights.at("conv_last.bias"), device);
+        const auto half_opts = at::TensorOptions().device(at::Device(at::kCUDA, device)).dtype(at::kHalf);
         const auto& fs = weights.at("upsample1.prelu.weight");
         const auto& ss = weights.at("upsample2.prelu.weight");
         first_scalar = fs.numel() == 1;
         second_scalar = ss.numel() == 1;
         if (first_scalar) first_slope_scalar = fs.item<float>();
         if (second_scalar) second_slope_scalar = ss.item<float>();
-        first_slope = fs.to(at::kCUDA, at::kHalf);
-        second_slope = ss.to(at::kCUDA, at::kHalf);
+        first_slope = fs.to(half_opts);
+        second_slope = ss.to(half_opts);
         second_slope_per_phase = second_slope.numel() == 1 ? second_slope : at::repeat_interleave(second_slope, 4);
     }
     struct Scratch {
@@ -346,11 +353,12 @@ NanoVsr::~NanoVsr() = default;
 
 at::Tensor NanoVsr::upscale(const at::Tensor& frames, int scale) const {
     c10::InferenceMode inference;
+    c10::cuda::CUDAGuard guard(impl_->device);
     if (!frames.is_cuda() || frames.dim() != 4 || frames.size(1) != 3 || frames.size(0) < 1 || (scale != 2 && scale != 4))
         throw std::invalid_argument("Expected CUDA RGB frames and NanoVSR scale 2 or 4");
     const auto length = frames.size(0), height = frames.size(2), width = frames.size(3);
     auto result = at::empty({length, 3, height * scale, width * scale},
-                            at::TensorOptions().device(at::kCUDA).dtype(at::kFloat));
+                            at::TensorOptions().device(at::Device(at::kCUDA, impl_->device)).dtype(at::kFloat));
     impl_->upscale_into(frames, scale, result);
     return result;
 }
@@ -359,11 +367,12 @@ at::Tensor NanoVsr::upscale_windows(const at::Tensor& frames, int scale, int win
     c10::InferenceMode inference;
     if (!frames.is_cuda() || frames.dim() != 4 || frames.size(1) != 3 || frames.size(0) < 1 || (scale != 2 && scale != 4))
         throw std::invalid_argument("Expected CUDA RGB frames and NanoVSR scale 2 or 4");
+    c10::cuda::CUDAGuard guard(impl_->device);
     const int64_t total = frames.size(0);
     if (window_size < 1 || total <= window_size) return upscale(frames, scale);
     const auto height = frames.size(2), width = frames.size(3);
     auto result = at::empty({total, 3, height * scale, width * scale},
-                            at::TensorOptions().device(at::kCUDA).dtype(at::kFloat));
+                            at::TensorOptions().device(at::Device(at::kCUDA, impl_->device)).dtype(at::kFloat));
     int64_t start = 0;
     for (const auto& window : frames.split(window_size)) {
         auto out_slice = result.narrow(0, start, window.size(0));

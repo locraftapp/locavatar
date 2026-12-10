@@ -80,6 +80,14 @@ __global__ void modulate(const BF16* input, float* output, int64_t count, int hi
     output[index] = value;
 }
 
+__device__ __forceinline__ BF16 bf16_add(BF16 a, BF16 b) {
+#if __CUDA_ARCH__ >= 800
+    return __hadd(a, b);
+#else
+    return __float2bfloat16_rn(__bfloat162float(a) + __bfloat162float(b));
+#endif
+}
+
 __device__ float warp_sum(float value) {
     for (int offset = 16; offset; offset /= 2)
         value += __shfl_xor_sync(0xffffffff, value, offset);
@@ -121,7 +129,7 @@ __global__ void rms_kernel(const BF16* __restrict__ input, const void* __restric
             if constexpr (Scaled) value *= fscale[channel];
             else value *= __bfloat162float(bscale[channel]);
             auto rounded = __float2bfloat16_rn(value);
-            if (residual) rounded = __hadd(residual[base + channel], rounded);
+            if (residual) rounded = bf16_add(residual[base + channel], rounded);
             output[base + channel] = rounded;
         }
         return;
@@ -148,7 +156,7 @@ __global__ void rms_kernel(const BF16* __restrict__ input, const void* __restric
             value *= __bfloat162float(static_cast<const BF16*>(scale)[channel]);
         }
         auto rounded = __float2bfloat16_rn(value);
-        if (residual) rounded = __hadd(residual[base + channel], rounded);
+        if (residual) rounded = bf16_add(residual[base + channel], rounded);
         output[base + channel] = rounded;
     }
 }

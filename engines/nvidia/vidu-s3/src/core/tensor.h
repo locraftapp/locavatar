@@ -48,6 +48,7 @@ public:
     // Data type and backend
     DataType dtype() const { return dtype_; }
     Backend backend() const { return backend_; }
+    int device() const { return device_; }
 
     // Data access
     void* data() { return data_.get(); }
@@ -64,6 +65,7 @@ public:
     // Device operations
     Tensor to_cuda() const;
     Tensor to_cuda_async(void* stream) const;
+    Tensor to_device(int target_device) const;
     Tensor to_cpu() const;
     Tensor to(Backend backend) const;
 
@@ -79,6 +81,7 @@ private:
     std::vector<int64_t> strides_;
     DataType dtype_ = DataType::FP32;
     Backend backend_ = Backend::CPU;
+    int device_ = 0;
     bool pinned_host_ = false;
     std::shared_ptr<void> data_;
     bool contiguous_ = true;

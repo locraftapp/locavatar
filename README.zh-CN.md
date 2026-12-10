@@ -78,6 +78,14 @@ xychart-beta
 | BF16 投影缓存 + 算子融合 + Channels-Last VAE | **4.92 s** | **24.39 fps** |
 | + `--sage-attention all` | **4.87 s** | **24.66 fps** |
 
+### RTX 2080 Ti（`sm_75`，`multigpu` 分支）
+
+| 配置 | 基础 → 输出分辨率 | 测试时长 | 耗时明细 | 吞吐率 |
+| --- | --- | --- | --- | ---: |
+| **4× RTX 2080 Ti（`--pipeline`）** | `288×480` → `576×960` (2×) | 5 s (120 帧) | `pipeline_4gpu` **6.52 s** / 总热态 **7.42 s** | **16.17 fps** |
+| **4× RTX 2080 Ti（`--no-pipeline`）** | `288×480` → `576×960` (2×) | 5 s (120 帧) | 总热态 25.56 s | 4.69 fps |
+| **单卡 RTX 2080 Ti（离线最大尺寸）** | `384×640` → `768×1280` (2×) | 1 s (24 帧) | Backbone 2.73 s / Refiner 323.74 s | 非实时 |
+
 ### 语音链路性能（RTX 5090）
 
 - **ASR（`SenseVoice-Small-INT8`，ONNX CPU 4 线程）**：4.8 秒音频单次完整识别仅 **71.4 ms**（约 **67× 实时**，支持中/英及标点 ITN）。
@@ -89,13 +97,13 @@ xychart-beta
 
 | 平台 | 推理后端 | 当前状态 |
 | --- | --- | --- |
-| **Linux** | NVIDIA CUDA（`sm_89` / `sm_120`） | **已支持**（纯 CLI 与 Web 语音 Demo） |
+| **Linux** | NVIDIA CUDA（`sm_75` / `sm_89` / `sm_120`） | **已支持**（纯 CLI、Web 语音 Demo 与多卡） |
 | **Windows** | NVIDIA CUDA / AMD | *Coming Soon* |
 | **macOS** | Apple Silicon (MLX) | *Coming Soon* |
 
 ### 待办事项
 
-- [ ] 多 GPU 支持
+- [x] 多 GPU 支持（`--pipeline` 4 卡并发流水线 + `2/3/4/8` 卡层切分；已在 4× RTX 2080 Ti 实测，代码兼容 3090/4090/5090 待实测）
 - [ ] Windows 桌面应用
 - [ ] macOS 桌面应用
 
@@ -164,6 +172,28 @@ export OMP_NUM_THREADS=12 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 ```
 
 > RTX 4090（`sm_89`）请将 `--cache-backbone-mxfp8 --cache-refiner-mxfp8` 替换为 `--cache-backbone-bf16`，基础尺寸使用 `--avatar-size 288 480`。
+
+#### 多卡与单卡 RTX 2080 Ti 运行示例（`multigpu` 分支）
+
+- **4× RTX 2080 Ti（`--pipeline` 4 卡并发流水线）**：当可见卡数 `>= 4` 且单卡显存 `< 20 GiB` 时自动启用（GPU `0,1` 跑 Backbone，GPU `2,3` 跑 Refiner + VAE/NanoVSR）；在 4× 3090/4090/5090（`>= 24 GB`）上需显式传入 `--pipeline`：
+  ```bash
+  "$build/bin/vidu_generate" --model-root "$models" --avatar-size 288 480 \
+    --image assets/demo/avatar_example_image.png --audio assets/demo/avatar_example_audio.wav \
+    --prompt-file assets/demo/avatar_example_prompt.json --duration 5 --exact-duration \
+    --fast-math --pipeline --seed 42 --benchmark \
+    --nanovsr "$models/upscale_models/nanovsr_644k_x4.safetensors" --upscale 2 --output output.mp4
+  ```
+- **2 / 3 / 4 / 8 卡（层切分串行模式）**：传入 `--no-pipeline` 并显式设置 `LOCAVATAR_BACKBONE_DEVICES` 与 `LOCAVATAR_REFINER_DEVICES`（例如 `0,1` 或 `0,1,2,3,4,5,6,7`；`>= 24 GB` 显卡默认只用 GPU `0`，必须通过环境变量指定）。8 卡机器开 `--pipeline` 仅使用 GPU `0..3`，可用 `CUDA_VISIBLE_DEVICES=4,5,6,7` 起第二个实例做并发。
+- **单卡 RTX 2080 Ti（11 GB 离线）**：通过统一内存（`CudaWeightSet`）自动换页 16.7 GB INT8 Refiner，最高可跑 **`384×640` + 2× NanoVSR（输出 `768×1280`）**：
+  ```bash
+  CUDA_VISIBLE_DEVICES=0 "$build/bin/vidu_generate" --model-root "$models" --avatar-size 384 640 \
+    --image assets/demo/avatar_example_image.png --audio assets/demo/avatar_example_audio.wav \
+    --prompt-file assets/demo/avatar_example_prompt.json --duration 1 --exact-duration \
+    --fast-math --no-pipeline --seed 42 \
+    --nanovsr "$models/upscale_models/nanovsr_644k_x4.safetensors" --upscale 2 --output output-1gpu.mp4
+  ```
+
+完整多卡说明与各卡数配置矩阵请参阅 [docs/LINUX_NVIDIA.md](docs/LINUX_NVIDIA.md#multi-gpu-configuration-multigpu-branch)。
 
 ---
 

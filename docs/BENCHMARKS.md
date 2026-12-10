@@ -99,6 +99,33 @@ The backbone caps the latent grid at 4096 tokens. At 16× downsampling, 768×128
 
 NanoVSR runs at 2× or 4× only. It is a ×4 network built from two pixel-shuffle stages, and 2× folds a halving resample into the final convolution's weights, which works because the factor is an integer. A fractional scale cannot fold that way and would need a separate resample pass over the ×4 output, costing more than 2× rather than less. A size between two of the rows above belongs to the base size, not the upscale factor.
 
+## RTX 2080 Ti
+
+### Single GPU (offline)
+
+Single-GPU offline runs (`CUDA_VISIBLE_DEVICES=0`, `--duration 1 --exact-duration --fast-math`, 24 frames, `sm_75` Release build) fit the INT4 backbone directly in 11 GB VRAM and page the 16.7 GB INT8 Refiner via CUDA Unified Memory (`CudaWeightSet`).
+
+| Base | NanoVSR | Output | Backbone | Refiner | LightVAE decode | NanoVSR | Status |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| 288×480 | none | 288×480 | 1.71 s | 181.41 s | 0.46 s | — | passed |
+| 384×640 | 2× | 768×1280 | 2.73 s | 323.74 s | 0.54 s | 62.63 s (1st pass) | passed |
+| 416×704 | 2× | 832×1408 | OOM | — | — | — | backbone OOM (`shape=[32,2641,128]`) |
+| 480×800 | 2× | 960×1600 | OOM | — | — | — | backbone OOM (`shape=[1125,21760]`) |
+
+**384×640** with **NanoVSR 2×** (`768×1280`) is the maximum 32-aligned portrait size verified on a single 11 GB RTX 2080 Ti without offloading the backbone.
+
+### 4× RTX 2080 Ti (`--pipeline`)
+
+With 4× RTX 2080 Ti (`288×480` base + NanoVSR `2×` → `576×960`, 5 s / 120 frames at 24 fps, `--fast-math --pipeline --benchmark`):
+
+| Configuration | `pipeline_4gpu` warm | Total warm (incl. conditioning) | Throughput |
+| --- | ---: | ---: | ---: |
+| 4-GPU layer-sharded sequential baseline (`--no-pipeline`) | — | 25.56 s | 4.69 fps |
+| 4-GPU concurrent pipeline baseline | 8.28 s | 9.18 s | 13.07 fps |
+| + SM75 swizzled W8A8 GEMM, channels-last FP16 VAE, GPU NanoVSR handoff, overlapped `LatentUpscaler` | **6.52 s** | **7.42 s** | **16.17 fps** |
+
+In the latest `16.17 fps` run (`pipeline_4gpu` first pass `7.91 s`, warm `6.52 s`), warm stage times split into `0.62 s` text conditioning, `0.24 s` audio conditioning, `0.04 s` initial pixel encode, `5.59 s` backbone (`11` calls on GPU 0+1), `4.52 s` Refiner (`10` calls on GPU 2+3), `0.72 s` LightVAE decode, `0.25 s` feedback encode, and `0.31 s` NanoVSR (`10` calls on GPU 3).
+
 ### Speech synthesis
 
 MOSS-TTS-Nano-100M in ONNX, through onnxruntime's CUDA provider on the RTX 5090, synthesizes at about 4.5× real time: 2.24 s of audio in 0.50 s, 6.96 s in 1.58 s, 6.88 s in 1.50 s. The same graphs on the CPU provider run at 0.35–0.45×, so the avatar cannot be driven without the GPU provider — and the fallback is silent apart from one `libcufft.so.11` line, which is why `run-demo.sh` puts every `nvidia/*/lib` directory of the venv on `LD_LIBRARY_PATH`.

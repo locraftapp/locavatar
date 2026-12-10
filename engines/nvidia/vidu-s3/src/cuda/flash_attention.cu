@@ -1,9 +1,11 @@
 #include "cuda/flash_attention.h"
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
+#ifndef LOCAVATAR_NO_SM80_FLASH
 #include "flash.h"
 #include "launchers.h"
 #include <cutlass/bfloat16.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -81,6 +83,10 @@ __global__ void merge_bf16(const __nv_bfloat16* input, __nv_bfloat16* output, in
  output[index] = input[(int64_t(column / dim) * tokens + row) * dim + column % dim];
 }
 Tensor flash_attention_bf16_core(const Tensor&q,const Tensor&k,const Tensor&v) {
+#ifdef LOCAVATAR_NO_SM80_FLASH
+ (void)q; (void)k; (void)v;
+ throw std::runtime_error("flash-bf16 requires SM80 or newer");
+#else
  const int h=q.size(0),t=q.size(1),d=q.size(2);
  flash_scratch.ensure(h, t, d);
  Tensor& ob = flash_scratch.ob;
@@ -101,9 +107,14 @@ Tensor flash_attention_bf16_core(const Tensor&q,const Tensor&k,const Tensor&v) {
  Tensor& output = flash_scratch.output;
  merge_output<<<(output.numel()+255)/256,256>>>((const __nv_bfloat16*)ob.data(),(float*)output.data(),output.numel(),t,d,h);
  check(cudaGetLastError());return output;
+#endif
 }
 
 Tensor sage_attention_bf16_core(const Tensor& q, const Tensor& k, const Tensor& v) {
+#ifdef LOCAVATAR_NO_SM80_FLASH
+ (void)q; (void)k; (void)v;
+ throw std::runtime_error("sage-int8 requires SM80 or newer");
+#else
  const int h=q.size(0), t=q.size(1), d=q.size(2);
  if (d != 128) throw std::invalid_argument("SageAttention H3 path requires head_dim=128");
  flash_scratch.ensure(h, t, d);
@@ -144,6 +155,7 @@ Tensor sage_attention_bf16_core(const Tensor& q, const Tensor& k, const Tensor& 
      (float*)out.data(), out.numel(), t, d, h);
  check(cudaGetLastError());
  return out;
+#endif
 }
 }
 void set_attention_backend(const char* b) {
@@ -196,6 +208,10 @@ static int flash_split_count(int heads, int queries, int keys) {
 
 static Tensor rectangular_attention(const Tensor& q, const Tensor& k, const Tensor& v, DataType output_dtype,
                                     bool split_kv = false) {
+#ifdef LOCAVATAR_NO_SM80_FLASH
+ (void)q; (void)k; (void)v; (void)output_dtype; (void)split_kv;
+ throw std::runtime_error("flash-bf16 requires SM80 or newer");
+#else
  if(q.backend()!=Backend::CUDA || k.backend()!=Backend::CUDA || v.backend()!=Backend::CUDA ||
     q.dtype()!=DataType::BF16 || k.dtype()!=DataType::BF16 || v.dtype()!=DataType::BF16 ||
     q.ndim()!=3 || k.ndim()!=3 || k.shape()!=v.shape() || q.size(0)!=k.size(0) ||
@@ -242,6 +258,7 @@ static Tensor rectangular_attention(const Tensor& q, const Tensor& k, const Tens
   check(cudaGetLastError());
  }
  return out;
+#endif
 }
 Tensor flash_attention_rect_bf16(const Tensor& q,const Tensor& k,const Tensor& v) {
  return rectangular_attention(q,k,v,DataType::FP32);
@@ -260,6 +277,10 @@ Tensor sage_attention_heads_bf16(const Tensor&q,const Tensor&k,const Tensor&v) {
 }
 
 Tensor sage_attention_rect_bf16_output(const Tensor& q, const Tensor& k, const Tensor& v) {
+#ifdef LOCAVATAR_NO_SM80_FLASH
+ (void)q; (void)k; (void)v;
+ throw std::runtime_error("sage-int8 requires SM80 or newer");
+#else
  const int h = q.size(0), nq = q.size(1), nk = k.size(1), d = q.size(2);
  if (d != 128) throw std::invalid_argument("SageAttention rect path requires head_dim=128");
  const int padded_nk = ((nk + 127) / 128) * 128;
@@ -306,5 +327,6 @@ Tensor sage_attention_rect_bf16_output(const Tensor& q, const Tensor& k, const T
      q_sb, int64_t(h) * d, d, 1.f / std::sqrt(float(d)), dtype_bf16, nullptr, nullptr);
  check(cudaGetLastError());
  return out;
+#endif
 }
 }

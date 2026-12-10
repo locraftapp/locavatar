@@ -1,10 +1,14 @@
 #include "models/vidu_avatar.h"
+#ifdef LOCRAFT_VIDU_USE_ATEN
+#include "models/vidu_backbone_aten.h"
+#endif
 
 #include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <array>
 #include <map>
 #include <tuple>
 #include <stdexcept>
@@ -48,6 +52,30 @@ struct MatmulPlan {
 
 int blocks_for(int64_t count) { return (count + threads - 1) / threads; }
 
+// swizzled_grouped_dot uses ldmatrix + mma.m8n8k16, which only beats the m16n8k32 path
+// on Turing. Ampere and newer keep tiled_grouped_dot.
+bool prefers_swizzled_dot() {
+    static std::array<int, 16> cache{};
+    int device = 0;
+    check_cuda(cudaGetDevice(&device));
+    if (device < 0 || device >= int(cache.size())) return false;
+    if (cache[device] == 0) {
+        int major = 0, minor = 0;
+        check_cuda(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+        check_cuda(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device));
+        cache[device] = (major == 7 && minor >= 5) ? 1 : -1;
+    }
+    return cache[device] == 1;
+}
+
+__device__ __forceinline__ BF16 bf16_add(BF16 a, BF16 b) {
+#if __CUDA_ARCH__ >= 800
+    return __hadd(a, b);
+#else
+    return __float2bfloat16_rn(__bfloat162float(a) + __bfloat162float(b));
+#endif
+}
+
 __global__ void unpack(const uint8_t* packed, const __half* scale, BF16* weight, int64_t count) {
     const int64_t index = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index >= count) return;
@@ -55,6 +83,15 @@ __global__ void unpack(const uint8_t* packed, const __half* scale, BF16* weight,
     const float factor = __half2float(scale[index / (backbone_group / 2)]);
     weight[2 * index] = __float2bfloat16_rn((int((pair & 15) ^ 8) - 8) * factor);
     weight[2 * index + 1] = __float2bfloat16_rn((int((pair >> 4) ^ 8) - 8) * factor);
+}
+
+__global__ void unpack_fp16(const uint8_t* packed, const __half* scale, __half* weight, int64_t count) {
+    const int64_t index = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= count) return;
+    const unsigned pair = packed[index];
+    const float factor = __half2float(scale[index / (backbone_group / 2)]);
+    weight[2 * index] = __float2half_rn((int((pair & 15) ^ 8) - 8) * factor);
+    weight[2 * index + 1] = __float2half_rn((int((pair >> 4) ^ 8) - 8) * factor);
 }
 
 template<int Group, bool SwiGLU>
@@ -109,10 +146,196 @@ __global__ void pack_groups(const int8_t* weight, const float* scale, int8_t* pa
 
 __device__ void int8_mma(int (&dot)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                         uint32_t b0, uint32_t b1) {
+#if __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+r"(dot[0]), "+r"(dot[1]), "+r"(dot[2]), "+r"(dot[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 "
+                 "{%0,%1}, {%2}, {%3}, {%0,%1};"
+                 : "+r"(dot[0]), "+r"(dot[1]) : "r"(a0), "r"(b0));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 "
+                 "{%0,%1}, {%2}, {%3}, {%0,%1};"
+                 : "+r"(dot[0]), "+r"(dot[1]) : "r"(a2), "r"(b1));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 "
+                 "{%0,%1}, {%2}, {%3}, {%0,%1};"
+                 : "+r"(dot[2]), "+r"(dot[3]) : "r"(a1), "r"(b0));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 "
+                 "{%0,%1}, {%2}, {%3}, {%0,%1};"
+                 : "+r"(dot[2]), "+r"(dot[3]) : "r"(a3), "r"(b1));
+#endif
+}
+
+__device__ __forceinline__ void mma_m8n8k16(int& d0, int& d1, uint32_t a, uint32_t b) {
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 "
+                 "{%0,%1}, {%2}, {%3}, {%0,%1};"
+                 : "+r"(d0), "+r"(d1) : "r"(a), "r"(b));
+}
+
+__device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
+                                            const void* smem_ptr) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+}
+
+// Turing W8A8: 128x128 tile, ldmatrix fragments, 2-stage double-buffered SMEM and a
+// swizzled CTA order so the weight panel stays resident in L2 across row blocks.
+// Bit-identical to tiled_grouped_dot (same per-group accumulate order), 1.2-1.7x faster
+// on every shape with >= 256 rows. See docs/BENCHMARKS.md.
+template<int Group>
+__global__ __launch_bounds__(256, 1)
+void swizzled_grouped_dot(const int8_t* __restrict__ input, const float* __restrict__ input_scale,
+                          const int8_t* __restrict__ weight, const float* __restrict__ weight_scale,
+                          const BF16* __restrict__ bias, BF16* __restrict__ output,
+                          int rows, int columns, int width) {
+    constexpr int BM = 128, BN = 128, BK = 32;
+    constexpr int SKEW = 12;
+    constexpr int SUBS = Group / BK;
+
+    __shared__ __align__(16) uint32_t smem_a[2][BM][SKEW];
+    __shared__ __align__(16) uint32_t smem_b[2][BN][SKEW];
+    __shared__ float s_ascale[2][BM];
+    __shared__ float s_bscale[2][BN];
+
+    const int tid = threadIdx.x;
+    const int warp = tid / 32;
+    const int lane = tid % 32;
+    const int warp_m = warp / 2;
+    const int warp_n = warp % 2;
+    const int lane_r = lane / 4;
+    const int lane_k = lane % 4;
+
+    const int grid_n = gridDim.x;
+    const int grid_m = gridDim.y;
+    const int linear = blockIdx.y * grid_n + blockIdx.x;
+    constexpr int SW = 8;
+    const int panel_m = (grid_m < SW) ? grid_m : SW;
+    const int panel_size = panel_m * grid_n;
+    const int panel_id = linear / panel_size;
+    const int in_panel = linear % panel_size;
+    const int bm_rem = grid_m - panel_id * SW;
+    const int cur_pm = bm_rem < SW ? bm_rem : SW;
+    const int by = panel_id * SW + (in_panel % cur_pm);
+    const int bx = in_panel / cur_pm;
+
+    const int row_base = by * BM;
+    const int col_base = bx * BN;
+    const int groups = width / Group;
+    const int total_steps = groups * SUBS;
+
+    float acc[4][8][2]{};
+    int idot[4][8][2]{};
+
+    const int a_r = tid >> 1;
+    const int a_c = tid & 1;
+    const bool valid_a = (row_base + a_r) < rows;
+    const bool valid_b = (col_base + a_r) < columns;
+
+    const int ld_mat = lane >> 3;
+    const int ld_row = lane & 7;
+    const int a_ld_row = warp_m * 32 + ld_mat * 8 + ld_row;
+    const int b0_ld_row = warp_n * 64 + ld_mat * 8 + ld_row;
+    const int b1_ld_row = warp_n * 64 + 32 + ld_mat * 8 + ld_row;
+
+    {
+        *reinterpret_cast<uint4*>(smem_a[0][a_r] + a_c * 4) =
+            valid_a ? *reinterpret_cast<const uint4*>(input + int64_t(row_base + a_r) * Group + a_c * 16) : uint4{};
+        *reinterpret_cast<uint4*>(smem_b[0][a_r] + a_c * 4) =
+            valid_b ? *reinterpret_cast<const uint4*>(weight + int64_t(col_base + a_r) * Group + a_c * 16) : uint4{};
+    }
+    __syncthreads();
+
+    for (int step = 0; step < total_steps; ++step) {
+        const int cur = step & 1;
+        const int nxt = cur ^ 1;
+        const int sub = step % SUBS;
+
+        uint4 ra{}, rb{};
+        float r_sc = 0.f;
+        const bool has_next = (step + 1) < total_steps;
+        const int next_sub = (step + 1) % SUBS;
+        if (has_next) {
+            const int ng = (step + 1) / SUBS;
+            const int nk = next_sub * BK;
+            const int8_t* a_grp = input + int64_t(ng) * rows * Group + nk;
+            const int8_t* b_grp = weight + int64_t(ng) * columns * Group + nk;
+            if (valid_a) ra = *reinterpret_cast<const uint4*>(a_grp + int64_t(row_base + a_r) * Group + a_c * 16);
+            if (valid_b) rb = *reinterpret_cast<const uint4*>(b_grp + int64_t(col_base + a_r) * Group + a_c * 16);
+            if (next_sub == SUBS - 1) {
+                if (tid < BM) {
+                    const int r = row_base + tid;
+                    r_sc = r < rows ? input_scale[int64_t(ng) * rows + r] : 0.f;
+                } else {
+                    const int c = col_base + (tid - BM);
+                    r_sc = c < columns ? weight_scale[int64_t(ng) * columns + c] : 0.f;
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            uint32_t a[4], b[8];
+            ldmatrix_x4(a[0], a[1], a[2], a[3], smem_a[cur][a_ld_row] + ks * 4);
+            ldmatrix_x4(b[0], b[1], b[2], b[3], smem_b[cur][b0_ld_row] + ks * 4);
+            ldmatrix_x4(b[4], b[5], b[6], b[7], smem_b[cur][b1_ld_row] + ks * 4);
+            #pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                #pragma unroll
+                for (int n = 0; n < 8; ++n) {
+                    mma_m8n8k16(idot[m][n][0], idot[m][n][1], a[m], b[n]);
+                }
+            }
+        }
+
+        if (sub == SUBS - 1) {
+            float a_sc[4];
+            #pragma unroll
+            for (int m = 0; m < 4; ++m) a_sc[m] = s_ascale[cur][warp_m * 32 + m * 8 + lane_r];
+            #pragma unroll
+            for (int n = 0; n < 8; ++n) {
+                const int col0 = warp_n * 64 + n * 8 + lane_k * 2;
+                const float bs0 = s_bscale[cur][col0];
+                const float bs1 = s_bscale[cur][col0 + 1];
+                #pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    acc[m][n][0] = fmaf(float(idot[m][n][0]), a_sc[m] * bs0, acc[m][n][0]);
+                    acc[m][n][1] = fmaf(float(idot[m][n][1]), a_sc[m] * bs1, acc[m][n][1]);
+                    idot[m][n][0] = 0;
+                    idot[m][n][1] = 0;
+                }
+            }
+        }
+
+        if (has_next) {
+            *reinterpret_cast<uint4*>(smem_a[nxt][a_r] + a_c * 4) = ra;
+            *reinterpret_cast<uint4*>(smem_b[nxt][a_r] + a_c * 4) = rb;
+            if (next_sub == SUBS - 1) {
+                if (tid < BM) s_ascale[nxt][tid] = r_sc;
+                else s_bscale[nxt][tid - BM] = r_sc;
+            }
+            __syncthreads();
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const int r = row_base + warp_m * 32 + m * 8 + lane_r;
+        if (r >= rows) continue;
+        #pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            const int c0 = col_base + warp_n * 64 + n * 8 + lane_k * 2;
+            if (c0 < columns) {
+                auto v0 = __float2bfloat16_rn(acc[m][n][0]);
+                output[int64_t(r) * columns + c0] = bias ? bf16_add(v0, bias[c0]) : v0;
+            }
+            if (c0 + 1 < columns) {
+                auto v1 = __float2bfloat16_rn(acc[m][n][1]);
+                output[int64_t(r) * columns + c0 + 1] = bias ? bf16_add(v1, bias[c0 + 1]) : v1;
+            }
+        }
+    }
 }
 
 template<int Group>
@@ -159,7 +382,7 @@ __global__ void grouped_dot(const int8_t* input, const float* input_scale, const
         const int col = column + index % 2;
         if (row < rows && col < columns) {
             const auto rounded = __float2bfloat16_rn(results[index]);
-            output[int64_t(row) * columns + col] = bias ? __hadd(rounded, bias[col]) : rounded;
+            output[int64_t(row) * columns + col] = bias ? bf16_add(rounded, bias[col]) : rounded;
         }
     }
 }
@@ -240,7 +463,7 @@ __global__ void tiled_grouped_dot(const int8_t* input, const float* input_scale,
                 const int col = column_base + warp_column + sub * 8 + pack * 2 + cell % 2;
                 if (row < rows && col < columns) {
                     const auto rounded = __float2bfloat16_rn(result[tile][sub][cell]);
-                    output[int64_t(row) * columns + col] = bias ? __hadd(rounded, bias[col]) : rounded;
+                    output[int64_t(row) * columns + col] = bias ? bf16_add(rounded, bias[col]) : rounded;
                 }
             }
         }
@@ -319,6 +542,12 @@ CachedBf16Plan& bf16_plan(cublasLtHandle_t handle, int rows, int columns, int wi
 }
 
 Tensor kernels::bf16_linear(const Tensor& input, const Tensor& weight, const Tensor& bias) {
+    int dev = 0, major = 0;
+    check_cuda(cudaGetDevice(&dev));
+    check_cuda(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+#ifdef LOCRAFT_VIDU_USE_ATEN
+    if (major < 8) return backbone_aten::linear(input, weight, bias);
+#endif
     const int rows = input.size(0), columns = weight.size(0), width = input.size(1);
     Tensor output({rows, columns}, DataType::BF16, Backend::CUDA);
     static thread_local BlasHandle handle;
@@ -339,7 +568,19 @@ void unpack_int4(const void* packed, const void* scale, void* output, int64_t co
     check_cuda(cudaGetLastError());
 }
 
+void unpack_int4_fp16(const void* packed, const void* scale, void* output, int64_t count, cudaStream_t stream) {
+    unpack_fp16<<<blocks_for(count), threads, 0, stream>>>(static_cast<const uint8_t*>(packed),
+        static_cast<const __half*>(scale), static_cast<__half*>(output), count);
+    check_cuda(cudaGetLastError());
+}
+
 Tensor w4a16(const Tensor& input, const Tensor& weight, const Tensor& scale, const Tensor& bias) {
+#ifdef LOCRAFT_VIDU_USE_ATEN
+    int dev = 0, major = 8;
+    check_cuda(cudaGetDevice(&dev));
+    check_cuda(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+    if (major < 8) return backbone_aten::linear(input, weight, bias, scale);
+#endif
     Tensor unpacked({weight.size(0), input.size(1)}, DataType::BF16, Backend::CUDA);
     unpack_int4(weight.data(), scale.data(), unpacked.data(), weight.numel(), nullptr);
     return kernels::bf16_linear(input, unpacked, bias);
@@ -956,6 +1197,12 @@ Tensor w8a8_group(const Tensor& input, const Tensor& weight, const Tensor& scale
     const auto* weight_scale = static_cast<const float*>(scale.data());
     const auto* offset = static_cast<const BF16*>(bias.data());
     auto* destination = static_cast<BF16*>(output.data());
+    if (prefers_swizzled_dot() && rows >= 256 && columns >= 128) {
+        swizzled_grouped_dot<Group><<<dim3((columns + 127) / 128, (rows + 127) / 128), threads>>>(
+            activation, activation_scale, quantized_weight, weight_scale, offset, destination, rows, columns, width);
+        check_cuda(cudaGetLastError());
+        return output;
+    }
     const bool wide_tiles = (rows >= 512 && rows <= 576) || rows == 2880 || rows == 3840;
     if (wide_tiles && columns >= 128) {
         tiled_grouped_dot<Group, 3><<<dim3((columns + 63) / 64, (rows + 191) / 192), threads>>>(
@@ -1007,6 +1254,24 @@ Tensor add_bilinear_2x(const Tensor& input, const Tensor& skip) {
     return output;
 }
 
+template <typename T>
+__device__ __forceinline__ float vae_to_float(T v) {
+    if constexpr (std::is_same_v<T, __half>) return __half2float(v);
+    else return __bfloat162float(v);
+}
+
+template <typename T>
+__device__ __forceinline__ T vae_from_float(float v) {
+    if constexpr (std::is_same_v<T, __half>) return __float2half_rn(v);
+    else return __float2bfloat16_rn(v);
+}
+
+template <typename T>
+__device__ __forceinline__ T vae_add(T a, T b) {
+    if constexpr (std::is_same_v<T, __half>) return __hadd(a, b);
+    else return bf16_add(a, b);
+}
+
 __global__ void vae_rms_norm_kernel(const BF16* __restrict__ input, const BF16* __restrict__ gamma,
                                     BF16* __restrict__ output, int outer, int channels, int spatial, bool apply_silu) {
     const int s = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1036,20 +1301,21 @@ void vae_rms_norm_bf16(const void* input, const void* gamma, void* output,
     check_cuda(cudaGetLastError());
 }
 
-__global__ void vae_rms_norm_cl_kernel(const BF16* __restrict__ input, const BF16* __restrict__ gamma,
-                                       BF16* __restrict__ output, int64_t pixels, int channels, bool apply_silu) {
-    // Channels-last [pixels, channels] BF16; 1 warp per pixel, 8 warps per block.
+template <typename T>
+__global__ void vae_rms_norm_cl_kernel(const T* __restrict__ input, const T* __restrict__ gamma,
+                                       T* __restrict__ output, int64_t pixels, int channels, bool apply_silu) {
+    // Channels-last [pixels, channels]; 1 warp per pixel, 8 warps per block.
     const int64_t p = int64_t(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (p >= pixels) return;
     const int lane = threadIdx.x & 31;
-    const BF16* src = input + p * channels;
-    BF16* dst = output + p * channels;
+    const T* src = input + p * channels;
+    T* dst = output + p * channels;
     if (channels <= 512) {
         float vals[16];
         float sum = 0.f;
         int n = 0;
         for (int c = lane; c < channels; c += 32, ++n) {
-            const float v = __bfloat162float(src[c]);
+            const float v = vae_to_float(src[c]);
             vals[n] = v;
             sum += v * v;
         }
@@ -1057,39 +1323,49 @@ __global__ void vae_rms_norm_cl_kernel(const BF16* __restrict__ input, const BF1
         const float inv = sqrtf(float(channels)) / fmaxf(sqrtf(sum), 1e-12f);
         n = 0;
         for (int c = lane; c < channels; c += 32, ++n) {
-            float v = vals[n] * inv * __bfloat162float(gamma[c]);
+            float v = vals[n] * inv * vae_to_float(gamma[c]);
             if (apply_silu) v = __fdividef(v, 1.f + __expf(-v));
-            dst[c] = __float2bfloat16_rn(v);
+            dst[c] = vae_from_float<T>(v);
         }
         return;
     }
     float sum = 0.f;
     for (int c = lane; c < channels; c += 32) {
-        const float v = __bfloat162float(src[c]);
+        const float v = vae_to_float(src[c]);
         sum += v * v;
     }
     for (int off = 16; off; off >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, off);
     const float inv = sqrtf(float(channels)) / fmaxf(sqrtf(sum), 1e-12f);
     for (int c = lane; c < channels; c += 32) {
-        float v = __bfloat162float(src[c]) * inv * __bfloat162float(gamma[c]);
+        float v = vae_to_float(src[c]) * inv * vae_to_float(gamma[c]);
         if (apply_silu) v = __fdividef(v, 1.f + __expf(-v));
-        dst[c] = __float2bfloat16_rn(v);
+        dst[c] = vae_from_float<T>(v);
     }
+}
+
+void vae_rms_norm_f16_cl(const void* input, const void* gamma, void* output,
+                         int64_t pixels, int channels, bool apply_silu, void* stream) {
+    const int warps_per_block = threads / 32;
+    const int64_t blocks = (pixels + warps_per_block - 1) / warps_per_block;
+    vae_rms_norm_cl_kernel<__half><<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __half*>(input), static_cast<const __half*>(gamma),
+        static_cast<__half*>(output), pixels, channels, apply_silu);
+    check_cuda(cudaGetLastError());
 }
 
 void vae_rms_norm_bf16_cl(const void* input, const void* gamma, void* output,
                           int64_t pixels, int channels, bool apply_silu, void* stream) {
     const int warps_per_block = threads / 32;
     const int64_t blocks = (pixels + warps_per_block - 1) / warps_per_block;
-    vae_rms_norm_cl_kernel<<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+    vae_rms_norm_cl_kernel<BF16><<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const BF16*>(input), static_cast<const BF16*>(gamma),
         static_cast<BF16*>(output), pixels, channels, apply_silu);
     check_cuda(cudaGetLastError());
 }
 
-__global__ void vae_temporal_unpack_cl_kernel(const BF16* __restrict__ input, BF16* __restrict__ output,
+template <typename T>
+__global__ void vae_temporal_unpack_cl_kernel(const T* __restrict__ input, T* __restrict__ output,
                                               int frames, int plane, int depth) {
-    // input: [frames, plane, 2, depth], output: [frames, 2, plane, depth]
     const int64_t total = int64_t(frames) * 2 * plane * depth;
     const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total) return;
@@ -1102,16 +1378,26 @@ __global__ void vae_temporal_unpack_cl_kernel(const BF16* __restrict__ input, BF
     output[idx] = input[(int64_t(f) * plane + p) * (2 * depth) + tr * depth + d];
 }
 
+void vae_temporal_unpack_f16_cl(const void* input, void* output, int frames, int height, int width,
+                                int depth, void* stream) {
+    const int plane = height * width;
+    const int64_t total = int64_t(frames) * 2 * plane * depth;
+    vae_temporal_unpack_cl_kernel<__half><<<blocks_for(total), threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __half*>(input), static_cast<__half*>(output), frames, plane, depth);
+    check_cuda(cudaGetLastError());
+}
+
 void vae_temporal_unpack_bf16_cl(const void* input, void* output, int frames, int height, int width,
                                  int depth, void* stream) {
     const int plane = height * width;
     const int64_t total = int64_t(frames) * 2 * plane * depth;
-    vae_temporal_unpack_cl_kernel<<<blocks_for(total), threads, 0, static_cast<cudaStream_t>(stream)>>>(
+    vae_temporal_unpack_cl_kernel<BF16><<<blocks_for(total), threads, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const BF16*>(input), static_cast<BF16*>(output), frames, plane, depth);
     check_cuda(cudaGetLastError());
 }
 
-__global__ void vae_add_upsample_shortcut_cl_kernel(const BF16* __restrict__ input, BF16* __restrict__ dst,
+template <typename T>
+__global__ void vae_add_upsample_shortcut_cl_kernel(const T* __restrict__ input, T* __restrict__ dst,
                                                     int in_c, int out_c, int out_frames, int skip_frames,
                                                     int temporal, int in_h, int in_w, int repeat_factor) {
     const int out_h = in_h * 2, out_w = in_w * 2;
@@ -1132,7 +1418,18 @@ __global__ void vae_add_upsample_shortcut_cl_kernel(const BF16* __restrict__ inp
     const int c_rep = ((d * temporal + tr) * 2 + hy) * 2 + wx;
     const int ic = c_rep / repeat_factor;
     const int64_t src_idx = ((int64_t(it) * in_h + iy) * in_w + ix) * in_c + ic;
-    dst[idx] = __hadd(dst[idx], input[src_idx]);
+    dst[idx] = vae_add(dst[idx], input[src_idx]);
+}
+
+void vae_add_upsample_shortcut_f16_cl(const void* input, void* dst, int in_channels, int out_channels,
+                                      int out_frames, int skip_frames, int temporal,
+                                      int in_h, int in_w, void* stream) {
+    const int repeat_factor = (out_channels * temporal * 4) / in_channels;
+    const int64_t total = int64_t(out_frames) * (in_h * 2) * (in_w * 2) * out_channels;
+    vae_add_upsample_shortcut_cl_kernel<__half><<<blocks_for(total), threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __half*>(input), static_cast<__half*>(dst),
+        in_channels, out_channels, out_frames, skip_frames, temporal, in_h, in_w, repeat_factor);
+    check_cuda(cudaGetLastError());
 }
 
 void vae_add_upsample_shortcut_bf16_cl(const void* input, void* dst, int in_channels, int out_channels,
@@ -1141,15 +1438,15 @@ void vae_add_upsample_shortcut_bf16_cl(const void* input, void* dst, int in_chan
     (void)in_frames;
     const int repeat_factor = (out_channels * temporal * 4) / in_channels;
     const int64_t total = int64_t(out_frames) * (in_h * 2) * (in_w * 2) * out_channels;
-    vae_add_upsample_shortcut_cl_kernel<<<blocks_for(total), threads, 0, static_cast<cudaStream_t>(stream)>>>(
+    vae_add_upsample_shortcut_cl_kernel<BF16><<<blocks_for(total), threads, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const BF16*>(input), static_cast<BF16*>(dst),
         in_channels, out_channels, out_frames, skip_frames, temporal, in_h, in_w, repeat_factor);
     check_cuda(cudaGetLastError());
 }
 
-__global__ void vae_decode_finalize_cl_kernel(const BF16* __restrict__ input, float* __restrict__ output,
+template <typename T>
+__global__ void vae_decode_finalize_cl_kernel(const T* __restrict__ input, float* __restrict__ output,
                                               int frames, int in_h, int in_w) {
-    // input: NDHWC [frames, in_h, in_w, 12], output: NCHW [frames, 3, in_h*2, in_w*2] FP32 clamped [-1,1]
     const int out_h = in_h * 2, out_w = in_w * 2;
     const int64_t plane_out = int64_t(out_h) * out_w;
     const int64_t total_px = int64_t(frames) * plane_out;
@@ -1160,19 +1457,27 @@ __global__ void vae_decode_finalize_cl_kernel(const BF16* __restrict__ input, fl
     const int oy = p / out_w, ox = p % out_w;
     const int iy = oy >> 1, hy = oy & 1;
     const int ix = ox >> 1, wx = ox & 1;
-    const BF16* src = input + ((int64_t(f) * in_h + iy) * in_w + ix) * 12;
+    const T* src = input + ((int64_t(f) * in_h + iy) * in_w + ix) * 12;
     float* dst_frame = output + int64_t(f) * 3 * plane_out + p;
     #pragma unroll
     for (int c = 0; c < 3; ++c) {
-        const float v = __bfloat162float(src[c * 4 + wx * 2 + hy]);
+        const float v = vae_to_float(src[c * 4 + wx * 2 + hy]);
         dst_frame[c * plane_out] = fminf(1.f, fmaxf(-1.f, v));
     }
+}
+
+void vae_decode_finalize_f16_cl_to_fp32_nchw(const void* input, float* output, int frames, int in_h, int in_w,
+                                             void* stream) {
+    const int64_t total_px = int64_t(frames) * (in_h * 2) * (in_w * 2);
+    vae_decode_finalize_cl_kernel<__half><<<blocks_for(total_px), threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __half*>(input), output, frames, in_h, in_w);
+    check_cuda(cudaGetLastError());
 }
 
 void vae_decode_finalize_bf16_cl_to_fp32_nchw(const void* input, float* output, int frames, int in_h, int in_w,
                                               void* stream) {
     const int64_t total_px = int64_t(frames) * (in_h * 2) * (in_w * 2);
-    vae_decode_finalize_cl_kernel<<<blocks_for(total_px), threads, 0, static_cast<cudaStream_t>(stream)>>>(
+    vae_decode_finalize_cl_kernel<BF16><<<blocks_for(total_px), threads, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const BF16*>(input), output, frames, in_h, in_w);
     check_cuda(cudaGetLastError());
 }
