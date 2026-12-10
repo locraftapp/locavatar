@@ -241,3 +241,11 @@ Key real-time engineering problems solved in `locavatar`:
 This product is based on Vidu S3.
 
 LocAvatar is distributed under the [Vidu S3 Community Model License Agreement](LICENSE), which includes the Acceptable Use Policy. See the [third-party notices](THIRD_PARTY_NOTICES.md) and [NOTICE](NOTICE) for the terms and attributions that apply to the bundled code and the model components.
+
+---
+
+## Community
+
+<p>
+  <img src="assets/demo/locavatar%E4%BA%A4%E6%B5%81%E7%BE%A4.png" width="200" alt="Scan to join the LocAvatar WeChat community group" />
+</p>

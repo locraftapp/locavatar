@@ -241,3 +241,11 @@ flowchart LR
 This product is based on Vidu S3.
 
 LocAvatar 按 [Vidu S3 Community Model License Agreement](LICENSE) 发布，其中包含可接受使用政策。仓库内第三方代码和模型组件的适用条款及署名见[第三方声明](THIRD_PARTY_NOTICES.md)和 [NOTICE](NOTICE)。
+
+---
+
+## 社区交流
+
+<p>
+  <img src="assets/demo/locavatar%E4%BA%A4%E6%B5%81%E7%BE%A4.png" width="200" alt="扫码加入 LocAvatar 交流群" />
+</p>
