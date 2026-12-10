@@ -78,6 +78,14 @@ xychart-beta
 | BF16 projection cache + fused kernels + channels-last VAE | **4.92 s** | **24.39 fps** |
 | + `--sage-attention all` | **4.87 s** | **24.66 fps** |
 
+### RTX 2080 Ti (`sm_75`, `multigpu` branch)
+
+| Setup | Base → Output | Clip | Warm / Stage Time | Throughput |
+| --- | --- | --- | --- | ---: |
+| **4× RTX 2080 Ti (`--pipeline`)** | `288×480` → `576×960` (2×) | 5 s (120 f) | `pipeline_4gpu` **6.52 s** / total **7.42 s** | **16.17 fps** |
+| **4× RTX 2080 Ti (`--no-pipeline`)** | `288×480` → `576×960` (2×) | 5 s (120 f) | total 25.56 s | 4.69 fps |
+| **1× RTX 2080 Ti (offline max)** | `384×640` → `768×1280` (2×) | 1 s (24 f) | Backbone 2.73 s / Refiner 323.74 s | offline |
+
 ### Speech Pipeline (RTX 5090)
 
 - **ASR (`SenseVoice-Small-INT8`, ONNX CPU 4 threads)**: **71.4 ms** for 4.8 s audio (~67× real time, bilingual `zh`/`en`).
@@ -89,13 +97,13 @@ xychart-beta
 
 | Platform | Backend | Status |
 | --- | --- | --- |
-| **Linux** | NVIDIA CUDA (`sm_89` / `sm_120`) | **Supported** (CLI & Web Demo) |
+| **Linux** | NVIDIA CUDA (`sm_75` / `sm_89` / `sm_120`) | **Supported** (CLI, Web Demo, & Multi-GPU) |
 | **Windows** | NVIDIA CUDA / AMD | *Coming Soon* |
 | **macOS** | Apple Silicon (MLX) | *Coming Soon* |
 
 ### TODO
 
-- [ ] Multi-GPU support
+- [x] Multi-GPU support (`--pipeline` 4-GPU concurrent mode + `2/3/4/8`-GPU layer sharding; verified on 4× RTX 2080 Ti, code-ready for 3090/4090/5090 pending verification)
 - [ ] Windows desktop app
 - [ ] macOS desktop app
 
@@ -164,6 +172,28 @@ export OMP_NUM_THREADS=12 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 ```
 
 > On RTX 4090 (`sm_89`), replace `--cache-backbone-mxfp8 --cache-refiner-mxfp8` with `--cache-backbone-bf16` and use `--avatar-size 288 480`.
+
+#### Multi-GPU & Single RTX 2080 Ti (`sm_75`, `multigpu` branch)
+
+- **4× RTX 2080 Ti (`--pipeline`, 4-GPU concurrent)**: auto-enabled on `>= 4` GPUs with `< 20 GiB` VRAM (GPUs `0,1` Backbone, `2,3` Refiner + VAE/NanoVSR); on 4× 3090/4090/5090 (`>= 24 GB`), pass `--pipeline` explicitly:
+  ```bash
+  "$build/bin/vidu_generate" --model-root "$models" --avatar-size 288 480 \
+    --image assets/demo/avatar_example_image.png --audio assets/demo/avatar_example_audio.wav \
+    --prompt-file assets/demo/avatar_example_prompt.json --duration 5 --exact-duration \
+    --fast-math --pipeline --seed 42 --benchmark \
+    --nanovsr "$models/upscale_models/nanovsr_644k_x4.safetensors" --upscale 2 --output output.mp4
+  ```
+- **2, 3, 4, or 8 GPUs (layer-sharded sequential)**: pass `--no-pipeline` and set `LOCAVATAR_BACKBONE_DEVICES` / `LOCAVATAR_REFINER_DEVICES` (e.g. `0,1` or `0..7`; required on `>= 24 GB` cards which otherwise default to GPU `0`). On 8-GPU hosts, `--pipeline` uses GPUs `0..3` only (launch a second process with `CUDA_VISIBLE_DEVICES=4,5,6,7` for data parallelism).
+- **Single RTX 2080 Ti (11 GB, offline)**: supports up to **`384×640` + 2× NanoVSR (`768×1280`)** via automatic Unified Memory (`CudaWeightSet`) for the 16.7 GB INT8 Refiner:
+  ```bash
+  CUDA_VISIBLE_DEVICES=0 "$build/bin/vidu_generate" --model-root "$models" --avatar-size 384 640 \
+    --image assets/demo/avatar_example_image.png --audio assets/demo/avatar_example_audio.wav \
+    --prompt-file assets/demo/avatar_example_prompt.json --duration 1 --exact-duration \
+    --fast-math --no-pipeline --seed 42 \
+    --nanovsr "$models/upscale_models/nanovsr_644k_x4.safetensors" --upscale 2 --output output-1gpu.mp4
+  ```
+
+See [docs/LINUX_NVIDIA.md](docs/LINUX_NVIDIA.md#multi-gpu-configuration-multigpu-branch) for the full multi-GPU matrix.
 
 ---
 
