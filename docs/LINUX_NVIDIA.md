@@ -4,6 +4,7 @@ Install CMake 3.25+, a CUDA-supported C++20 compiler, Rust with Cargo, OpenSSL d
 
 | GPU | `CMAKE_CUDA_ARCHITECTURES` | Toolchain |
 | --- | --- | --- |
+| RTX 2080 Ti | `75` | Single-GPU offline (11 GB VRAM) or 4-GPU pipeline; verified with CUDA Toolkit 12.1 and LibTorch `cu126`/cuDNN 9 |
 | RTX 4090 | `89` | Verified with CUDA Toolkit 12.1, PyTorch 2.8.0 `cu126` C++ libraries, cuDNN 8 for native convolution, and driver 560.35.03 |
 | RTX 5090 | `120` | Use a driver supporting RTX 5090, CUDA Toolkit 12.8+, CUDA 12.8+ LibTorch with `sm_120` kernels, and matching cuDNN 9 |
 
@@ -75,6 +76,21 @@ ffmpeg -v error -i "$work/avatar-288-x2.mp4" -f null -
 ```
 
 Expect 576×960 at 24 fps, 120 frames, and 5.000 seconds of audio and video. The JSON beside the MP4 contains per-model load and inference timings. Use a fresh output path for each run. Omit `--nanovsr` and `--upscale` for base output. Pass `--upscale 4` with the same weights for native 4× output. `--inference-only` writes timing JSON and skips MP4 production.
+
+### Single RTX 2080 Ti (11 GB, offline)
+
+When built with `-DCMAKE_CUDA_ARCHITECTURES=75`, a single 11 GB RTX 2080 Ti can run offline (non-realtime) generation up to **384×640** base resolution, and attach **NanoVSR 2×** to emit **768×1280** (`416×704` and `480×800` OOM in the INT4 backbone activations on 11 GB VRAM). The 16.7 GB INT8 Refiner automatically uses CUDA Unified Memory (`CudaWeightSet`) on `< 20 GB` GPUs so weights page from host RAM without OOM, while the INT4 backbone fits directly in VRAM.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 "$build/bin/vidu_generate" --model-root "$models" \
+  --image assets/demo/avatar_example_image.png --audio assets/demo/avatar_example_audio.wav \
+  --prompt-file assets/demo/avatar_example_prompt.json --duration 1 --exact-duration \
+  --fast-math --no-pipeline --avatar-size 384 640 --seed 42 \
+  --nanovsr "$models/upscale_models/nanovsr_644k_x4.safetensors" --upscale 2 \
+  --output "$work/avatar-1gpu-384-x2.mp4"
+```
+
+Use `--no-pipeline` (or `CUDA_VISIBLE_DEVICES=0`, which disables the 4-GPU pipeline automatically) and `--fast-math` on `sm_75`. Expect ~5.4 minutes per 1-second clip (24 frames) for the Refiner unified-memory pass at `384×640`, plus first-pass cuDNN convolution search on NanoVSR.
 
 ## Voice demo
 

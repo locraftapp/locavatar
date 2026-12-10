@@ -508,7 +508,18 @@ Refinement open_refinement(const Options& args, const vidu::AvatarMiniBundle& bu
 Tensor refine(const Options& args, const vidu::AvatarMiniBundle& bundle, const Anchors& anchors,
               const std::vector<Tensor>& low, const Tensor& audio, Timing& timing,
               const Refinement* resident = nullptr, const std::function<void(const Tensor&)>& emit = {}) {
+    std::optional<h3::CudaWeightSet> managed_refiner;
+    if (!resident) {
+        size_t free_mem = 0, total_mem = 0;
+        cudaSetDevice(0);
+        if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess && total_mem < (size_t{20} << 30)) {
+            int managed = 0;
+            if (cudaDeviceGetAttribute(&managed, cudaDevAttrConcurrentManagedAccess, 0) == cudaSuccess && managed)
+                managed_refiner.emplace();
+        }
+    }
     auto loaded = resident ? std::optional<Refinement>{} : open_refinement(args, bundle, timing);
+    if (managed_refiner) managed_refiner->finish_allocation();
     const auto& [encoder, decoder, model] = resident ? *resident : *loaded;
     const auto first = at::cat({low[0], low[1]}, 2);
     const int height = args.height / 32, width = args.width / 32;
