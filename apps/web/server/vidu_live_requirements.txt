@@ -1,7 +1,6 @@
 aiohttp>=3.10,<4
 aiortc>=1.14,<2
 numpy>=1.24,<3
-vosk==0.3.45
 # MOSS-TTS-Nano runs through onnxruntime's CUDA provider; the CPU build is ~0.35x
 # real time, which is too slow to drive the avatar. sentencepiece tokenizes the text and
 # PyYAML reads the model folder's model.yaml.

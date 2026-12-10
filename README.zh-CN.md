@@ -8,7 +8,7 @@
 [![Windows](https://img.shields.io/badge/Windows-Coming%20Soon-lightgrey.svg)](docs/ARCHITECTURE.md)
 [![macOS](https://img.shields.io/badge/macOS-Coming%20Soon-lightgrey.svg)](docs/ARCHITECTURE.md)
 [![Models](https://img.shields.io/badge/HuggingFace-vidu--s3--avatar--mini--int4-yellow.svg)](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)
-[![License](https://img.shields.io/badge/License-Vidu%20S3%20Community-green.svg)](assets/demo/LICENSE)
+[![License](https://img.shields.io/badge/License-Vidu%20S3%20Community-green.svg)](LICENSE)
 
 [English](README.md) | **简体中文**
 
@@ -106,8 +106,10 @@ xychart-beta
 
 从 Hugging Face（[`locraftapp/vidu-s3-avatar-mini-int4`](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)）下载统一模型包，内含 Vidu S3 Avatar Mini 主模型与 `tts/`、`asr/`、`vad/` 目录：
 
+请先在模型页申请访问权限，再通过 `hf auth login` 登录后下载。
+
 ```bash
-hf download locraftapp/vidu-s3-avatar-mini-int4 --local-dir /path/to/models/avatar-mini-int4
+hf download locraftapp/vidu-s3-avatar-mini-int4 --local-dir models/avatar-mini-int4
 ```
 
 ---
@@ -124,8 +126,8 @@ hf download locraftapp/vidu-s3-avatar-mini-int4 --local-dir /path/to/models/avat
 ```bash
 cuda_arch=120 # RTX 4090 请改为 89
 cuda_root=/usr/local/cuda-12.8
-build=/path/to/build-sm$cuda_arch
-models=/path/to/models/avatar-mini-int4
+build="$PWD/build-sm$cuda_arch"
+models="$PWD/models/avatar-mini-int4"
 
 python3 -m venv .venv
 .venv/bin/python -m pip install 'torch==2.8.0' --index-url https://download.pytorch.org/whl/cu128
@@ -184,8 +186,6 @@ export OMP_NUM_THREADS=12 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 ```bash
 ENGINE="$build/bin/vidu_generate" MODELS="$models" VENV="$PWD/.venv" \
-  ASR="$models/asr/sensevoice-small-int8" MOSS="$models/tts/moss-tts-nano-onnx" \
-  VAD="$models/vad/silero_vad.onnx" WORK="$PWD/runs/web" \
   apps/web/run-demo.sh --host 0.0.0.0 --port 8894
 ```
 
@@ -240,4 +240,6 @@ flowchart LR
 
 ## 开源协议
 
-本项目及 Vidu S3 Avatar Mini 相关组件遵循 **Vidu S3 Community Model License Agreement**，完整协议与第三方模型声明请参阅 [assets/demo/LICENSE](assets/demo/LICENSE) 与 [assets/demo/THIRD_PARTY_NOTICES.md](assets/demo/THIRD_PARTY_NOTICES.md)。
+This product is based on Vidu S3.
+
+LocAvatar 按 [Vidu S3 Community Model License Agreement](LICENSE) 发布，其中包含可接受使用政策。仓库内第三方代码和模型组件的适用条款及署名见[第三方声明](THIRD_PARTY_NOTICES.md)和 [NOTICE](NOTICE)。

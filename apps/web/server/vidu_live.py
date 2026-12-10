@@ -893,8 +893,6 @@ class Service:
 
     def load_vad(self):
         path = self.config.vad
-        if not path.is_file() and self.config.speech is not None:
-            path = self.config.speech / "silero_vad.onnx"
         if not path.is_file():
             LOG.warning("%s not found; using the energy threshold for speech detection", path)
             return None
@@ -1299,7 +1297,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for argument in ("engine", "models", "image", "work"):
         parser.add_argument(f"--{argument}", type=lambda value: Path(value).resolve(), required=True)
-    for argument in ("speech", "moss", "asr", "vad"):
+    for argument in ("moss", "asr", "vad"):
         parser.add_argument(f"--{argument}", type=lambda value: Path(value).resolve(), default=None)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8894)

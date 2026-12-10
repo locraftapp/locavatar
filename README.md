@@ -8,7 +8,7 @@
 [![Windows](https://img.shields.io/badge/Windows-Coming%20Soon-lightgrey.svg)](docs/ARCHITECTURE.md)
 [![macOS](https://img.shields.io/badge/macOS-Coming%20Soon-lightgrey.svg)](docs/ARCHITECTURE.md)
 [![Models](https://img.shields.io/badge/HuggingFace-vidu--s3--avatar--mini--int4-yellow.svg)](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)
-[![License](https://img.shields.io/badge/License-Vidu%20S3%20Community-green.svg)](assets/demo/LICENSE)
+[![License](https://img.shields.io/badge/License-Vidu%20S3%20Community-green.svg)](LICENSE)
 
 **English** | [简体中文](README.zh-CN.md)
 
@@ -106,8 +106,10 @@ xychart-beta
 
 Download the unified model bundle from Hugging Face ([`locraftapp/vidu-s3-avatar-mini-int4`](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)), which includes Vidu S3 Avatar Mini (`diffusion_models`, `vae`, `text_encoders`, `audio_encoders`, `upscale_models`) as well as `tts/`, `asr/`, and `vad/`:
 
+Request access on the model page and sign in with `hf auth login` before downloading.
+
 ```bash
-hf download locraftapp/vidu-s3-avatar-mini-int4 --local-dir /path/to/models/avatar-mini-int4
+hf download locraftapp/vidu-s3-avatar-mini-int4 --local-dir models/avatar-mini-int4
 ```
 
 ---
@@ -124,8 +126,8 @@ hf download locraftapp/vidu-s3-avatar-mini-int4 --local-dir /path/to/models/avat
 ```bash
 cuda_arch=120 # use 89 for RTX 4090
 cuda_root=/usr/local/cuda-12.8
-build=/path/to/build-sm$cuda_arch
-models=/path/to/models/avatar-mini-int4
+build="$PWD/build-sm$cuda_arch"
+models="$PWD/models/avatar-mini-int4"
 
 python3 -m venv .venv
 .venv/bin/python -m pip install 'torch==2.8.0' --index-url https://download.pytorch.org/whl/cu128
@@ -184,8 +186,6 @@ Use [apps/web/run-demo.sh](apps/web/run-demo.sh) (it automatically adds all `nvi
 
 ```bash
 ENGINE="$build/bin/vidu_generate" MODELS="$models" VENV="$PWD/.venv" \
-  ASR="$models/asr/sensevoice-small-int8" MOSS="$models/tts/moss-tts-nano-onnx" \
-  VAD="$models/vad/silero_vad.onnx" WORK="$PWD/runs/web" \
   apps/web/run-demo.sh --host 0.0.0.0 --port 8894
 ```
 
@@ -240,4 +240,6 @@ Key real-time engineering problems solved in `locavatar`:
 
 ## License
 
-This project and the Vidu S3 Avatar Mini components are governed by the **Vidu S3 Community Model License Agreement** — see [assets/demo/LICENSE](assets/demo/LICENSE) and [assets/demo/THIRD_PARTY_NOTICES.md](assets/demo/THIRD_PARTY_NOTICES.md) for full terms and third-party model notices.
+This product is based on Vidu S3.
+
+LocAvatar is distributed under the [Vidu S3 Community Model License Agreement](LICENSE), which includes the Acceptable Use Policy. See the [third-party notices](THIRD_PARTY_NOTICES.md) and [NOTICE](NOTICE) for the terms and attributions that apply to the bundled code and the model components.

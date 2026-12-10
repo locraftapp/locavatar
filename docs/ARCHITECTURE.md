@@ -12,9 +12,10 @@ The root CMake project selects a platform and backend profile. The current imple
 ```mermaid
 flowchart LR
     Browser -->|Microphone and controls| Bridge[Voice and media bridge]
-    Bridge --> ASR[Vosk]
-    Bridge --> Dialogue[Built-in replies or Chat Completions]
-    Bridge --> TTS[MOSS-TTS-Nano]
+    Bridge --> VAD[Silero VAD]
+    VAD --> ASR[SenseVoice-Small-INT8]
+    ASR --> Dialogue[Built-in replies or Chat Completions]
+    Dialogue --> TTS[MOSS-TTS-Nano]
     Bridge -->|JSON request and driving WAV| Worker[Vidu worker]
     Models[Model bundle] --> Worker
     Worker -->|RGB and PCM windows| Bridge
