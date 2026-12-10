@@ -12,6 +12,7 @@ import os
 import re
 import tempfile
 import time
+import uuid
 import wave
 from collections import deque
 from dataclasses import dataclass, field
@@ -38,6 +39,7 @@ WINDOW_FRAMES = FPS // 2
 START_LEAD_FRAMES = 4
 NATIVE_AUDIO_LEAD_FRAMES = 1
 ASR_RATE = 16000
+MAX_CLONE_AUDIO_BYTES = 20 * 1024 * 1024
 class Geometry:
     """Size of the frames the worker streams, fixed for as long as a worker lives.
 
@@ -838,6 +840,8 @@ class Service:
         # that changing only the size refits the original rather than the previous fit's output.
         self.portrait = config.work / "portrait.png"
         self.portrait_source = config.work / "portrait-source"
+        self.voices_dir = config.work / "voices"
+        self.staged_clones = {}
         self.size_key = portraits.DEFAULT_SIZE
         self.fit = "pad"
         self.avatar_size = (0, 0)
@@ -930,6 +934,7 @@ class Service:
             self.idle = crossfade_loop(clips)
             if self.tts is None:
                 self.tts = await asyncio.to_thread(tts.MossTts, self.config.moss)
+                await asyncio.to_thread(self.load_custom_voices)
                 self.voice = self.voice if self.voice in self.tts.offered else self.tts.default_voice
             if self.asr is None:
                 self.asr = await asyncio.to_thread(asr_engine.SenseVoiceAsr, self.config.asr)
@@ -1070,6 +1075,42 @@ class Service:
         await self.reconfigure(data, size_key, fit)
         return web.json_response({"size": size_key, "fit": fit, "phase": self.phase})
 
+    def load_custom_voices(self):
+        if self.tts is None or not self.voices_dir.is_dir():
+            return
+        for path in sorted(self.voices_dir.glob("*.json")):
+            try:
+                entry = json.loads(path.read_text(encoding="utf-8"))
+                self.tts.register_voice(entry["key"], entry["name"], entry["codes"], group=entry.get("group", "custom"))
+            except Exception as error:
+                LOG.warning("Skipping custom voice %s: %s", path.name, error)
+
+    async def _apply_voice(self, voice):
+        """Switch to a registered voice, keeping the video worker alive when already warm."""
+        if voice == self.voice:
+            return
+        if not self.idle:
+            self.voice = voice
+            await self.reconfigure(None, self.size_key, self.fit)
+            return
+        async with self.reconfiguring:
+            if self.session is not None:
+                await self.session.close()
+            self.pregen_stopping = True
+            self.worker.cancel(self.pregen_owner)
+            for task in (self.warmup_task, self.pregen_task):
+                if task is not None:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+            self.warmup_task = self.pregen_task = None
+            self.pregen_stopping = False
+            self.voice = voice
+            self.intro.clear()
+            self.quick_replies.clear()
+            self.acknowledgements.clear()
+            self.phase, self.error = "generating_intro", None
+            self.warmup_task = asyncio.create_task(self.rewarm_voice())
+
     async def set_voice(self, request):
         """Pick the TTS voice. Only the prerendered speech clips depend on the voice, so when the
         worker and idle loop are already warm we keep them alive and only re-render intros."""
@@ -1080,29 +1121,90 @@ class Service:
             raise web.HTTPConflict(text="Speech is still loading")
         if voice not in self.tts.offered:
             raise web.HTTPBadRequest(text=f"Unknown voice {voice}")
-        if voice != self.voice:
-            if not self.idle:
-                self.voice = voice
-                await self.reconfigure(None, self.size_key, self.fit)
-            else:
-                async with self.reconfiguring:
-                    if self.session is not None:
-                        await self.session.close()
-                    self.pregen_stopping = True
-                    self.worker.cancel(self.pregen_owner)
-                    for task in (self.warmup_task, self.pregen_task):
-                        if task is not None:
-                            with contextlib.suppress(asyncio.CancelledError):
-                                await task
-                    self.warmup_task = self.pregen_task = None
-                    self.pregen_stopping = False
-                    self.voice = voice
-                    self.intro.clear()
-                    self.quick_replies.clear()
-                    self.acknowledgements.clear()
-                    self.phase, self.error = "generating_intro", None
-                    self.warmup_task = asyncio.create_task(self.rewarm_voice())
+        await self._apply_voice(voice)
         return web.json_response({"voice": voice, "phase": self.phase})
+
+    async def _persist_and_activate_voice(self, name, codes):
+        key = f"custom-{uuid.uuid4().hex[:8]}"
+        await asyncio.to_thread(self.tts.register_voice, key, name, codes, "custom")
+        self.voices_dir.mkdir(parents=True, exist_ok=True)
+        payload = {"key": key, "name": name, "group": "custom", "codes": codes.tolist()}
+        await asyncio.to_thread((self.voices_dir / f"{key}.json").write_text, json.dumps(payload), "utf-8")
+        await self._apply_voice(key)
+        return key
+
+    async def clone_voice(self, request):
+        """Encode an uploaded reference audio clip into MOSS RVQ codes (staged or activated)."""
+        self.check_origin(request)
+        if self.tts is None:
+            raise web.HTTPConflict(text="Speech is still loading")
+        if self.tts.codec_encoder is None:
+            raise web.HTTPServiceUnavailable(text="Voice cloning encoder is not available in this model bundle")
+        name, filename, preview_only, data = "", "", False, None
+        reader = await request.multipart()
+        while (part := await reader.next()) is not None:
+            if part.name == "name":
+                name = (await part.text()).strip()
+            elif part.name == "preview_only":
+                preview_only = (await part.text()).strip().lower() in ("1", "true", "yes")
+            elif part.name == "audio":
+                filename = part.filename or ""
+                data = await part.read(decode=False)
+        if not name:
+            name = Path(filename).stem.strip() if filename else ""
+        name = (name or "My Voice")[:40]
+        try:
+            waveform = await asyncio.to_thread(tts.decode_audio_bytes, data, MAX_CLONE_AUDIO_BYTES)
+            codes = await asyncio.to_thread(self.tts.encode_waveform, waveform)
+        except ValueError as error:
+            raise web.HTTPBadRequest(text=str(error)) from error
+        duration_s = round(waveform.shape[1] / tts.SAMPLE_RATE, 2)
+        if preview_only:
+            clone_id = uuid.uuid4().hex[:12]
+            while len(self.staged_clones) >= 8:
+                self.staged_clones.pop(next(iter(self.staged_clones)))
+            self.staged_clones[clone_id] = codes
+            return web.json_response({"clone_id": clone_id, "frames": len(codes), "duration_s": duration_s})
+        key = await self._persist_and_activate_voice(name, codes)
+        return web.json_response({"voice": key, "voices": self.voice_catalog(), "phase": self.phase,
+                                  "frames": len(codes), "duration_s": duration_s})
+
+    async def preview_clone_voice(self, request):
+        """Synthesize a short WAV preview for a staged cloned voice."""
+        self.check_origin(request)
+        if self.tts is None:
+            raise web.HTTPConflict(text="Speech is still loading")
+        payload = await request.json()
+        clone_id = str(payload.get("clone_id", "")).strip()
+        text = str(payload.get("text", "")).strip()[:200]
+        codes = self.staged_clones.get(clone_id)
+        if codes is None:
+            raise web.HTTPNotFound(text="Cloned voice draft expired; please upload or record again")
+        if not text:
+            raise web.HTTPBadRequest(text="Preview text is empty")
+        waveform = await asyncio.to_thread(self.tts.synthesize_with_codes, text, codes)
+        pcm = (np.clip(waveform.T, -1, 1) * 32767).astype("<i2").reshape(-1)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wav:
+            wav.setnchannels(tts.CHANNELS)
+            wav.setsampwidth(2)
+            wav.setframerate(tts.SAMPLE_RATE)
+            wav.writeframes(pcm.tobytes())
+        return web.Response(body=buf.getvalue(), content_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+    async def save_clone_voice(self, request):
+        """Name, persist, and activate a staged cloned voice."""
+        self.check_origin(request)
+        if self.tts is None:
+            raise web.HTTPConflict(text="Speech is still loading")
+        payload = await request.json()
+        clone_id = str(payload.get("clone_id", "")).strip()
+        name = str(payload.get("name", "")).strip()[:40] or "My Voice"
+        codes = self.staged_clones.pop(clone_id, None)
+        if codes is None:
+            raise web.HTTPNotFound(text="Cloned voice draft expired; please upload or record again")
+        key = await self._persist_and_activate_voice(name, codes)
+        return web.json_response({"voice": key, "voices": self.voice_catalog(), "phase": self.phase})
 
     async def status(self, _request):
         return web.json_response({"phase": self.phase, "error": self.error, "languages": self.config.language,
@@ -1351,6 +1453,9 @@ def main():
     app.router.add_get("/api/avatar-live/poster", poster)
     app.router.add_post("/api/avatar-live/portrait", service.set_portrait)
     app.router.add_post("/api/avatar-live/voice", service.set_voice)
+    app.router.add_post("/api/avatar-live/voice/clone", service.clone_voice)
+    app.router.add_post("/api/avatar-live/voice/preview", service.preview_clone_voice)
+    app.router.add_post("/api/avatar-live/voice/save", service.save_clone_voice)
     app.router.add_post("/api/avatar-live/offer", service.offer)
     app.router.add_get("/api/avatar-live/stream", service.stream)
     app.router.add_get("/", index)

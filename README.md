@@ -221,6 +221,31 @@ ENGINE="$build/bin/vidu_generate" MODELS="$models" VENV="$PWD/.venv" \
 - **Local access**: Open `http://localhost:8894`
 - **Remote HTTPS proxy**: Pass `--allowed-origin https://your-proxy.example.com:port` to switch the media bridge from WebRTC to WebSocket so microphone permissions and media work over HTTPS proxies.
 
+#### Voice Cloning (Web UI & CLI)
+
+In the Web UI, click **Clone Voice** next to the **Voice** selector to upload or record a 1–15 s clean speech clip (clips longer than 15 s are automatically trimmed), test it with custom text, name it, and activate it immediately without restarting the video worker.
+
+You can also clone and load voices from the command line using `apps/web/server/vidu_live_tts.py`:
+
+```bash
+# 1. Clone a reference clip (auto-trimmed to 15 s), save voice JSON, and synthesize a test WAV
+.venv/bin/python apps/web/server/vidu_live_tts.py \
+  --moss "$models/tts/moss-tts-nano-onnx" \
+  --clone reference.wav --name "My Voice" \
+  --save-voice runs/web/voices/my-voice.json \
+  --text "Hello, this is my cloned voice." \
+  --output cloned_test.wav
+
+# 2. Load a saved cloned voice JSON from the CLI to synthesize more speech
+.venv/bin/python apps/web/server/vidu_live_tts.py \
+  --moss "$models/tts/moss-tts-nano-onnx" \
+  --voice-file runs/web/voices/my-voice.json \
+  --text "Testing the saved cloned voice." \
+  --output cloned_again.wav
+```
+
+Any `*.json` voice file saved in `$WORK/voices/` (default `runs/web/voices/`) is automatically loaded into the Web UI voice selector on startup.
+
 ---
 
 ## Optimization Details

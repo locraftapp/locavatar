@@ -221,6 +221,31 @@ ENGINE="$build/bin/vidu_generate" MODELS="$models" VENV="$PWD/.venv" \
 - **本机访问**：打开 `http://localhost:8894`
 - **远程 HTTPS 反向代理**：追加 `--allowed-origin https://your-proxy.example.com:port`，前端会自动从 WebRTC 切换为 WebSocket 传输，解决代理下 UDP 不可用与麦克风权限问题。
 
+#### 声音克隆（Web 界面 & 命令行）
+
+在 Web 页面「对话音色」下拉框旁点击 **克隆声音**，可上传或录制 1–15 秒清晰单人语音（超过 15 秒自动裁剪前 15 秒），输入任意文本试听效果并命名保存，随即会出现在音色列表中并自动切换（无需重启视频推理进程）。
+
+也可以通过命令行脚本 `apps/web/server/vidu_live_tts.py` 克隆并加载音色：
+
+```bash
+# 1. 克隆参考音频（超出 15 秒自动裁剪），保存音色 JSON 并合成试听 WAV
+.venv/bin/python apps/web/server/vidu_live_tts.py \
+  --moss "$models/tts/moss-tts-nano-onnx" \
+  --clone reference.wav --name "我的声音" \
+  --save-voice runs/web/voices/my-voice.json \
+  --text "你好，这是我刚刚克隆的声音。" \
+  --output cloned_test.wav
+
+# 2. 命令行加载已保存的克隆音色 JSON 进行语音合成
+.venv/bin/python apps/web/server/vidu_live_tts.py \
+  --moss "$models/tts/moss-tts-nano-onnx" \
+  --voice-file runs/web/voices/my-voice.json \
+  --text "再次使用已保存的克隆音色。" \
+  --output cloned_again.wav
+```
+
+保存到 `$WORK/voices/`（默认 `runs/web/voices/`）下的 `*.json` 音色文件会在启动 Web Demo 时自动加载到音色选择列表中。
+
 ---
 
 ## 优化细节

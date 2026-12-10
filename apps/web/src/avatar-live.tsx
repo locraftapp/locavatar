@@ -67,10 +67,29 @@ const copy = {
     appliedNote: '已应用，正在重新预生成',
     applyFailed: '应用失败',
     voiceFailed: '音色切换失败',
+    cloneVoiceBtn: '克隆声音',
+    cloneModalTitle: '声音克隆',
+    cloneHint: '上传或录制 1–15 秒清晰单人语音（推荐 5–10 秒），超出 15 秒将自动裁剪前 15 秒。',
+    cloneUploadBtn: '上传音频',
+    cloneRecordBtn: '麦克风录制',
+    cloneStopRecordBtn: (sec: number) => `停止录制 (${sec}s)`,
+    cloneStepBtn: '开始克隆',
+    cloningBtn: '正在克隆…',
+    cloneReadyNote: (sec: number, frames: number) => `克隆完成（已提取 ${sec.toFixed(1)} 秒 / ${frames} 帧声学特征）。可输入文本试听效果：`,
+    cloneTestTextLabel: '试听文本',
+    cloneTestTextDefault: '你好，这是我刚刚克隆的声音，请多指教。',
+    clonePreviewBtn: '试听效果',
+    clonePreviewingBtn: '正在合成…',
+    cloneNameLabel: '为音色命名',
+    cloneNamePlaceholder: '例如：我的声音',
+    cloneSaveBtn: '保存并选用',
+    cloneSavingBtn: '正在保存…',
+    cloneFailed: '声音克隆失败',
+    clonePreviewFailed: '试听合成失败',
     dialogTitle: '对话',
     langLabel: '对话语言',
     voiceLabel: '对话音色',
-    voiceGender: (group: string) => /female/i.test(group) ? '女' : /male/i.test(group) ? '男' : group,
+    voiceGender: (group: string) => group === 'custom' ? '克隆' : /female/i.test(group) ? '女' : /male/i.test(group) ? '男' : group,
     loadingOption: '正在加载',
     modelLabel: '对话模型',
     noModel: '不使用模型（内置回复）',
@@ -161,10 +180,29 @@ const copy = {
     appliedNote: 'Applied, regenerating…',
     applyFailed: 'Apply failed',
     voiceFailed: 'Voice switch failed',
+    cloneVoiceBtn: 'Clone Voice',
+    cloneModalTitle: 'Voice Cloning',
+    cloneHint: 'Upload or record 1–15 s of clear single-speaker speech (5–10 s recommended). Clips over 15 s are automatically trimmed.',
+    cloneUploadBtn: 'Upload Audio',
+    cloneRecordBtn: 'Record Mic',
+    cloneStopRecordBtn: (sec: number) => `Stop (${sec}s)`,
+    cloneStepBtn: 'Clone Voice',
+    cloningBtn: 'Cloning…',
+    cloneReadyNote: (sec: number, frames: number) => `Cloned (${sec.toFixed(1)} s / ${frames} frames). Test with any text below:`,
+    cloneTestTextLabel: 'Test Text',
+    cloneTestTextDefault: 'Hello! This is my newly cloned voice for the live avatar.',
+    clonePreviewBtn: 'Test Voice',
+    clonePreviewingBtn: 'Synthesizing…',
+    cloneNameLabel: 'Name This Voice',
+    cloneNamePlaceholder: 'e.g. My Voice',
+    cloneSaveBtn: 'Save & Use',
+    cloneSavingBtn: 'Saving…',
+    cloneFailed: 'Voice cloning failed',
+    clonePreviewFailed: 'Preview synthesis failed',
     dialogTitle: 'Dialogue',
     langLabel: 'Language',
     voiceLabel: 'Voice',
-    voiceGender: (group: string) => /female/i.test(group) ? 'Female' : /male/i.test(group) ? 'Male' : group,
+    voiceGender: (group: string) => group === 'custom' ? 'Cloned' : /female/i.test(group) ? 'Female' : /male/i.test(group) ? 'Male' : group,
     loadingOption: 'Loading',
     modelLabel: 'LLM Model',
     noModel: 'No model (built-in replies)',
@@ -318,6 +356,25 @@ function AvatarLive() {
   const [applying, setApplying] = useState(false);
   const [portraitNote, setPortraitNote] = useState<{ text: string; failed: boolean } | null>(null);
   const [poster, setPoster] = useState(() => `${endpoint}/poster?v=0`);
+
+  // Voice cloning draft
+  const [cloneOpen, setCloneOpen] = useState(false);
+  const [cloneName, setCloneName] = useState('');
+  const [cloneFile, setCloneFile] = useState<File | null>(null);
+  const [clonePreviewUrl, setClonePreviewUrl] = useState('');
+  const [cloneId, setCloneId] = useState<string | null>(null);
+  const [cloneStats, setCloneStats] = useState<{ duration: number; frames: number } | null>(null);
+  const [cloneTestText, setCloneTestText] = useState('');
+  const [cloneTestAudioUrl, setCloneTestAudioUrl] = useState('');
+  const [cloning, setCloning] = useState(false);
+  const [previewingClone, setPreviewingClone] = useState(false);
+  const [savingClone, setSavingClone] = useState(false);
+  const [cloneError, setCloneError] = useState('');
+  const [recordingClone, setRecordingClone] = useState(false);
+  const [recordSeconds, setRecordSeconds] = useState(0);
+  const clonePicker = useRef<HTMLInputElement | null>(null);
+  const cloneRecorder = useRef<MediaRecorder | null>(null);
+  const cloneRecordTimer = useRef<number | null>(null);
 
   const activeModel = models.find(item => item.id === selectedModelId) || null;
   const draftComplete = Boolean(draft.endpoint.trim() && draft.model.trim());
@@ -537,6 +594,144 @@ function AvatarLive() {
       } : current);
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : t.voiceFailed);
+    }
+  }
+
+  function setCloneAudio(next: File | null) {
+    setCloneFile(next);
+    setCloneId(null);
+    setCloneStats(null);
+    setCloneError('');
+    setClonePreviewUrl(current => {
+      if (current) URL.revokeObjectURL(current);
+      return next ? URL.createObjectURL(next) : '';
+    });
+    setCloneTestAudioUrl(current => {
+      if (current) URL.revokeObjectURL(current);
+      return '';
+    });
+    if (next && !cloneName.trim()) {
+      setCloneName(next.name.replace(/\.[^.]+$/, '').slice(0, 40));
+    }
+  }
+
+  function stopCloneRecording() {
+    if (cloneRecordTimer.current !== null) {
+      window.clearInterval(cloneRecordTimer.current);
+      cloneRecordTimer.current = null;
+    }
+    if (cloneRecorder.current && cloneRecorder.current.state !== 'inactive') {
+      cloneRecorder.current.stop();
+    }
+    setRecordingClone(false);
+  }
+
+  async function startCloneRecording() {
+    setCloneError('');
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCloneError(t.needHttps);
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const chunks: BlobPart[] = [];
+      const recorder = new MediaRecorder(stream);
+      cloneRecorder.current = recorder;
+      recorder.ondataavailable = event => { if (event.data.size > 0) chunks.push(event.data); };
+      recorder.onstop = () => {
+        stream.getTracks().forEach(track => track.stop());
+        if (chunks.length) {
+          const mime = recorder.mimeType || 'audio/webm';
+          const ext = mime.includes('mp4') ? 'm4a' : mime.includes('ogg') ? 'ogg' : 'webm';
+          const recorded = new File(chunks, `recorded-voice.${ext}`, { type: mime });
+          setCloneAudio(recorded);
+        }
+      };
+      recorder.start();
+      setRecordingClone(true);
+      setRecordSeconds(0);
+      const startedAt = Date.now();
+      cloneRecordTimer.current = window.setInterval(() => {
+        const elapsed = Math.floor((Date.now() - startedAt) / 1000);
+        setRecordSeconds(elapsed);
+        if (elapsed >= 15) stopCloneRecording();
+      }, 250);
+    } catch (failure) {
+      setCloneError(failure instanceof Error ? failure.message : t.cloneFailed);
+    }
+  }
+
+  async function encodeCloneVoice() {
+    if (!cloneFile || cloning) return;
+    setCloning(true);
+    setCloneError('');
+    try {
+      const body = new FormData();
+      body.append('audio', cloneFile);
+      body.append('preview_only', '1');
+      const response = await fetch(`${endpoint}/voice/clone`, { method: 'POST', body });
+      if (!response.ok) throw new Error(await response.text());
+      const result: { clone_id: string; duration_s: number; frames: number } = await response.json();
+      setCloneId(result.clone_id);
+      setCloneStats({ duration: result.duration_s, frames: result.frames });
+      if (!cloneTestText.trim()) setCloneTestText(t.cloneTestTextDefault);
+    } catch (failure) {
+      setCloneError(failure instanceof Error ? failure.message : t.cloneFailed);
+    } finally {
+      setCloning(false);
+    }
+  }
+
+  async function previewCloneVoice() {
+    if (!cloneId || !cloneTestText.trim() || previewingClone) return;
+    setPreviewingClone(true);
+    setCloneError('');
+    try {
+      const response = await fetch(`${endpoint}/voice/preview`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clone_id: cloneId, text: cloneTestText.trim() }),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      setCloneTestAudioUrl(current => {
+        if (current) URL.revokeObjectURL(current);
+        return url;
+      });
+    } catch (failure) {
+      setCloneError(failure instanceof Error ? failure.message : t.clonePreviewFailed);
+    } finally {
+      setPreviewingClone(false);
+    }
+  }
+
+  async function saveCloneVoice() {
+    if (!cloneId || savingClone) return;
+    setSavingClone(true);
+    setCloneError('');
+    stop();
+    try {
+      const response = await fetch(`${endpoint}/voice/save`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clone_id: cloneId, name: cloneName.trim() }),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      const result: { voice?: string; voices?: VoiceOption[]; phase?: string } = await response.json();
+      setStatus(current => current ? {
+        ...current,
+        ...(result.voices !== undefined && { voices: result.voices }),
+        ...(result.voice !== undefined && { voice: result.voice }),
+        ...(result.phase !== undefined && { phase: result.phase }),
+      } : current);
+      setCloneOpen(false);
+      setCloneName('');
+      setCloneAudio(null);
+    } catch (failure) {
+      setCloneError(failure instanceof Error ? failure.message : t.cloneFailed);
+    } finally {
+      setSavingClone(false);
     }
   }
 
@@ -769,15 +964,21 @@ function AvatarLive() {
             </label>
             <label className="field">
               <span>{t.voiceLabel}</span>
-              <select value={status?.voice || ''} disabled={!voices.length || !ready || connected || connecting}
-                onChange={event => void chooseVoice(event.target.value)}>
-                {voices.length ? voices.map(voice => {
-                  const gender = voice.group ? t.voiceGender(voice.group) : '';
-                  return <option key={voice.key} value={voice.key}>
-                    {gender ? `${voice.name}（${gender}）` : voice.name}
-                  </option>;
-                }) : <option value="">{t.loadingOption}</option>}
-              </select>
+              <div className="model-row">
+                <select value={status?.voice || ''} disabled={!voices.length || !ready || connected || connecting}
+                  onChange={event => void chooseVoice(event.target.value)}>
+                  {voices.length ? voices.map(voice => {
+                    const gender = voice.group ? t.voiceGender(voice.group) : '';
+                    return <option key={voice.key} value={voice.key}>
+                      {gender ? `${voice.name}（${gender}）` : voice.name}
+                    </option>;
+                  }) : <option value="">{t.loadingOption}</option>}
+                </select>
+                <button type="button" className="btn btn-quiet" disabled={!ready || connected || connecting}
+                  onClick={() => { setCloneError(''); setCloneOpen(true); }}>
+                  <Plus size={14} />{t.cloneVoiceBtn}
+                </button>
+              </div>
             </label>
           </div>
 
@@ -850,6 +1051,75 @@ function AvatarLive() {
         </details>
       </div>
     </div>
+
+    {cloneOpen && <div className="sheet-backdrop" role="dialog" aria-modal="true" aria-label={t.cloneModalTitle}
+      onClick={event => { if (event.target === event.currentTarget && !cloning && !savingClone) { stopCloneRecording(); setCloneOpen(false); } }}>
+      <div className="sheet">
+        <header>
+          <h2>{t.cloneModalTitle}</h2>
+          <button className="icon-btn" aria-label={t.close} disabled={cloning || savingClone}
+            onClick={() => { stopCloneRecording(); setCloneOpen(false); }}><X size={16} /></button>
+        </header>
+        <div>
+          <section className="card">
+            <p className="portrait-note" style={{ marginBottom: 10 }}>{t.cloneHint}</p>
+            <input ref={clonePicker} type="file" accept="audio/*,video/*" hidden
+              onChange={event => setCloneAudio(event.target.files?.[0] || null)} />
+            <div className="row">
+              <button type="button" className="btn btn-quiet" disabled={cloning || savingClone || recordingClone}
+                onClick={() => clonePicker.current?.click()}>
+                <Upload size={14} />{t.cloneUploadBtn}
+              </button>
+              {recordingClone ? (
+                <button type="button" className="btn btn-primary" onClick={stopCloneRecording}>
+                  <Square size={13} />{t.cloneStopRecordBtn(recordSeconds)}
+                </button>
+              ) : (
+                <button type="button" className="btn btn-quiet" disabled={cloning || savingClone}
+                  onClick={() => void startCloneRecording()}>
+                  <Mic size={14} />{t.cloneRecordBtn}
+                </button>
+              )}
+              <button type="button" className="btn btn-primary" disabled={!cloneFile || cloning || savingClone || recordingClone}
+                onClick={() => void encodeCloneVoice()}>
+                {cloning ? t.cloningBtn : t.cloneStepBtn}
+              </button>
+            </div>
+            {cloneFile && <p className="portrait-note" style={{ marginTop: 8 }}>{cloneFile.name}</p>}
+            {clonePreviewUrl && <audio controls src={clonePreviewUrl} style={{ width: '100%', marginTop: 8 }} />}
+          </section>
+
+          {cloneId && cloneStats && (
+            <section className="card">
+              <p className="live-note ok" style={{ marginBottom: 10 }}>{t.cloneReadyNote(cloneStats.duration, cloneStats.frames)}</p>
+              <label className="field"><span>{t.cloneTestTextLabel}</span>
+                <input type="text" value={cloneTestText} maxLength={200} disabled={previewingClone || savingClone}
+                  onChange={event => setCloneTestText(event.target.value)} /></label>
+              <div className="row" style={{ marginTop: 8 }}>
+                <button type="button" className="btn btn-quiet" disabled={!cloneTestText.trim() || previewingClone || savingClone}
+                  onClick={() => void previewCloneVoice()}>
+                  {previewingClone ? t.clonePreviewingBtn : t.clonePreviewBtn}
+                </button>
+              </div>
+              {cloneTestAudioUrl && <audio controls autoPlay src={cloneTestAudioUrl} style={{ width: '100%', marginTop: 8 }} />}
+
+              <label className="field" style={{ marginTop: 12 }}><span>{t.cloneNameLabel}</span>
+                <input type="text" placeholder={t.cloneNamePlaceholder} value={cloneName} maxLength={40} disabled={savingClone}
+                  onChange={event => setCloneName(event.target.value)} /></label>
+              <div className="row" style={{ marginTop: 10 }}>
+                <button type="button" className="btn btn-primary" disabled={savingClone}
+                  onClick={() => void saveCloneVoice()}>
+                  {savingClone ? t.cloneSavingBtn : t.cloneSaveBtn}
+                </button>
+                <button type="button" className="btn btn-quiet" disabled={savingClone}
+                  onClick={() => { stopCloneRecording(); setCloneOpen(false); }}>{t.cancel}</button>
+              </div>
+            </section>
+          )}
+          {cloneError && <p role="alert" className="live-note error">{cloneError}</p>}
+        </div>
+      </div>
+    </div>}
 
     {modelsOpen && <div className="sheet-backdrop" role="dialog" aria-modal="true" aria-label={t.modelModalTitle}
       onClick={event => { if (event.target === event.currentTarget) setModelsOpen(false); }}>

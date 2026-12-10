@@ -159,7 +159,28 @@ Open `http://localhost:8894` on the host. Wait for warmup, choose a language, cl
 
 **数字人形象** takes an image upload and a short side. The upload is scaled so its short side lands exactly on the chosen value and its long side is put on the 32-pixel grid, which is what the engine's patch size requires. **居中裁剪** rounds the long side down and centre-crops; **镜像模糊** rounds it up and fills the margin by reflecting the picture outward and blurring only the filler, so a portrait is never stretched. The sizes ending in `×2` generate at the short side and upscale with NanoVSR, which has only integer scales; the rest stream the generated size. Whatever the aspect ratio, the result is clamped to the backbone's 4096-token latent grid (`width × height ≤ 1,048,576`), so an extreme panorama comes back less wide than the ratio asks.
 
-Applying a portrait or a size restarts the worker, because the idle loop, introductions, quick replies and acknowledgements are all frames at the old geometry. The page returns to the loading phases while they are regenerated. The voice picker in **设置** keeps the worker and idle loop running while the bridge regenerates the introductions and refreshes the speech caches.
+Applying a portrait or a size restarts the worker, because the idle loop, introductions, quick replies and acknowledgements are all frames at the old geometry. The page returns to the loading phases while they are regenerated. The voice picker in **Dialogue** keeps the worker and idle loop running while the bridge regenerates the introductions and refreshes the speech caches.
+
+### Voice cloning
+
+Click **Clone Voice** next to the **Voice** picker to upload an audio file or record from your microphone (1–15 s; longer clips are automatically trimmed to the first 15 s via `ffmpeg`). The bridge encodes the reference waveform with `moss_audio_tokenizer_encode.onnx` into RVQ prompt codes (`POST /api/avatar-live/voice/clone`), lets you synthesize and play back test text (`POST /api/avatar-live/voice/preview`), and then saves the named voice under `$WORK/voices/*.json` (`POST /api/avatar-live/voice/save`) so it remains available across restarts.
+
+To clone or load a voice from the CLI:
+
+```bash
+"$venv/bin/python" apps/web/server/vidu_live_tts.py \
+  --moss "$models/tts/moss-tts-nano-onnx" \
+  --clone reference.wav --name "My Voice" \
+  --save-voice "$work/web/voices/my-voice.json" \
+  --text "Hello, this is my cloned voice." \
+  --output cloned_test.wav
+
+"$venv/bin/python" apps/web/server/vidu_live_tts.py \
+  --moss "$models/tts/moss-tts-nano-onnx" \
+  --voice-file "$work/web/voices/my-voice.json" \
+  --text "Testing the saved cloned voice." \
+  --output cloned_again.wav
+```
 
 Warmup first renders a crossfaded idle loop from three seeds and the introduction. Common replies and short acknowledgements such as “嗯，我想想。” are rendered in the background. Common replies play immediately. When a reply has to be generated, the acknowledgement plays at once and covers part of the wait. Clip boundaries crossfade over five frames. A new utterance cancels an outdated render at the worker's next half-second chunk. The worker accepts `{"cancel": id}` on stdin for this.
 
