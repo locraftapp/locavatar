@@ -30,12 +30,12 @@ Running interactive, lip-synced video avatars typically depends on cloud GPU clu
 ## Live Demo
 
 <p align="center">
-  <img src="docs/images/demo-en.png" alt="LocAvatar Web Demo (English)" width="880" />
+  <a href="https://files.locraft.app/locavatar/demo-en.mp4">
+    <img src="docs/images/demo-en.png" alt="Play the English LocAvatar demo" width="880" />
+  </a>
 </p>
 
-- **Interactive Demo Videos (< 30s)**:
-  - [English Interactive Demo Video (26s)](docs/videos/demo-en.mp4)
-  - [Chinese Interactive Demo Video (22s)](docs/videos/demo-zh.mp4)
+[▶ Play the English demo (26 s)](https://files.locraft.app/locavatar/demo-en.mp4)
 
 ---
 

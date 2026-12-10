@@ -30,12 +30,12 @@
 ## Demo 演示
 
 <p align="center">
-  <img src="docs/images/demo-zh.png" alt="LocAvatar Web Demo（中文界面）" width="880" />
+  <a href="https://files.locraft.app/locavatar/demo-zh.mp4">
+    <img src="docs/images/demo-zh.png" alt="播放 LocAvatar 中文演示" width="880" />
+  </a>
 </p>
 
-- **交互演示视频（30 秒内）**：
-  - [中文实时交互演示视频（22 秒）](docs/videos/demo-zh.mp4)
-  - [英文实时交互演示视频（26 秒）](docs/videos/demo-en.mp4)
+[▶ 播放中文演示（22 秒）](https://files.locraft.app/locavatar/demo-zh.mp4)
 
 ---
 
