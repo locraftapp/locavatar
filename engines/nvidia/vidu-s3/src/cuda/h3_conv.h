@@ -19,4 +19,7 @@ Tensor conv2d_zero_pad(const Tensor& x,const Tensor& weight,const Tensor& bias);
 Tensor conv3d_zero_pad(const Tensor& x,const Tensor& weight,const Tensor& bias);
 Tensor volume_groupnorm_silu(const Tensor& x,const Tensor& weight,const Tensor& bias,const Tensor& residual = {});
 void warm_cudnn();
+bool cudnn_conv2d_bias_lrelu_fp16_nhwc(const void* x, const void* w, const void* b, void* y,
+                                       int n, int ci, int co, int h, int wi, int kh, int kw,
+                                       int pad, float slope, void* stream);
 }

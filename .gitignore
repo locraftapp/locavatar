@@ -2,7 +2,8 @@
 /runs/
 /models/
 /.venv/
-.env
+.env*
+!.env.example
 __pycache__/
 node_modules/
 dist/

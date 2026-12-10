@@ -39,10 +39,38 @@ __device__ float warp_sum(float value) {
     return value;
 }
 
-__global__ void scale_norm(const BF16* input, const BF16* scale, const BF16* residual, BF16* output, int width) {
+__global__ void scale_norm(const BF16* __restrict__ input, const BF16* __restrict__ scale,
+                           const BF16* __restrict__ residual, BF16* __restrict__ output, int width) {
     const int lane = threadIdx.x;
     const int64_t base = int64_t(blockIdx.x) * width;
     __shared__ float sums[threads / 32], factor;
+    if (width == 4096) {
+        float cached[16];
+        float sum = 0.f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const float value = __bfloat162float(input[base + i * threads + lane]);
+            cached[i] = value;
+            sum += value * value;
+        }
+        sum = warp_sum(sum);
+        if (lane % 32 == 0) sums[lane / 32] = sum;
+        __syncthreads();
+        if (lane < 32) {
+            sum = warp_sum(lane < threads / 32 ? sums[lane] : 0.f);
+            if (lane == 0) factor = rsqrtf(sum * (1.f / 4096.f) + 1e-6f);
+        }
+        __syncthreads();
+        const float f = factor;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const int channel = i * threads + lane;
+            auto value = bf16_mul(__float2bfloat16_rn(cached[i] * f), scale[channel]);
+            if (residual) value = bf16_add(residual[base + channel], value);
+            output[base + channel] = value;
+        }
+        return;
+    }
     float sum = 0;
     for (int channel = lane; channel < width; channel += threads) {
         const float value = __bfloat162float(input[base + channel]);
@@ -133,6 +161,73 @@ __global__ void apply_rope(const BF16* input, const float2* phases, const unsign
     output[index] = value;
 }
 
+__global__ void unpack_rotate_into_kernel(const BF16* __restrict__ input, const BF16* __restrict__ qnorm,
+                                          const BF16* __restrict__ knorm, const float2* __restrict__ phases,
+                                          const unsigned char* __restrict__ ids, const BF16* __restrict__ identity,
+                                          BF16* __restrict__ out_q, BF16* __restrict__ dst_k, BF16* __restrict__ dst_v,
+                                          BF16* __restrict__ saved_k, BF16* __restrict__ saved_v,
+                                          int tokens, int heads, int total_k, int offset) {
+    // 1 warp per (token, head); 8 warps per block
+    const int warp_in_block = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int warp_id = blockIdx.x * (blockDim.x >> 5) + warp_in_block;
+    if (warp_id >= tokens * heads) return;
+    const int head = warp_id % heads;
+    const int token = warp_id / heads;
+    const auto* source = input + int64_t(warp_id) * 3 * head_dim;
+    __shared__ float sq[threads / 32][head_dim];
+    __shared__ float sk[threads / 32][head_dim];
+    float qsum = 0.f, ksum = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int c = i * 32 + lane;
+        const float rq = __bfloat162float(source[c]);
+        const float rk = __bfloat162float(source[c + head_dim]);
+        sq[warp_in_block][c] = rq;
+        sk[warp_in_block][c] = rk;
+        qsum += rq * rq;
+        ksum += rk * rk;
+    }
+    const float qscale = rsqrtf(warp_sum(qsum) * (1.f / 128.f) + 1e-6f);
+    const float kscale = rsqrtf(warp_sum(ksum) * (1.f / 128.f) + 1e-6f);
+    const int64_t q_base = (int64_t(head) * tokens + token) * head_dim;
+    const int64_t kv_base = (int64_t(head) * total_k + offset + token) * head_dim;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int c = i * 32 + lane;
+        const BF16 qn = __float2bfloat16_rn(sq[warp_in_block][c] * qscale * __bfloat162float(qnorm[c]));
+        const BF16 kn = __float2bfloat16_rn(sk[warp_in_block][c] * kscale * __bfloat162float(knorm[c]));
+        sq[warp_in_block][c] = __bfloat162float(qn);
+        sk[warp_in_block][c] = __bfloat162float(kn);
+        if (saved_k) saved_k[q_base + c] = kn;
+        const BF16 vv = source[c + 2 * head_dim];
+        dst_v[kv_base + c] = vv;
+        if (saved_v) saved_v[q_base + c] = vv;
+    }
+    __syncwarp();
+    const int id_row = ids ? ids[token] : 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int c = i * 32 + lane;
+        const int band = c < 32 ? 0 : c < 80 ? 32 : 80;
+        const int half = band ? 24 : 16;
+        const int local = c - band;
+        const bool first = local < half;
+        const int partner = c + (first ? half : -half);
+        const float2 phase = phases[token * 64 + band / 2 + local % half];
+        const float s = first ? -phase.y : phase.y;
+        BF16 qv = __float2bfloat16_rn(sq[warp_in_block][c] * phase.x + sq[warp_in_block][partner] * s);
+        BF16 kv = __float2bfloat16_rn(sk[warp_in_block][c] * phase.x + sk[warp_in_block][partner] * s);
+        if (identity) {
+            const BF16 idv = identity[id_row * head_dim + c];
+            qv = bf16_add(qv, idv);
+            kv = bf16_add(kv, idv);
+        }
+        out_q[q_base + c] = qv;
+        dst_k[kv_base + c] = kv;
+    }
+}
+
 __global__ void update(float* state, const BF16* velocity, int64_t count, float delta) {
     const int64_t index = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index >= count) return;
@@ -159,6 +254,30 @@ QKV unpack_qkv(const Tensor& input, const Tensor& qnorm, const Tensor& knorm) {
         static_cast<BF16*>(output.kv.value.data()), tokens, heads);
     check(cudaGetLastError());
     return output;
+}
+
+Tensor unpack_rotate_qkv_into(const Tensor& packed, const Tensor& qnorm, const Tensor& knorm,
+                              const Rope& rope, const Tensor& identity,
+                              Tensor& dst_key, Tensor& dst_value, int offset, KV* saved_unrotated) {
+    const int tokens = packed.size(0), heads = packed.size(1) / (3 * head_dim);
+    const std::vector<int64_t> shape{heads, tokens, head_dim};
+    Tensor query(shape, DataType::BF16, Backend::CUDA);
+    BF16* saved_k = nullptr;
+    BF16* saved_v = nullptr;
+    if (saved_unrotated) {
+        saved_unrotated->key = Tensor(shape, DataType::BF16, Backend::CUDA);
+        saved_unrotated->value = Tensor(shape, DataType::BF16, Backend::CUDA);
+        saved_k = static_cast<BF16*>(saved_unrotated->key.data());
+        saved_v = static_cast<BF16*>(saved_unrotated->value.data());
+    }
+    unpack_rotate_into_kernel<<<blocks_for(int64_t(tokens) * heads * 32), threads>>>(
+        static_cast<const BF16*>(packed.data()), static_cast<const BF16*>(qnorm.data()),
+        static_cast<const BF16*>(knorm.data()), static_cast<const float2*>(rope.phases.data()),
+        static_cast<const unsigned char*>(rope.identity_ids.data()), static_cast<const BF16*>(identity.data()),
+        static_cast<BF16*>(query.data()), static_cast<BF16*>(dst_key.data()), static_cast<BF16*>(dst_value.data()),
+        saved_k, saved_v, tokens, heads, dst_key.size(1), offset);
+    check(cudaGetLastError());
+    return query;
 }
 
 Rope video_rope(const std::vector<Grid>& grids, int start, bool pinned) {

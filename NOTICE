@@ -1,0 +1,16 @@
+LocAvatar
+
+This product is based on Vidu S3.
+
+Vidu S3 Avatar and the bundled Vidu S3 demo assets are based on work by
+Beijing Shengshu Technology Co., Ltd. and the Shengshu Vidu S team.
+Upstream project: https://github.com/shengshu-ai/Vidu-S3
+The original upstream notice is reproduced in licenses/VIDU-S3-NOTICE.
+
+LocAvatar adapts the Vidu S3 Avatar pipeline to a native C++/CUDA runtime,
+including checkpoint loading, quantized inference, GPU kernels, streaming
+video generation and optional NanoVSR upscaling. It adds a browser voice demo
+with speech detection, recognition, dialogue and synthesis.
+
+See LICENSE for the Vidu S3 Community Model License Agreement and
+THIRD_PARTY_NOTICES.md for the terms and attributions of individual components.

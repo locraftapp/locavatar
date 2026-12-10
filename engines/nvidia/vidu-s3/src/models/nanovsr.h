@@ -10,6 +10,7 @@ public:
     explicit NanoVsr(const std::filesystem::path& checkpoint);
     ~NanoVsr();
     at::Tensor upscale(const at::Tensor& frames, int scale) const;
+    at::Tensor upscale_windows(const at::Tensor& frames, int scale, int window_size = 15) const;
 
 private:
     struct Impl;

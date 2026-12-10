@@ -34,6 +34,7 @@ typedef int (*vidu_refiner_prefetch_fn)(void* ctx, vidu_refiner_busy_fn is_busy,
                                         int next_frames, int height, int width, void* dst_fp32_device);
 
 void* vidu_refiner_open(const char* root);
+void* vidu_refiner_open_with_cache(const char* root, int cache);
 void vidu_refiner_close(void* model);
 void vidu_refiner_reset(void* model);
 int vidu_refiner_infer(void* model, const void* video, const void* audio, const void* reference, void* output,

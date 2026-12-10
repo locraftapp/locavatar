@@ -1,15 +1,24 @@
 import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { AudioLines, Mic, MicOff, Square, Video } from 'lucide-react';
+import { ChevronRight, Gauge, Mic, MicOff, MessageSquare, Plus, Square, Trash2, Upload, UserRound, X } from 'lucide-react';
+import { LogoMark } from './design/LogoMark';
 import { openProxyStream, type DialogueConfig } from './avatar-live-proxy';
 import './styles/avatar-live.css';
 
 const endpoint = '/api/avatar-live';
+const modelsStorageKey = 'locavatar.dialogueModels.v1';
+const uiLangStorageKey = 'locavatar.uiLang.v1';
 
 type Language = 'zh' | 'en';
+type SizeOption = { key: string; short: number; scale: number };
+type VoiceOption = { key: string; name: string; group: string };
+type SavedModel = DialogueConfig & { id: string; name: string };
 type Status = {
   phase: string; error: string | null; languages: Language[]; busy: boolean;
-  proxy_origins?: string[]; server_clock_ms?: number;
+  proxy_origins?: string[]; server_clock_ms?: number; configured_dialogue?: boolean;
+  sizes?: SizeOption[]; size?: string; fit?: string;
+  avatar_width?: number; avatar_height?: number; output_width?: number; output_height?: number;
+  voices?: VoiceOption[]; voice?: string | null;
 };
 type Event = {
   stage: string; turn?: number; transcript?: string; reply?: string; speculative?: boolean;
@@ -18,6 +27,7 @@ type Event = {
   reusing_speculation?: boolean;
   speech_ms?: number; tts_ms?: number; vidu_ms?: number;
   cached?: boolean; first_window_ms?: number; buffered_frames?: number; total_frames?: number; underrun_frames?: number;
+  react_wait_ms?: number;
 };
 type Connection = { microphone: MediaStream; proxy: boolean; close: () => void };
 type ReplyTiming = {
@@ -26,17 +36,218 @@ type ReplyTiming = {
 };
 type StageTimes = {
   speech?: number; dialogue?: number; tts?: number; vidu?: number; firstWindow?: number;
-  bufferedFrames?: number; totalFrames?: number; heldFrames?: number; cached?: boolean;
+  bufferedFrames?: number; totalFrames?: number; heldFrames?: number; cached?: boolean; react?: number;
 };
-const emptyDialogue: DialogueConfig = { endpoint: '', model: '', api_key: '' };
+const emptyDraft: Omit<SavedModel, 'id'> = { name: '', endpoint: '', model: '', api_key: '' };
 
-const stageLabels: Record<string, string> = {
-  loading: '正在加载模型', generating_idle: '正在生成待机动作', generating_intro: '正在生成自我介绍',
-  generating_quick_replies: '正在预生成常用回复',
-  ready: '等待开始对话', connecting: '正在连接', intro: '洛洛正在介绍自己', idle: '等你开口',
-  listening: '正在听', endpoint: '正在生成回复', speaking: '洛洛正在说', error: '连接或生成失败',
-  unrecognized: '没听清，请再说一次',
+const copy = {
+  zh: {
+    appTitle: '实时语音数字人',
+    waitingService: '等待本地 WebRTC 服务',
+    stages: {
+      loading: '正在加载模型', generating_idle: '正在生成待机动作', generating_intro: '正在生成自我介绍',
+      generating_quick_replies: '正在预生成常用回复',
+      ready: '等待开始对话', connecting: '正在连接', intro: '洛洛正在介绍自己', idle: '等你开口',
+      listening: '正在听', endpoint: '正在生成回复', reacting: '洛洛正在想', speaking: '洛洛正在说',
+      error: '连接或生成失败', unrecognized: '没听清，请再说一次',
+    } as Record<string, string>,
+    sizeLabel: (s: SizeOption) => s.scale > 1 ? `短边 ${s.short} ×${s.scale} 超分` : `短边 ${s.short} 原生`,
+    portraitTitle: '数字人形象',
+    reselect: '重新选择',
+    upload: '上传图片',
+    defaultPortraitHint: '默认形象，建议竖向人像。',
+    resolutionLabel: '分辨率（短边）',
+    fitLabel: '长边处理',
+    fitPad: '镜像模糊',
+    fitCrop: '居中裁剪',
+    fitHint: (output: string) => `等比缩放并 32 对齐，输出 ${output}。`,
+    applying: '正在应用',
+    apply: '应用并重新生成',
+    cancel: '取消',
+    appliedNote: '已应用，正在重新预生成',
+    applyFailed: '应用失败',
+    voiceFailed: '音色切换失败',
+    dialogTitle: '对话',
+    langLabel: '对话语言',
+    voiceLabel: '对话音色',
+    voiceGender: (group: string) => /female/i.test(group) ? '女' : /male/i.test(group) ? '男' : group,
+    loadingOption: '正在加载',
+    modelLabel: '对话模型',
+    noModel: '不使用模型（内置回复）',
+    configModels: '配置模型',
+    startDialog: '开始对话',
+    connectingBtn: '正在连接',
+    unmute: '打开麦克风',
+    mute: '静音',
+    stop: '结束',
+    you: '你',
+    avatarName: '洛洛',
+    micDisconnected: '尚未连接麦克风',
+    micMuted: '麦克风已静音',
+    micReady: '可以开口说话',
+    micWaiting: '正在等待麦克风音频',
+    replyGenerating: '正在生成回复',
+    replyListening: '等你说完',
+    replyIntro: '正在自我介绍',
+    replyIdle: '说一句开始对话',
+    stageAria: '数字人画面',
+    timingTitle: '时延明细',
+    timingHeadline: '说完 → 回复',
+    yes: '是',
+    pregen: '预生成',
+    waiting: '等待中',
+    framesUnit: '帧',
+    mEarly: '说话时已开始准备回复',
+    mGeneratedEarly: '说完前收到首窗',
+    mServerPlay: '说完 → 服务端开始播出',
+    mAvatarPlay: '说完 → 洛洛开始回复',
+    mReact: '说完 → 首个反应',
+    mEndpoint: '语音结束检测',
+    mSpeech: '用户语音时长',
+    mDialogue: '文本回复耗时',
+    mTts: '文本转语音耗时（MOSS）',
+    mVidu: 'Vidu 画面生成耗时',
+    mFirstWindow: 'Vidu 首窗耗时',
+    mBuffered: '开播时已生成帧数',
+    mHeld: '续播补帧',
+    mQueued: '确认说完 → 音视频入队',
+    needHttps: '请使用 localhost 或 HTTPS 打开页面以启用麦克风',
+    webrtcClosed: 'WebRTC 连接已断开',
+    connectFailed: '无法连接数字人',
+    modelModalTitle: '配置对话模型',
+    savedModels: '已添加模型',
+    noSavedModels: '暂无自定义模型，请填写下方信息添加。',
+    useBtn: '选用',
+    usingBtn: '当前已选',
+    editBtn: '编辑',
+    deleteBtn: '删除',
+    addModelHeading: '添加 / 编辑模型',
+    modelNameLabel: '显示名称（可选）',
+    modelNamePlaceholder: '例如：DeepSeek / Qwen',
+    endpointLabel: '接口地址（兼容 OpenAI /v1）',
+    modelIdLabel: '模型 ID',
+    apiKeyLabel: 'API Key（可选）',
+    testBtn: '测试接口',
+    testingBtn: '正在测试',
+    testFailed: '接口测试失败',
+    testOk: (ms: number, r: string) => `测试成功 · ${seconds(ms)} · ${r}`,
+    saveAndUse: '保存并选用',
+    resetDraft: '新建',
+    close: '关闭',
+  },
+  en: {
+    appTitle: 'Live Voice Avatar',
+    waitingService: 'Waiting for WebRTC service',
+    stages: {
+      loading: 'Loading model', generating_idle: 'Generating idle loop', generating_intro: 'Generating intro',
+      generating_quick_replies: 'Pregenerating replies',
+      ready: 'Ready', connecting: 'Connecting', intro: 'Introducing', idle: 'Listening',
+      listening: 'Hearing you', endpoint: 'Replying', reacting: 'Thinking', speaking: 'Speaking',
+      error: 'Error', unrecognized: 'Could not hear clearly',
+    } as Record<string, string>,
+    sizeLabel: (s: SizeOption) => s.scale > 1 ? `Short ${s.short} ×${s.scale} SR` : `Short ${s.short} native`,
+    portraitTitle: 'Avatar Portrait',
+    reselect: 'Change',
+    upload: 'Upload',
+    defaultPortraitHint: 'Default portrait. Vertical works best.',
+    resolutionLabel: 'Size (short side)',
+    fitLabel: 'Long side fit',
+    fitPad: 'Mirror blur',
+    fitCrop: 'Center crop',
+    fitHint: (output: string) => `Scaled & 32-aligned, output ${output}.`,
+    applying: 'Applying',
+    apply: 'Apply & Regenerate',
+    cancel: 'Cancel',
+    appliedNote: 'Applied, regenerating…',
+    applyFailed: 'Apply failed',
+    voiceFailed: 'Voice switch failed',
+    dialogTitle: 'Dialogue',
+    langLabel: 'Language',
+    voiceLabel: 'Voice',
+    voiceGender: (group: string) => /female/i.test(group) ? 'Female' : /male/i.test(group) ? 'Male' : group,
+    loadingOption: 'Loading',
+    modelLabel: 'LLM Model',
+    noModel: 'No model (built-in replies)',
+    configModels: 'Models',
+    startDialog: 'Start Dialogue',
+    connectingBtn: 'Connecting',
+    unmute: 'Unmute',
+    mute: 'Mute',
+    stop: 'Stop',
+    you: 'You',
+    avatarName: 'Luo',
+    micDisconnected: 'Microphone not connected',
+    micMuted: 'Microphone muted',
+    micReady: 'Speak anytime',
+    micWaiting: 'Waiting for mic audio',
+    replyGenerating: 'Generating reply',
+    replyListening: 'Listening…',
+    replyIntro: 'Introducing…',
+    replyIdle: 'Say something to start',
+    stageAria: 'Avatar preview',
+    timingTitle: 'Latency',
+    timingHeadline: 'End → Reply',
+    yes: 'Yes',
+    pregen: 'Cached',
+    waiting: 'Waiting',
+    framesUnit: 'frames',
+    mEarly: 'Speculative reply started',
+    mGeneratedEarly: 'First window before endpoint',
+    mServerPlay: 'End → Server playout',
+    mAvatarPlay: 'End → Avatar starts speaking',
+    mReact: 'End → First reaction',
+    mEndpoint: 'Endpoint detection',
+    mSpeech: 'User speech duration',
+    mDialogue: 'LLM reply time',
+    mTts: 'TTS time (MOSS)',
+    mVidu: 'Vidu render time',
+    mFirstWindow: 'Vidu first window',
+    mBuffered: 'Buffered frames at start',
+    mHeld: 'Underrun held frames',
+    mQueued: 'Endpoint → Media queued',
+    needHttps: 'Open via localhost or HTTPS to enable microphone',
+    webrtcClosed: 'WebRTC disconnected',
+    connectFailed: 'Failed to connect',
+    modelModalTitle: 'Configure LLM Models',
+    savedModels: 'Saved Models',
+    noSavedModels: 'No saved models yet. Add one below.',
+    useBtn: 'Use',
+    usingBtn: 'Active',
+    editBtn: 'Edit',
+    deleteBtn: 'Delete',
+    addModelHeading: 'Add / Edit Model',
+    modelNameLabel: 'Display Name (optional)',
+    modelNamePlaceholder: 'e.g. DeepSeek / Qwen',
+    endpointLabel: 'Base URL (OpenAI /v1 compatible)',
+    modelIdLabel: 'Model ID',
+    apiKeyLabel: 'API Key (optional)',
+    testBtn: 'Test',
+    testingBtn: 'Testing',
+    testFailed: 'Test failed',
+    testOk: (ms: number, r: string) => `OK · ${seconds(ms)} · ${r}`,
+    saveAndUse: 'Save & Use',
+    resetDraft: 'New',
+    close: 'Close',
+  },
 };
+
+function loadSavedModels(): SavedModel[] {
+  try {
+    const raw = localStorage.getItem(modelsStorageKey);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadUiLang(): Language {
+  try {
+    return localStorage.getItem(uiLangStorageKey) === 'en' ? 'en' : 'zh';
+  } catch {
+    return 'zh';
+  }
+}
 
 function waitForIce(peer: RTCPeerConnection) {
   return new Promise<void>((resolve) => {
@@ -66,6 +277,12 @@ function AvatarLive() {
   const connection = useRef<Connection | null>(null);
   const activeTurn = useRef<number | undefined>(undefined);
   const clock = useRef<{ offset: number; rtt: number } | null>(null);
+  const picker = useRef<HTMLInputElement>(null);
+  const adopted = useRef(false);
+
+  const [uiLang, setUiLang] = useState<Language>(loadUiLang);
+  const t = copy[uiLang];
+
   const [status, setStatus] = useState<Status | null>(null);
   const [language, setLanguage] = useState<Language>('zh');
   const [stage, setStage] = useState('');
@@ -82,12 +299,38 @@ function AvatarLive() {
   const [timing, setTiming] = useState<ReplyTiming | null>(null);
   const [playout, setPlayout] = useState<'waiting' | 'browser' | 'server'>('waiting');
   const [stageTimes, setStageTimes] = useState<StageTimes>({});
-  const [dialogue, setDialogue] = useState<DialogueConfig>(emptyDialogue);
+
+  // Multiple LLM models; default selected is '' (no model / built-in replies).
+  const [models, setModels] = useState<SavedModel[]>(loadSavedModels);
+  const [selectedModelId, setSelectedModelId] = useState<string>('');
+  const [modelsOpen, setModelsOpen] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [draft, setDraft] = useState<Omit<SavedModel, 'id'>>(emptyDraft);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ text: string; failed: boolean } | null>(null);
   const [dialogueWarning, setDialogueWarning] = useState('');
-  const hasDialogue = Object.values(dialogue).some(value => value.trim());
-  const dialogueComplete = Boolean(dialogue.endpoint.trim() && dialogue.model.trim());
+
+  // Portrait draft
+  const [file, setFile] = useState<File | null>(null);
+  const [preview, setPreview] = useState('');
+  const [size, setSize] = useState('');
+  const [fit, setFit] = useState('pad');
+  const [applying, setApplying] = useState(false);
+  const [portraitNote, setPortraitNote] = useState<{ text: string; failed: boolean } | null>(null);
+  const [poster, setPoster] = useState(() => `${endpoint}/poster?v=0`);
+
+  const activeModel = models.find(item => item.id === selectedModelId) || null;
+  const draftComplete = Boolean(draft.endpoint.trim() && draft.model.trim());
+
+  function changeUiLang(next: Language) {
+    setUiLang(next);
+    try { localStorage.setItem(uiLangStorageKey, next); } catch { /* ignore */ }
+  }
+
+  function persistModels(next: SavedModel[]) {
+    setModels(next);
+    try { localStorage.setItem(modelsStorageKey, JSON.stringify(next)); } catch { /* ignore */ }
+  }
 
   useEffect(() => {
     let active = true;
@@ -95,7 +338,7 @@ function AvatarLive() {
       try {
         const sentAt = performance.now();
         const response = await fetch(`${endpoint}/status`, { cache: 'no-store' });
-        if (!response.ok) throw new Error('WebRTC 服务未启动');
+        if (!response.ok) throw new Error('offline');
         const current: Status = await response.json();
         if (active) {
           const receivedAt = performance.now();
@@ -104,7 +347,15 @@ function AvatarLive() {
             clock.current = { offset: current.server_clock_ms - (sentAt + receivedAt) / 2, rtt };
           }
           setStatus(current);
+          if (current.phase === 'ready' || current.phase === 'error') {
+            setPortraitNote(note => (note && !note.failed ? null : note));
+          }
           if (current.languages.length === 1) setLanguage(current.languages[0]);
+          if (!adopted.current && current.size) {
+            adopted.current = true;
+            setSize(current.size);
+            if (current.fit) setFit(current.fit);
+          }
         }
       } catch {
         if (active) setStatus(null);
@@ -119,6 +370,8 @@ function AvatarLive() {
       connection.current = null;
     };
   }, []);
+
+  useEffect(() => () => { if (preview) URL.revokeObjectURL(preview); }, [preview]);
 
   useEffect(() => {
     if (!timing) return;
@@ -184,8 +437,8 @@ function AvatarLive() {
     resetTiming();
   }
 
-  function updateDialogue(field: keyof DialogueConfig, value: string) {
-    setDialogue(current => ({ ...current, [field]: value }));
+  function updateDraft(field: keyof Omit<SavedModel, 'id'>, value: string) {
+    setDraft(current => ({ ...current, [field]: value }));
     setTestResult(null);
   }
 
@@ -194,16 +447,96 @@ function AvatarLive() {
     setTestResult(null);
     try {
       const response = await fetch(`${endpoint}/llm/test`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(dialogue),
-        signal: AbortSignal.timeout(13000),
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ endpoint: draft.endpoint, model: draft.model, api_key: draft.api_key }),
+        signal: AbortSignal.timeout(25000),
       });
       const result = await response.json();
-      if (!response.ok) throw new Error(result.error || '接口测试失败');
-      setTestResult({ failed: false, text: `测试成功 · ${seconds(result.milliseconds)} · ${result.reply}` });
+      if (!response.ok) throw new Error(result.error || t.testFailed);
+      setTestResult({ failed: false, text: t.testOk(result.milliseconds, result.reply) });
     } catch (failure) {
-      setTestResult({ failed: true, text: failure instanceof Error ? failure.message : '接口测试失败' });
+      setTestResult({ failed: true, text: failure instanceof Error ? failure.message : t.testFailed });
     } finally {
       setTesting(false);
+    }
+  }
+
+  function saveDraftModel() {
+    if (!draftComplete) return;
+    const id = editingId || `m_${Date.now()}`;
+    const saved: SavedModel = {
+      id,
+      name: draft.name.trim() || draft.model.trim(),
+      endpoint: draft.endpoint.trim(),
+      model: draft.model.trim(),
+      api_key: draft.api_key.trim(),
+    };
+    const next = editingId ? models.map(m => (m.id === editingId ? saved : m)) : [...models, saved];
+    persistModels(next);
+    setSelectedModelId(id);
+    setEditingId(null);
+    setDraft(emptyDraft);
+    setTestResult(null);
+  }
+
+  function deleteModel(id: string) {
+    persistModels(models.filter(m => m.id !== id));
+    if (selectedModelId === id) setSelectedModelId('');
+    if (editingId === id) { setEditingId(null); setDraft(emptyDraft); }
+  }
+
+  function pickPortrait(chosen: File | null) {
+    if (!chosen) return;
+    setFile(chosen);
+    setPreview(current => { if (current) URL.revokeObjectURL(current); return URL.createObjectURL(chosen); });
+    setPortraitNote(null);
+  }
+
+  async function applyPortrait() {
+    setApplying(true);
+    setPortraitNote(null);
+    stop();
+    try {
+      const body = new FormData();
+      body.set('size', size);
+      body.set('fit', fit);
+      if (file) body.set('portrait', file, file.name);
+      const response = await fetch(`${endpoint}/portrait`, { method: 'POST', body });
+      if (!response.ok) throw new Error(await response.text());
+      const result: { size?: string; fit?: 'pad' | 'crop'; phase?: string } = await response.json();
+      setFile(null);
+      setPreview(current => { if (current) URL.revokeObjectURL(current); return ''; });
+      setPoster(`${endpoint}/poster?v=${Date.now()}`);
+      setStatus(current => current ? {
+        ...current,
+        ...(result.size !== undefined && { size: result.size }),
+        ...(result.fit !== undefined && { fit: result.fit }),
+        ...(result.phase !== undefined && { phase: result.phase }),
+      } : current);
+      setPortraitNote({ failed: false, text: t.appliedNote });
+    } catch (failure) {
+      setPortraitNote({ failed: true, text: failure instanceof Error ? failure.message : t.applyFailed });
+    } finally {
+      setApplying(false);
+    }
+  }
+
+  async function chooseVoice(voice: string) {
+    setPortraitNote(null);
+    stop();
+    try {
+      const response = await fetch(`${endpoint}/voice`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ voice }),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      const result: { voice?: string; phase?: string } = await response.json();
+      setStatus(current => current ? {
+        ...current,
+        voice: result.voice ?? voice,
+        ...(result.phase !== undefined && { phase: result.phase }),
+      } : current);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : t.voiceFailed);
     }
   }
 
@@ -225,15 +558,15 @@ function AvatarLive() {
     if (event.before_endpoint) setGeneratedEarly(true);
     const { speech_ms: speech, dialogue_ms: dialogue, tts_ms: tts, vidu_ms: vidu,
       first_window_ms: firstWindow, buffered_frames: bufferedFrames, total_frames: totalFrames,
-      underrun_frames: heldFrames, cached } = event;
+      underrun_frames: heldFrames, cached, react_wait_ms: react } = event;
     if (speech !== undefined || dialogue !== undefined || tts !== undefined || vidu !== undefined ||
-      firstWindow !== undefined || bufferedFrames !== undefined) {
+      firstWindow !== undefined || bufferedFrames !== undefined || react !== undefined) {
       setStageTimes(current => ({ ...current,
         ...(speech !== undefined && { speech }), ...(dialogue !== undefined && { dialogue }),
         ...(tts !== undefined && { tts }), ...(vidu !== undefined && { vidu }),
         ...(firstWindow !== undefined && { firstWindow }), ...(bufferedFrames !== undefined && { bufferedFrames }),
         ...(totalFrames !== undefined && { totalFrames }), ...(heldFrames !== undefined && { heldFrames }),
-        ...(cached !== undefined && { cached }),
+        ...(cached !== undefined && { cached }), ...(react !== undefined && { react }),
       }));
     }
     if (event.stage === 'endpoint' && event.turn !== undefined && event.endpoint_detection_ms !== undefined) {
@@ -244,22 +577,32 @@ function AvatarLive() {
       if (event.reusing_speculation === false) {
         setEarly(false);
         setGeneratedEarly(false);
-        setStageTimes({ speech: event.speech_ms });
       }
     }
-    if (event.stage === 'speaking') {
-      const replyMediaTime = connection.current?.proxy ? event.reply_media_time : undefined;
-      setTiming(current => current && current.turn === event.turn
-          ? { ...current, replyMediaTime, queuedMs: event.queued_ms,
-          scheduledMs: event.scheduled_wait_ms }
-        : current);
+    if (event.stage === 'speaking' && event.turn !== undefined) {
+      const turnNumber = event.turn;
+      setTiming(current => {
+        if (!current || current.turn !== turnNumber) return current;
+        const replyMediaTime = event.reply_media_time;
+        if (replyMediaTime !== undefined && player.current && !player.current.paused &&
+            player.current.currentTime >= replyMediaTime) {
+          setDelay(Math.max(0, performance.now() - current.speechEndedAt));
+          setPlayout('browser');
+          return { ...current, replyMediaTime, queuedMs: event.queued_ms };
+        }
+        return {
+          ...current, replyMediaTime, queuedMs: event.queued_ms,
+          scheduledMs: event.queued_ms !== undefined && event.scheduled_wait_ms !== undefined
+            ? event.queued_ms + event.scheduled_wait_ms : undefined,
+        };
+      });
     }
-    if (event.stage === 'llm_fallback' && event.message) setDialogueWarning(event.message);
-    if (event.stage === 'error' && event.message) {
-      setError(event.message);
+    if (event.stage === 'dialogue_warning' && event.message) setDialogueWarning(event.message);
+    if (event.stage === 'error' && event.message) setError(event.message);
+    if (event.stage === 'idle' && player.current) {
       setTiming(null);
     }
-    if (stageLabels[event.stage] && (event.stage !== 'speaking' || !connection.current?.proxy)) setStage(event.stage);
+    if (t.stages[event.stage] && (event.stage !== 'speaking' || !connection.current?.proxy)) setStage(event.stage);
   }
 
   async function connect() {
@@ -273,10 +616,12 @@ function AvatarLive() {
     setEarly(false);
     setGeneratedEarly(false);
     resetTiming();
-    const llm = hasDialogue ? dialogue : null;
+    const llm: DialogueConfig | null = activeModel
+      ? { endpoint: activeModel.endpoint, model: activeModel.model, api_key: activeModel.api_key }
+      : null;
     let audio: AudioContext | undefined;
     try {
-      if (!navigator.mediaDevices?.getUserMedia) throw new Error('请使用 localhost 或 HTTPS 打开页面以启用麦克风');
+      if (!navigator.mediaDevices?.getUserMedia) throw new Error(t.needHttps);
       if (status?.proxy_origins?.includes(location.origin)) {
         audio = new AudioContext();
         void audio.resume().catch(() => {});
@@ -316,7 +661,7 @@ function AvatarLive() {
         if (peer.connectionState === 'connected') { setConnected(true); setConnecting(false); }
         if (['failed', 'closed'].includes(peer.connectionState)) {
           stop();
-          setError('WebRTC 连接已断开');
+          setError(t.webrtcClosed);
         }
       };
       channel.onmessage = (message) => { if (connection.current === current) onEvent(JSON.parse(message.data)); };
@@ -334,80 +679,244 @@ function AvatarLive() {
     } catch (failure) {
       if (!connection.current && audio && audio.state !== 'closed') void audio.close();
       stop();
-      setError(failure instanceof Error ? failure.message : String(failure));
+      setError(failure instanceof Error ? failure.message : t.connectFailed);
     }
   }
 
-  const visualStage = stage === 'endpoint' && playout !== 'waiting' ? 'speaking' : stage;
-  const label = stageLabels[visualStage || status?.phase || ''] || '等待本地 WebRTC 服务';
-  const canConnect = status?.phase === 'ready' && !status.busy && !connecting && !connected && (!hasDialogue || dialogueComplete);
-  const micLabel = !connected ? '尚未连接麦克风' : muted ? '麦克风已静音' : micReceiving ? '可以开口说话' : '正在等待麦克风音频';
-  const replyLabel = stage === 'endpoint' ? '正在生成回复' : stage === 'listening' ? '等你说完' : stage === 'intro' ? '正在自我介绍' : '说一句开始对话';
+  const visualStage = (stage === 'endpoint' || stage === 'reacting') && playout !== 'waiting' ? 'speaking' : stage;
+  const phase = visualStage || status?.phase || '';
+  const label = t.stages[phase] || t.waitingService;
+  const ready = status?.phase === 'ready';
+  const canConnect = ready && !status.busy && !connecting && !connected && !applying;
+  const chipState = !status || status.phase === 'error' || error ? 'error' : connected ? 'live' : ready ? 'idle' : 'busy';
+  const micLabel = !connected ? t.micDisconnected : muted ? t.micMuted : micReceiving ? t.micReady : t.micWaiting;
+  const replyLabel = stage === 'endpoint' || stage === 'reacting'
+    ? t.replyGenerating : stage === 'listening' ? t.replyListening : stage === 'intro' ? t.replyIntro : t.replyIdle;
+  const sizes = status?.sizes || [];
+  const pending = Boolean(file) || (size && size !== status?.size) || (status?.fit !== undefined && fit !== status.fit);
+  const output = status?.output_width ? `${status.output_width} × ${status.output_height}` : '—';
+  const voices = status?.voices || [];
+  const headline = delay !== null ? `${(delay / 1000).toFixed(2)} s` : '—';
 
-  return <main className="live-shell">
-    <header className="live-header"><strong>LocAvatar</strong><span className="header-divider" /><span>语音互动</span></header>
+  return <div className="live-shell">
+    <header className="live-bar">
+      <span className="brand"><LogoMark size={22} /><b>LocAvatar</b></span>
+      <span className="divider" />
+      <span className="page">{t.appTitle}</span>
+      <span className="spacer" />
+      <div className="segmented lang-switch" role="group" aria-label="UI language">
+        <button type="button" aria-pressed={uiLang === 'zh'} onClick={() => changeUiLang('zh')}>中文</button>
+        <button type="button" aria-pressed={uiLang === 'en'} onClick={() => changeUiLang('en')}>EN</button>
+      </div>
+      <span className="chip" data-state={chipState}>{label}</span>
+    </header>
+
     <div className="live-layout">
-      <section className="live-stage" aria-label="数字人画面">
-        <video ref={player} poster={`${endpoint}/poster`} playsInline autoPlay onClick={() => void player.current?.play().catch(() => {})} />
-        <div className="live-overlay"><span className={connected ? 'status-dot active' : 'status-dot'} />{label}</div>
-        <div className="live-format"><Video size={15} /> 576 × 960 <span>24 fps</span></div>
-      </section>
-      <section className="live-panel">
-        <div className="live-title"><AudioLines size={25} /><h1>和洛洛对话</h1></div>
-        <p className="live-description">点击「开始对话」并授权麦克风。连上后洛洛会先自我介绍，然后可以问她「你是谁」或「现在几点」。</p>
-        <div className="live-control">
-          <label htmlFor="live-language">对话语言</label>
-          <select id="live-language" value={language} disabled={connected || connecting} onChange={(event) => setLanguage(event.target.value as Language)}>
-            {(status?.languages || ['zh', 'en']).map(option => <option value={option} key={option}>{option === 'zh' ? '普通话' : 'English'}</option>)}
-          </select>
-        </div>
-        <details className="live-llm">
-          <summary>实时 LLM 接口 <span>{hasDialogue ? '自定义' : '内置回复'}</span></summary>
-          <p>支持兼容 Chat Completions 的接口。留空时使用内置回复，由 Piper 朗读。</p>
-          <p>启用后，识别文本和近期对话会发送到该接口。配置仅在当前页面保留。</p>
-          <fieldset disabled={connected || connecting || testing}>
-            <label>接口地址<input type="url" placeholder="https://你的服务/v1" value={dialogue.endpoint} maxLength={1024} onChange={event => updateDialogue('endpoint', event.target.value)} /></label>
-            <label>模型 ID<input value={dialogue.model} maxLength={256} onChange={event => updateDialogue('model', event.target.value)} /></label>
-            <label>API Key（可选）<input type="password" autoComplete="off" value={dialogue.api_key} maxLength={2048} onChange={event => updateDialogue('api_key', event.target.value)} /></label>
-            <div className="live-buttons">
-              <button type="button" className="live-secondary" disabled={!dialogueComplete} onClick={() => void testDialogue()}>{testing ? '正在测试' : '测试接口'}</button>
-              <button type="button" className="live-secondary" disabled={!hasDialogue} onClick={() => { setDialogue(emptyDialogue); setTestResult(null); }}>清空</button>
+      <div className="live-column">
+        <section className="card">
+          <h2><UserRound size={15} />{t.portraitTitle}<span className="hint">{status?.avatar_width ? `${status.avatar_width} × ${status.avatar_height}` : ''}</span></h2>
+          <div className="portrait-row">
+            <div className="portrait-thumb"><img src={preview || poster} alt={t.portraitTitle} /></div>
+            <div>
+              <input ref={picker} type="file" accept="image/*" hidden
+                onChange={event => pickPortrait(event.target.files?.[0] || null)} />
+              <div className="row">
+                <button className="btn btn-quiet" disabled={applying} onClick={() => picker.current?.click()}>
+                  <Upload size={14} />{file ? t.reselect : t.upload}
+                </button>
+                <button className="btn btn-primary" disabled={!pending || applying} onClick={() => void applyPortrait()}>
+                  {applying ? t.applying : t.apply}
+                </button>
+                {pending && !applying && <button className="btn btn-quiet" onClick={() => {
+                  setFile(null);
+                  setPreview(current => { if (current) URL.revokeObjectURL(current); return ''; });
+                  setSize(status?.size || '');
+                  setFit(status?.fit || 'pad');
+                }}>{t.cancel}</button>}
+              </div>
+              <p className="portrait-note">{file ? file.name : t.defaultPortraitHint}</p>
             </div>
-          </fieldset>
-          {testResult && <p role="status" className={testResult.failed ? 'live-error' : undefined}>{testResult.text}</p>}
+          </div>
+          <div className="field-row" style={{ marginTop: 8 }}>
+            <label className="field">
+              <span>{t.resolutionLabel}</span>
+              <select value={size} disabled={applying || !sizes.length} onChange={event => setSize(event.target.value)}>
+                {sizes.map(option => <option key={option.key} value={option.key}>{t.sizeLabel(option)}</option>)}
+              </select>
+            </label>
+            <div className="field">
+              <span>{t.fitLabel}</span>
+              <div className="segmented">
+                <button type="button" aria-pressed={fit === 'pad'} disabled={applying} onClick={() => setFit('pad')}>{t.fitPad}</button>
+                <button type="button" aria-pressed={fit === 'crop'} disabled={applying} onClick={() => setFit('crop')}>{t.fitCrop}</button>
+              </div>
+            </div>
+          </div>
+          <p className="portrait-note" style={{ marginTop: 6 }}>{t.fitHint(output)}</p>
+          {portraitNote && <p className={portraitNote.failed ? 'live-note error' : 'live-note ok'} role="status">{portraitNote.text}</p>}
+        </section>
+
+        <section className="card">
+          <h2><MessageSquare size={15} />{t.dialogTitle}</h2>
+          <div className="field-row">
+            <label className="field">
+              <span>{t.langLabel}</span>
+              <select value={language} disabled={connected || connecting} onChange={event => setLanguage(event.target.value as Language)}>
+                {(status?.languages || ['zh', 'en']).map(option => (
+                  <option value={option} key={option}>{option === 'zh' ? '普通话' : 'English'}</option>
+                ))}
+              </select>
+            </label>
+            <label className="field">
+              <span>{t.voiceLabel}</span>
+              <select value={status?.voice || ''} disabled={!voices.length || !ready || connected || connecting}
+                onChange={event => void chooseVoice(event.target.value)}>
+                {voices.length ? voices.map(voice => {
+                  const gender = voice.group ? t.voiceGender(voice.group) : '';
+                  return <option key={voice.key} value={voice.key}>
+                    {gender ? `${voice.name}（${gender}）` : voice.name}
+                  </option>;
+                }) : <option value="">{t.loadingOption}</option>}
+              </select>
+            </label>
+          </div>
+
+          <label className="field" style={{ marginTop: 8 }}>
+            <span>{t.modelLabel}</span>
+            <div className="model-row">
+              <select value={selectedModelId} disabled={connected || connecting}
+                onChange={event => setSelectedModelId(event.target.value)}>
+                <option value="">{t.noModel}</option>
+                {models.map(item => (
+                  <option key={item.id} value={item.id}>{item.name || item.model}</option>
+                ))}
+              </select>
+              <button type="button" className="btn btn-quiet" onClick={() => setModelsOpen(true)}>
+                <Plus size={14} />{t.configModels}
+              </button>
+            </div>
+          </label>
+
+          <div className="row" style={{ marginTop: 8 }}>
+            {connected ? <>
+              <button className="btn btn-primary" onClick={() => {
+                for (const track of connection.current?.microphone.getAudioTracks() || []) track.enabled = muted;
+                setMuted(!muted);
+              }}>{muted ? <MicOff size={15} /> : <Mic size={15} />}{muted ? t.unmute : t.mute}</button>
+              <button className="btn btn-quiet" onClick={stop}><Square size={13} />{t.stop}</button>
+            </> : <button className="btn btn-primary btn-wide" onClick={() => void connect()} disabled={!canConnect}>
+              <Mic size={15} />{connecting ? t.connectingBtn : t.startDialog}
+            </button>}
+          </div>
+          {(error || status?.error) && <p className="live-note error" role="alert">{error || status?.error}</p>}
+          {dialogueWarning && <p className="live-note error" role="status">{dialogueWarning}</p>}
+          <div className="live-dialog" aria-live="polite" style={{ marginTop: 8 }}>
+            <div><span>{t.you}</span><p className={transcript ? undefined : 'placeholder'}>{transcript || (stage === 'unrecognized' ? t.stages.unrecognized : micLabel)}</p></div>
+            <div><span>{t.avatarName}</span><p className={reply ? undefined : 'placeholder'}>{reply || replyLabel}</p></div>
+          </div>
+        </section>
+      </div>
+
+      <div className="live-preview">
+        <section className="live-stage" aria-label={t.stageAria}>
+          <video ref={player} poster={poster} playsInline autoPlay
+            style={status?.output_width ? { aspectRatio: `${status.output_width} / ${status.output_height}` } : undefined}
+            onClick={() => void player.current?.play().catch(() => {})} />
+          <div className="live-badge top"><span className={connected ? 'dot active' : 'dot'} />{label}</div>
+          <div className="live-badge bottom">{output}<em>24 fps</em></div>
+        </section>
+
+        <details className="live-log">
+          <summary>
+            <ChevronRight className="caret" size={14} />
+            <Gauge size={14} />{t.timingTitle}
+            <span className="headline">{t.timingHeadline} {headline}</span>
+          </summary>
+          <dl className="live-metrics">
+            <div><dt>{t.mEarly}</dt><dd>{early ? t.yes : '—'}</dd></div>
+            <div><dt>{t.mGeneratedEarly}</dt><dd>{generatedEarly ? t.yes : '—'}</dd></div>
+            <div><dt>{playout === 'server' ? t.mServerPlay : t.mAvatarPlay}</dt><dd>{seconds(delay)}{delay !== null && playout === 'waiting' ? ` · ${t.waiting}` : ''}</dd></div>
+            <div><dt>{t.mReact}</dt><dd>{seconds(stageTimes.react)}</dd></div>
+            <div><dt>{t.mEndpoint}</dt><dd>{seconds(timing?.endpointMs)}</dd></div>
+            <div><dt>{t.mSpeech}</dt><dd>{seconds(stageTimes.speech)}</dd></div>
+            <div><dt>{t.mDialogue}</dt><dd>{seconds(stageTimes.dialogue)}</dd></div>
+            <div><dt>{t.mTts}</dt><dd>{stageTimes.cached ? t.pregen : seconds(stageTimes.tts)}</dd></div>
+            <div><dt>{t.mVidu}</dt><dd>{stageTimes.cached ? t.pregen : seconds(stageTimes.vidu)}</dd></div>
+            <div><dt>{t.mFirstWindow}</dt><dd>{stageTimes.cached ? t.pregen : seconds(stageTimes.firstWindow)}</dd></div>
+            <div><dt>{t.mBuffered}</dt><dd>{stageTimes.bufferedFrames === undefined ? '—' : `${stageTimes.bufferedFrames} / ${stageTimes.totalFrames}`}</dd></div>
+            <div><dt>{t.mHeld}</dt><dd>{stageTimes.heldFrames === undefined ? '—' : `${stageTimes.heldFrames} ${t.framesUnit}`}</dd></div>
+            <div><dt>{t.mQueued}</dt><dd>{seconds(timing?.queuedMs)}</dd></div>
+          </dl>
         </details>
-        <div className="live-buttons">
-          {connected ? <>
-            <button className="live-primary" onClick={() => {
-              for (const track of connection.current?.microphone.getAudioTracks() || []) track.enabled = muted;
-              setMuted(!muted);
-            }}>{muted ? <MicOff size={18} /> : <Mic size={18} />}{muted ? '打开麦克风' : '静音'}</button>
-            <button className="live-secondary" onClick={stop}><Square size={15} />结束</button>
-          </> : <button className="live-primary" onClick={() => void connect()} disabled={!canConnect}><Mic size={18} />{connecting ? '正在连接' : '开始对话'}</button>}
-        </div>
-        {(error || status?.error) && <p className="live-error" role="alert">{error || status?.error}</p>}
-        {dialogueWarning && <p className="live-error" role="status">{dialogueWarning}</p>}
-        <div className="live-dialog" aria-live="polite">
-          <div><span>你</span><p>{transcript || (stage === 'unrecognized' ? stageLabels.unrecognized : micLabel)}</p></div>
-          <div><span>洛洛</span><p>{reply || replyLabel}</p></div>
-        </div>
-        <dl className="live-metrics">
-          <div><dt>说话时已开始生成</dt><dd>{early ? '是' : '—'}</dd></div>
-          <div><dt>说完前收到首窗</dt><dd>{generatedEarly ? '是' : '—'}</dd></div>
-          <div><dt>{playout === 'server' ? '说完 → 服务端开始播出' : '说完 → 洛洛开始回复'}</dt><dd>{seconds(delay)}{delay !== null && playout === 'waiting' ? ' · 等待中' : ''}</dd></div>
-          <div><dt>语音结束检测</dt><dd>{seconds(timing?.endpointMs)}</dd></div>
-          <div><dt>用户语音时长</dt><dd>{seconds(stageTimes.speech)}</dd></div>
-          <div><dt>文本回复耗时</dt><dd>{seconds(stageTimes.dialogue)}</dd></div>
-          <div><dt>文本转语音耗时（Piper）</dt><dd>{stageTimes.cached ? '预生成' : seconds(stageTimes.tts)}</dd></div>
-          <div><dt>Vidu 画面生成耗时</dt><dd>{stageTimes.cached ? '预生成' : seconds(stageTimes.vidu)}</dd></div>
-          <div><dt>Vidu 首窗耗时</dt><dd>{stageTimes.cached ? '预生成' : seconds(stageTimes.firstWindow)}</dd></div>
-          <div><dt>开播时已生成帧数</dt><dd>{stageTimes.bufferedFrames === undefined ? '—' : `${stageTimes.bufferedFrames} / ${stageTimes.totalFrames}`}</dd></div>
-          <div><dt>续播补帧</dt><dd>{stageTimes.heldFrames === undefined ? '—' : `${stageTimes.heldFrames} 帧`}</dd></div>
-          <div><dt>确认说完 → 音视频入队</dt><dd>{seconds(timing?.queuedMs)}</dd></div>
-        </dl>
-      </section>
+      </div>
     </div>
-  </main>;
+
+    {modelsOpen && <div className="sheet-backdrop" role="dialog" aria-modal="true" aria-label={t.modelModalTitle}
+      onClick={event => { if (event.target === event.currentTarget) setModelsOpen(false); }}>
+      <div className="sheet">
+        <header>
+          <h2>{t.modelModalTitle}</h2>
+          <button className="icon-btn" aria-label={t.close} onClick={() => setModelsOpen(false)}><X size={16} /></button>
+        </header>
+        <div>
+          <section className="card">
+            <h2>{t.savedModels}</h2>
+            {models.length ? <div className="model-list">
+              {models.map(item => (
+                <div className="model-item" key={item.id} data-active={selectedModelId === item.id}>
+                  <div className="info">
+                    <b>{item.name || item.model}</b>
+                    <span>{item.model} · {item.endpoint}</span>
+                  </div>
+                  <button type="button" className="btn btn-quiet" disabled={connected || connecting}
+                    onClick={() => setSelectedModelId(selectedModelId === item.id ? '' : item.id)}>
+                    {selectedModelId === item.id ? t.usingBtn : t.useBtn}
+                  </button>
+                  <button type="button" className="btn btn-quiet" onClick={() => {
+                    setEditingId(item.id);
+                    setDraft({ name: item.name, endpoint: item.endpoint, model: item.model, api_key: item.api_key });
+                    setTestResult(null);
+                  }}>{t.editBtn}</button>
+                  <button type="button" className="icon-btn" aria-label={t.deleteBtn} onClick={() => deleteModel(item.id)}>
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+              ))}
+            </div> : <p>{t.noSavedModels}</p>}
+          </section>
+
+          <section className="card">
+            <h2>{t.addModelHeading}</h2>
+            <fieldset disabled={testing}>
+              <label className="field"><span>{t.modelNameLabel}</span>
+                <input type="text" placeholder={t.modelNamePlaceholder} value={draft.name} maxLength={64}
+                  onChange={event => updateDraft('name', event.target.value)} /></label>
+              <label className="field"><span>{t.endpointLabel}</span>
+                <input type="url" placeholder="https://api.example.com/v1" value={draft.endpoint} maxLength={1024}
+                  onChange={event => updateDraft('endpoint', event.target.value)} /></label>
+              <label className="field"><span>{t.modelIdLabel}</span>
+                <input type="text" value={draft.model} maxLength={256}
+                  onChange={event => updateDraft('model', event.target.value)} /></label>
+              <label className="field"><span>{t.apiKeyLabel}</span>
+                <input type="password" autoComplete="off" value={draft.api_key} maxLength={2048}
+                  onChange={event => updateDraft('api_key', event.target.value)} /></label>
+              <div className="row" style={{ marginTop: 4 }}>
+                <button type="button" className="btn btn-primary" disabled={!draftComplete} onClick={saveDraftModel}>
+                  {t.saveAndUse}
+                </button>
+                <button type="button" className="btn btn-quiet" disabled={!draftComplete} onClick={() => void testDialogue()}>
+                  {testing ? t.testingBtn : t.testBtn}
+                </button>
+                <button type="button" className="btn btn-quiet"
+                  onClick={() => { setEditingId(null); setDraft(emptyDraft); setTestResult(null); }}>{t.resetDraft}</button>
+              </div>
+            </fieldset>
+            {testResult && <p role="status" className={testResult.failed ? 'live-note error' : 'live-note ok'}>{testResult.text}</p>}
+          </section>
+        </div>
+      </div>
+    </div>}
+  </div>;
 }
 
 createRoot(document.getElementById('root')!).render(<AvatarLive />);

@@ -95,11 +95,45 @@ __device__ float warp_sum(float value) {
 }
 
 template<bool Scaled>
-__global__ void rms_kernel(const BF16* input, const void* scale, const BF16* residual,
-                           BF16* output, int hidden, int prefix, int start) {
+__global__ void rms_kernel(const BF16* __restrict__ input, const void* __restrict__ scale,
+                           const BF16* __restrict__ residual, BF16* __restrict__ output,
+                           int hidden, int prefix, int start) {
     __shared__ float sums[threads / 32], inverse;
     const int lane = threadIdx.x;
     const int64_t base = int64_t(blockIdx.x) * hidden;
+    if (hidden == 4096) {
+        float cached[16];
+        float sum = 0.f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const float value = __bfloat162float(input[base + i * threads + lane]);
+            cached[i] = value;
+            sum += value * value;
+        }
+        sum = warp_sum(sum);
+        if (lane % 32 == 0) sums[lane / 32] = sum;
+        __syncthreads();
+        if (lane < 32) {
+            sum = warp_sum(lane < threads / 32 ? sums[lane] : 0.f);
+            if (lane == 0) inverse = rsqrtf(sum * (1.f / 4096.f) + 1e-6f);
+        }
+        __syncthreads();
+        const float inv = inverse;
+        const int row = (Scaled && prefix && int(blockIdx.x) + start >= prefix) ? 1 : 0;
+        const float* fscale = Scaled ? static_cast<const float*>(scale) + row * 4096 : nullptr;
+        const BF16* bscale = Scaled ? nullptr : static_cast<const BF16*>(scale);
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const int channel = i * threads + lane;
+            float value = cached[i] * inv;
+            if constexpr (Scaled) value *= fscale[channel];
+            else value *= __bfloat162float(bscale[channel]);
+            auto rounded = __float2bfloat16_rn(value);
+            if (residual) rounded = bf16_add(residual[base + channel], rounded);
+            output[base + channel] = rounded;
+        }
+        return;
+    }
     float sum = 0.f;
     for (int channel = lane; channel < hidden; channel += threads) {
         const float value = __bfloat162float(input[base + channel]);

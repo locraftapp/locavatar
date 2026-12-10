@@ -7,6 +7,7 @@
 #include <ATen/autocast_mode.h>
 #include <c10/core/InferenceMode.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -151,7 +152,7 @@ public:
             // cuDNN's NHWC kernels are markedly faster than NCHW on Turing; keep decoder conv
             // weights in channels-last so at::conv3d/conv2d dispatch to them. The encoder still
             // runs its layout-shuffling shortcut in NCDHW, so it keeps NCHW weights.
-            if (decoder_) {
+            if (decoder_ && !key.ends_with("gamma")) {
                 if (tensor.dim() == 5) tensor = tensor.contiguous(at::MemoryFormat::ChannelsLast3d);
                 else if (tensor.dim() == 4) tensor = tensor.contiguous(at::MemoryFormat::ChannelsLast);
             }
@@ -168,7 +169,8 @@ public:
         const auto height = pixels.size(3) / 2;
         const auto width = pixels.size(4) / 2;
         auto hidden = pixels.reshape({1, 3, 1, height, 2, width, 2})
-                          .permute({0, 1, 6, 4, 2, 3, 5}).reshape({1, 12, 1, height, width});
+                          .permute({0, 1, 6, 4, 2, 3, 5}).reshape({1, 12, 1, height, width})
+                          .to(at::kBFloat16).contiguous(at::MemoryFormat::ChannelsLast3d);
         hidden = conv3(hidden, "encoder.conv1");
         for (int level = 0; level < 4; ++level) {
             const auto group = "encoder.downsamples." + std::to_string(level) + ".downsamples.";
@@ -179,19 +181,20 @@ public:
             const int temporal = level == 1 || level == 2 ? 2 : 1;
             if (spatial == 2) {
                 auto frames = hidden.transpose(1, 2).squeeze(0);
-                frames = at::constant_pad_nd(frames, {0, 1, 0, 1});
+                frames = at::constant_pad_nd(frames, {0, 1, 0, 1}).contiguous(at::MemoryFormat::ChannelsLast);
                 hidden = conv2(frames, group + "2.resample.1", 2, 0).unsqueeze(0).transpose(1, 2);
             }
             auto shortcut = temporal == 2 ? at::constant_pad_nd(input, {0, 0, 0, 0, 1, 0}) : input;
             const auto out_h = hidden.size(3), out_w = hidden.size(4), out_channels = hidden.size(1);
             shortcut = shortcut.reshape({1, input.size(1), 1, temporal, out_h, spatial, out_w, spatial})
                            .permute({0, 1, 3, 5, 7, 2, 4, 6})
-                           .reshape({1, out_channels, -1, 1, out_h, out_w}).mean(2);
+                           .reshape({1, out_channels, -1, 1, out_h, out_w}).mean(2)
+                           .contiguous(at::MemoryFormat::ChannelsLast3d);
             hidden = hidden + shortcut;
         }
-        hidden = middle(hidden, "encoder.middle.");
-        hidden = conv3(at::silu(norm(hidden, "encoder.head.0")), "encoder.head.2");
-        return ((conv3(hidden, "conv1").slice(1, 0, channels) - center_) * inverse_std_).to(at::kFloat);
+            hidden = middle(hidden, "encoder.middle.");
+            hidden = conv3(norm_silu(hidden, "encoder.head.0"), "encoder.head.2");
+            return ((conv3(hidden, "conv1").slice(1, 0, channels) - center_) * inverse_std_).to(at::kFloat);
     }
 
     Tensor decode(const Tensor& latent) {
@@ -202,7 +205,7 @@ public:
         resolution_ = dims;
         auto projected = [&] {
             VaeScope scope("conv2");
-            return conv3(latent.to(compute_dtype_) / inverse_std_ + center_, "conv2");
+            return conv3((latent.to(compute_dtype_) / inverse_std_ + center_).contiguous(at::MemoryFormat::ChannelsLast3d), "conv2");
         }();
         std::vector<Tensor> decoded;
         for (int64_t index = 0; index < projected.size(2); ++index) {
@@ -232,9 +235,10 @@ public:
                 const auto height = hidden.size(3), width = hidden.size(4);
                 {
                     VaeScope scope("spatial_upsample");
-                    auto spatial = hidden.transpose(1, 2).reshape({frames, depth, height, width});
-                    spatial = at::_upsample_nearest_exact2d(spatial, {height * 2, width * 2}, 2.0, 2.0)
-                                  .contiguous(at::MemoryFormat::ChannelsLast);
+                    auto spatial = hidden.transpose(1, 2).squeeze(0);
+                    if (!spatial.is_contiguous(at::MemoryFormat::ChannelsLast))
+                        spatial = spatial.contiguous(at::MemoryFormat::ChannelsLast);
+                    spatial = at::_upsample_nearest_exact2d(spatial, {height * 2, width * 2}, 2.0, 2.0);
                     hidden = conv2(spatial, group + "3.resample.1", 1, 1)
                                  .unsqueeze(0).transpose(1, 2);
                 }
@@ -249,6 +253,15 @@ public:
                             input.data_ptr(), hidden.data_ptr(), static_cast<int>(input.size(1)),
                             static_cast<int>(depth), static_cast<int>(hidden.size(2)), skip_t, temporal,
                             static_cast<int>(height), static_cast<int>(width),
+                            c10::cuda::getCurrentCUDAStream().stream());
+                    } else if (hidden.scalar_type() == at::kBFloat16 && input.scalar_type() == at::kBFloat16 &&
+                               hidden.is_contiguous(at::MemoryFormat::ChannelsLast3d) &&
+                               input.is_contiguous(at::MemoryFormat::ChannelsLast3d)) {
+                        vidu::vae_add_upsample_shortcut_bf16_cl(
+                            input.data_ptr(), hidden.data_ptr(),
+                            static_cast<int>(input.size(1)), static_cast<int>(depth),
+                            static_cast<int>(source_frames), static_cast<int>(hidden.size(2)),
+                            skip_t, temporal, static_cast<int>(height), static_cast<int>(width),
                             c10::cuda::getCurrentCUDAStream().stream());
                     } else {
                         auto shortcut = at::repeat_interleave(input, depth * temporal * 4 / input.size(1), 1)
@@ -269,6 +282,7 @@ public:
         for (const auto& entry : decoded) total_frames += entry.size(2);
         const auto height = decoded.front().size(3), width = decoded.front().size(4);
         auto output = at::empty({total_frames, 3, height * 2, width * 2}, cuda_options(at::kFloat, device_));
+        auto stream = c10::cuda::getCurrentCUDAStream().stream();
         int64_t frame_offset = 0;
         for (const auto& entry : decoded) {
             auto channels_last = entry.is_contiguous(at::MemoryFormat::ChannelsLast3d)
@@ -276,8 +290,11 @@ public:
             if (channels_last.scalar_type() == at::kHalf) {
                 vidu::vae_decode_finalize_f16_cl_to_fp32_nchw(
                     channels_last.data_ptr(), output.narrow(0, frame_offset, channels_last.size(2)).data_ptr<float>(),
-                    static_cast<int>(channels_last.size(2)), static_cast<int>(height), static_cast<int>(width),
-                    c10::cuda::getCurrentCUDAStream().stream());
+                    static_cast<int>(channels_last.size(2)), static_cast<int>(height), static_cast<int>(width), stream);
+            } else if (channels_last.scalar_type() == at::kBFloat16) {
+                vidu::vae_decode_finalize_bf16_cl_to_fp32_nchw(
+                    channels_last.data_ptr(), output.narrow(0, frame_offset, channels_last.size(2)).data_ptr<float>(),
+                    static_cast<int>(channels_last.size(2)), static_cast<int>(height), static_cast<int>(width), stream);
             } else {
                 auto shuffled = channels_last.to(at::MemoryFormat::Contiguous)
                     .reshape({1, 3, 2, 2, channels_last.size(2), height, width})
@@ -391,6 +408,15 @@ private:
                                              c10::cuda::getCurrentCUDAStream().stream());
             return unpacked;
         }
+        if (output.scalar_type() == at::kBFloat16 && output.is_contiguous(at::MemoryFormat::ChannelsLast3d)) {
+            auto unpacked = at::empty({1, depth, frames * 2, height, width}, output.options(),
+                                      at::MemoryFormat::ChannelsLast3d);
+            vidu::vae_temporal_unpack_bf16_cl(output.data_ptr(), unpacked.data_ptr(),
+                                              static_cast<int>(frames), static_cast<int>(height),
+                                              static_cast<int>(width), static_cast<int>(depth),
+                                              c10::cuda::getCurrentCUDAStream().stream());
+            return unpacked;
+        }
         return output.reshape({1, 2, depth, frames, height, width})
             .permute({0, 2, 3, 1, 4, 5}).reshape({1, depth, frames * 2, height, width});
     }
@@ -398,8 +424,8 @@ private:
     Tensor norm_impl(const Tensor& input, const std::string& name, bool apply_silu) const {
         const auto& gamma = weight(name + ".gamma");
         const int channels_per_pixel = static_cast<int>(input.size(1));
+        auto stream = c10::cuda::getCurrentCUDAStream().stream();
         if (input.scalar_type() == at::kHalf) {
-            auto stream = c10::cuda::getCurrentCUDAStream().stream();
             if (input.dim() == 5 && input.is_contiguous(at::MemoryFormat::ChannelsLast3d)) {
                 auto output = at::empty_like(input, at::MemoryFormat::ChannelsLast3d);
                 vidu::vae_rms_norm_f16_cl(input.data_ptr(), gamma.data_ptr(), output.data_ptr(),
@@ -412,6 +438,27 @@ private:
                                           input.numel() / channels_per_pixel, channels_per_pixel, apply_silu, stream);
                 return output;
             }
+        }
+        if (input.scalar_type() == at::kBFloat16) {
+            if (input.dim() == 5 && input.is_contiguous(at::MemoryFormat::ChannelsLast3d)) {
+                auto output = at::empty_like(input, at::MemoryFormat::ChannelsLast3d);
+                vidu::vae_rms_norm_bf16_cl(input.data_ptr(), gamma.data_ptr(), output.data_ptr(),
+                                           input.numel() / channels_per_pixel, channels_per_pixel, apply_silu, stream);
+                return output;
+            }
+            if (input.dim() == 4 && input.is_contiguous(at::MemoryFormat::ChannelsLast)) {
+                auto output = at::empty_like(input, at::MemoryFormat::ChannelsLast);
+                vidu::vae_rms_norm_bf16_cl(input.data_ptr(), gamma.data_ptr(), output.data_ptr(),
+                                           input.numel() / channels_per_pixel, channels_per_pixel, apply_silu, stream);
+                return output;
+            }
+            auto src = input.contiguous();
+            auto output = at::empty_like(src);
+            const int outer = static_cast<int>(src.size(0));
+            const int spatial = static_cast<int>(src.numel() / (int64_t(outer) * channels_per_pixel));
+            vidu::vae_rms_norm_bf16(src.data_ptr(), gamma.data_ptr(), output.data_ptr(),
+                                    outer, channels_per_pixel, spatial, apply_silu, stream);
+            return output;
         }
         auto hidden = (input / at::norm(input, at::Scalar(2.0), {1}, true).clamp_min(1e-12)) *
                       std::sqrt(static_cast<double>(input.size(1))) * gamma;

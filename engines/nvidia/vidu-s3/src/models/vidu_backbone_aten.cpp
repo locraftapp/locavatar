@@ -99,27 +99,33 @@ h3::Tensor modifiers(h3::SafetensorsLoader& checkpoint, const std::string& name,
     return copy_cpu(at::cat(result, 0)).to_cuda();
 }
 
+h3::Tensor cudnn_attend(const h3::Tensor& query, const h3::Tensor& key, const h3::Tensor& value) {
+    c10::InferenceMode inference;
+    c10::cuda::CUDAStreamGuard stream(c10::cuda::getDefaultCUDAStream());
+    const auto output = at::scaled_dot_product_attention(
+        view(query).unsqueeze(0), view(key).unsqueeze(0), view(value).unsqueeze(0));
+    h3::Tensor result({query.size(1), query.size(0) * query.size(2)}, h3::DataType::BF16, h3::Backend::CUDA);
+    view(result).view({query.size(1), query.size(0), query.size(2)}).copy_(output.squeeze(0).transpose(0, 1));
+    return result;
+}
+
 h3::Tensor attend(const h3::Tensor& query, const std::vector<const h3::Tensor*>& keys, const std::vector<const h3::Tensor*>& values) {
     c10::InferenceMode inference;
     c10::cuda::CUDAGuard device_guard(query.device());
     c10::cuda::CUDAStreamGuard stream(c10::cuda::getDefaultCUDAStream(query.device()));
-    const auto heads = [](const at::Tensor& sequence) { return sequence.transpose(0, 1).unsqueeze(0); };
     const auto pack = [&](const std::vector<const h3::Tensor*>& parts) {
-        if (parts.size() == 1) return heads(view(*parts.front()).transpose(0, 1).contiguous());
-        std::vector<at::Tensor> rows;
-        rows.reserve(parts.size());
-        for (const auto* part : parts) rows.push_back(view(*part).transpose(0, 1));
-        return heads(at::cat(rows, 0));
+        if (parts.size() == 1) return view(*parts.front()).unsqueeze(0);
+        std::vector<at::Tensor> seqs;
+        seqs.reserve(parts.size());
+        for (const auto* part : parts) seqs.push_back(view(*part));
+        return at::cat(seqs, 1).unsqueeze(0);
     };
-    at::Tensor q = heads(view(query).transpose(0, 1).contiguous());
-    at::Tensor k = pack(keys);
-    at::Tensor v = pack(values);
-    at::Tensor output;
-    if (use_sm75_fp16(query.device())) {
-        output = at::scaled_dot_product_attention(q.to(at::kHalf), k.to(at::kHalf), v.to(at::kHalf)).to(at::kBFloat16);
-    } else {
-        output = at::scaled_dot_product_attention(q, k, v);
-    }
+    const auto q = view(query).unsqueeze(0);
+    const auto k = pack(keys);
+    const auto v = pack(values);
+    const auto output = use_sm75_fp16(query.device())
+        ? at::scaled_dot_product_attention(q.to(at::kHalf), k.to(at::kHalf), v.to(at::kHalf)).to(at::kBFloat16)
+        : at::scaled_dot_product_attention(q, k, v);
     h3::Tensor result({query.size(1), query.size(0) * query.size(2)}, h3::DataType::BF16, h3::Backend::CUDA);
     view(result).view({query.size(1), query.size(0), query.size(2)}).copy_(output.squeeze(0).transpose(0, 1));
     return result;
