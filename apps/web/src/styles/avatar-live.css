@@ -88,7 +88,8 @@ select:disabled, input:disabled, button:disabled { opacity: 0.55; cursor: defaul
 .segmented button {
   flex: 1; border: 0; background: transparent; color: var(--lc-text-secondary);
   border-radius: calc(var(--lc-radius-chip) - 2px); padding: 4px 6px; cursor: pointer;
-  font: var(--lc-font-body-strong); transition: background var(--lc-motion-quick), color var(--lc-motion-quick);
+  font: var(--lc-font-caption); font-weight: 500; white-space: nowrap;
+  transition: background var(--lc-motion-quick), color var(--lc-motion-quick);
 }
 .segmented button[aria-pressed='true'] { background: var(--lc-surface); color: var(--lc-text); box-shadow: 0 1px 2px rgb(0 0 0 / 0.06); }
 
