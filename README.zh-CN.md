@@ -106,8 +106,6 @@ xychart-beta
 
 从 Hugging Face（[`locraftapp/vidu-s3-avatar-mini-int4`](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)）下载统一模型包，内含 Vidu S3 Avatar Mini 主模型与 `tts/`、`asr/`、`vad/` 目录：
 
-请先在模型页申请访问权限，再通过 `hf auth login` 登录后下载。
-
 ```bash
 hf download locraftapp/vidu-s3-avatar-mini-int4 --local-dir models/avatar-mini-int4
 ```

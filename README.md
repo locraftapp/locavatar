@@ -106,8 +106,6 @@ xychart-beta
 
 Download the unified model bundle from Hugging Face ([`locraftapp/vidu-s3-avatar-mini-int4`](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)), which includes Vidu S3 Avatar Mini (`diffusion_models`, `vae`, `text_encoders`, `audio_encoders`, `upscale_models`) as well as `tts/`, `asr/`, and `vad/`:
 
-Request access on the model page and sign in with `hf auth login` before downloading.
-
 ```bash
 hf download locraftapp/vidu-s3-avatar-mini-int4 --local-dir models/avatar-mini-int4
 ```
