@@ -259,6 +259,61 @@ textarea {
   color: var(--lc-text-tertiary);
 }
 
+/* ---- Collapsible Card Toggle ---- */
+.demo-card-toggle {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  color: var(--lc-text);
+  text-align: left;
+}
+
+.demo-card-toggle .caret {
+  color: var(--lc-text-tertiary);
+  flex-shrink: 0;
+  transition: transform var(--lc-motion-quick);
+}
+
+.demo-collapsible.is-open > .demo-card-toggle .caret {
+  transform: rotate(90deg);
+}
+
+.demo-card-toggle .accent-icon,
+details.demo-log > summary .accent-icon {
+  color: var(--lc-accent);
+  flex-shrink: 0;
+}
+
+.demo-card-toggle .toggle-title {
+  font: var(--lc-font-section);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.demo-card-toggle .hint {
+  margin-left: auto;
+  font: var(--lc-font-caption);
+  color: var(--lc-text-tertiary);
+  white-space: nowrap;
+}
+
+.demo-toggle-ellipsis {
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.demo-card-body {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--lc-stroke);
+}
+
 /* ---- Portrait Row ---- */
 .demo-portrait-row {
   display: grid;
@@ -510,9 +565,9 @@ textarea {
   overflow: hidden;
   background: var(--lc-surface-muted);
   border: 1px solid var(--lc-stroke);
-  width: min(410px, 100%);
+  width: min(440px, 100%);
   aspect-ratio: 9 / 16;
-  max-height: calc(100vh - 148px);
+  max-height: calc(100vh - 96px);
   box-shadow: 0 12px 32px rgba(15, 23, 42, 0.08);
   display: flex;
   align-items: center;
@@ -578,22 +633,23 @@ textarea {
   opacity: 0.72;
 }
 
-/* ---- Collapsible Latency Drawer (Bottom of Stage) ---- */
+/* ---- Collapsible Latency Drawer (Bottom of Left Column) ---- */
 details.demo-log {
   background: var(--lc-surface);
   border: 1px solid var(--lc-stroke);
   border-radius: var(--lc-radius-lg);
-  width: min(480px, 100%);
+  width: 100%;
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.03);
 }
 
 details.demo-log > summary {
   cursor: pointer;
-  padding: 10px 14px;
-  font: var(--lc-font-body-strong);
+  padding: 13px 18px;
+  font: var(--lc-font-section);
+  font-weight: 600;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   list-style: none;
   color: var(--lc-text);
 }

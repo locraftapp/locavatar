@@ -98,6 +98,8 @@ export function LiveWorkspace({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [showCloneModal, setShowCloneModal] = useState(false);
+  const [portraitOpen, setPortraitOpen] = useState(true);
+  const [dialogueConfigOpen, setDialogueConfigOpen] = useState(true);
   const [auditioning, setAuditioning] = useState(false);
   const auditionAudioRef = useRef<HTMLAudioElement | null>(null);
 
@@ -560,197 +562,226 @@ export function LiveWorkspace({
   return (
     <div className="live-page-scroll lc-scroll">
       <div className="live-layout">
-        {/* Left column: two refined cards matching Web Demo */}
+        {/* Left column: collapsible Portrait + Dialogue (config collapsible) + collapsible Latency */}
         <div className="live-column">
-          {/* Card 1: Avatar Portrait */}
-          <section className="demo-card">
-            <h2>
-              <UserRound size={15} />
-              <span>{locale === "zh" ? "数字人形象" : "Avatar Portrait"}</span>
-              {avatarDimsHint && <span className="hint">{avatarDimsHint}</span>}
-            </h2>
+          {/* Card 1: Avatar Portrait (fully collapsible, collapsed by default) */}
+          <section className={`demo-card demo-collapsible ${portraitOpen ? "is-open" : ""}`}>
+            <button
+              type="button"
+              className="demo-card-toggle"
+              aria-expanded={portraitOpen}
+              onClick={() => setPortraitOpen((v) => !v)}
+            >
+              <ChevronRight className="caret" size={14} />
+              <UserRound size={15} className="accent-icon" />
+              <span className="toggle-title">
+                {locale === "zh" ? "数字人形象" : "Avatar Portrait"}
+              </span>
+              <span className="hint">
+                {avatarDimsHint || formatSizePresetLabel(size, locale)}
+              </span>
+            </button>
 
-            <div className="demo-portrait-row">
-              <div
-                className="demo-portrait-thumb"
-                onClick={() => fileInputRef.current?.click()}
-                title={t(locale, "changePortrait")}
-              >
-                {posterUrl ? <img src={posterUrl} alt="Portrait" /> : <UserRound size={20} />}
-              </div>
-
-              <div className="demo-portrait-actions">
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept="image/*"
-                  hidden
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    if (f) {
-                      setPendingFile(f);
-                      if (previewThumb) URL.revokeObjectURL(previewThumb);
-                      setPreviewThumb(URL.createObjectURL(f));
-                    }
-                    e.target.value = "";
-                  }}
-                />
-                <div className="demo-row">
-                  <button
-                    type="button"
-                    className="demo-btn demo-btn-quiet"
-                    disabled={applyingPortrait}
+            {portraitOpen && (
+              <div className="demo-card-body">
+                <div className="demo-portrait-row">
+                  <div
+                    className="demo-portrait-thumb"
                     onClick={() => fileInputRef.current?.click()}
+                    title={t(locale, "changePortrait")}
                   >
-                    <Upload size={14} />
-                    <span>
+                    {posterUrl ? <img src={posterUrl} alt="Portrait" /> : <UserRound size={20} />}
+                  </div>
+
+                  <div className="demo-portrait-actions">
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept="image/*"
+                      hidden
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) {
+                          setPendingFile(f);
+                          if (previewThumb) URL.revokeObjectURL(previewThumb);
+                          setPreviewThumb(URL.createObjectURL(f));
+                        }
+                        e.target.value = "";
+                      }}
+                    />
+                    <div className="demo-row">
+                      <button
+                        type="button"
+                        className="demo-btn demo-btn-quiet"
+                        disabled={applyingPortrait}
+                        onClick={() => fileInputRef.current?.click()}
+                      >
+                        <Upload size={14} />
+                        <span>
+                          {pendingFile
+                            ? locale === "zh"
+                              ? "重新选择"
+                              : "Change"
+                            : locale === "zh"
+                              ? "上传图片"
+                              : "Upload"}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="demo-btn demo-btn-primary"
+                        disabled={!online || !hasPendingPortrait || applyingPortrait || callState !== "idle"}
+                        onClick={() => void handleApplyPortrait()}
+                      >
+                        <span>
+                          {applyingPortrait
+                            ? locale === "zh"
+                              ? "正在应用"
+                              : "Applying"
+                            : locale === "zh"
+                              ? "应用并重新生成"
+                              : "Apply & Regenerate"}
+                        </span>
+                      </button>
+                    </div>
+                    <p className="demo-note">
                       {pendingFile
-                        ? locale === "zh"
-                          ? "重新选择"
-                          : "Change"
+                        ? pendingFile.name
                         : locale === "zh"
-                          ? "上传图片"
-                          : "Upload"}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    className="demo-btn demo-btn-primary"
-                    disabled={!online || !hasPendingPortrait || applyingPortrait || callState !== "idle"}
-                    onClick={() => void handleApplyPortrait()}
-                  >
-                    <span>
-                      {applyingPortrait
-                        ? locale === "zh"
-                          ? "正在应用"
-                          : "Applying"
-                        : locale === "zh"
-                          ? "应用并重新生成"
-                          : "Apply & Regenerate"}
-                    </span>
-                  </button>
+                          ? "默认形象，建议竖向人像。"
+                          : "Default portrait. Vertical works best."}
+                    </p>
+                  </div>
                 </div>
-                <p className="demo-note">
-                  {pendingFile
-                    ? pendingFile.name
-                    : locale === "zh"
-                      ? "默认形象，建议竖向人像。"
-                      : "Default portrait. Vertical works best."}
+
+                <div className="demo-field-row" style={{ marginTop: 10 }}>
+                  <label className="demo-field">
+                    <span>{locale === "zh" ? "分辨率（短边）" : "Size (short side)"}</span>
+                    <select
+                      value={size}
+                      disabled={applyingPortrait}
+                      onChange={(e) => setSize(e.target.value)}
+                    >
+                      {(status?.sizes ?? ["288x2", "384x2", "480x2", "512", "640", "768"]).map((s) => (
+                        <option key={s} value={s}>
+                          {formatSizePresetLabel(s, locale)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <div className="demo-field">
+                    <span>{locale === "zh" ? "长边处理" : "Long side fit"}</span>
+                    <div className="demo-segmented">
+                      <button
+                        type="button"
+                        aria-pressed={fit === "pad"}
+                        disabled={applyingPortrait}
+                        onClick={() => setFit("pad")}
+                      >
+                        {locale === "zh" ? "镜像模糊" : "Mirror blur"}
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={fit === "crop"}
+                        disabled={applyingPortrait}
+                        onClick={() => setFit("crop")}
+                      >
+                        {locale === "zh" ? "居中裁剪" : "Center crop"}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <p className="demo-note" style={{ marginTop: 8 }}>
+                  {locale === "zh"
+                    ? `等比缩放并 32 对齐，输出 ${outputText}。`
+                    : `Scaled & 32-aligned, output ${outputText}.`}
                 </p>
               </div>
-            </div>
-
-            <div className="demo-field-row" style={{ marginTop: 10 }}>
-              <label className="demo-field">
-                <span>{locale === "zh" ? "分辨率（短边）" : "Size (short side)"}</span>
-                <select
-                  value={size}
-                  disabled={applyingPortrait}
-                  onChange={(e) => setSize(e.target.value)}
-                >
-                  {(status?.sizes ?? ["288x2", "384x2", "480x2", "512", "640", "768"]).map((s) => (
-                    <option key={s} value={s}>
-                      {formatSizePresetLabel(s, locale)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <div className="demo-field">
-                <span>{locale === "zh" ? "长边处理" : "Long side fit"}</span>
-                <div className="demo-segmented">
-                  <button
-                    type="button"
-                    aria-pressed={fit === "pad"}
-                    disabled={applyingPortrait}
-                    onClick={() => setFit("pad")}
-                  >
-                    {locale === "zh" ? "镜像模糊" : "Mirror blur"}
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={fit === "crop"}
-                    disabled={applyingPortrait}
-                    onClick={() => setFit("crop")}
-                  >
-                    {locale === "zh" ? "居中裁剪" : "Center crop"}
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <p className="demo-note" style={{ marginTop: 8 }}>
-              {locale === "zh"
-                ? `等比缩放并 32 对齐，输出 ${outputText}。`
-                : `Scaled & 32-aligned, output ${outputText}.`}
-            </p>
+            )}
           </section>
 
-          {/* Card 2: Dialogue */}
-          <section className="demo-card">
-            <h2>
-              <MessageSquare size={15} />
-              <span>{locale === "zh" ? "对话" : "Dialogue"}</span>
-            </h2>
+          {/* Card 2: Dialogue (Voice & LLM config collapsible; Call button & Transcript always visible) */}
+          <section className={`demo-card demo-collapsible ${dialogueConfigOpen ? "is-open" : ""}`}>
+            <button
+              type="button"
+              className="demo-card-toggle"
+              aria-expanded={dialogueConfigOpen}
+              onClick={() => setDialogueConfigOpen((v) => !v)}
+            >
+              <ChevronRight className="caret" size={14} />
+              <MessageSquare size={15} className="accent-icon" />
+              <span className="toggle-title">{locale === "zh" ? "对话" : "Dialogue"}</span>
+              {!dialogueConfigOpen && activeVoiceObj && (
+                <span className="hint demo-toggle-ellipsis">
+                  {formatVoiceDisplayName(activeVoiceObj, locale)}
+                </span>
+              )}
+            </button>
 
-            <label className="demo-field">
-              <span>{t(locale, "voiceLabel")}</span>
-              <div className="demo-voice-row">
-                <select
-                  value={activeVoice}
-                  disabled={voices.length === 0 || callState !== "idle"}
-                  onChange={(e) => void handleVoiceSelect(e.target.value)}
-                >
-                  {voices.length > 0 ? (
-                    voices.map((v: VoiceEntry) => (
-                      <option key={v.id} value={v.id}>
-                        {formatVoiceDisplayName(v, locale)}
-                      </option>
-                    ))
-                  ) : (
-                    <option value="">{t(locale, "noVoicesHint")}</option>
-                  )}
-                </select>
-                {isTauriEnv() && (
-                  <button
-                    type="button"
-                    className="demo-btn demo-btn-quiet demo-btn-icon"
-                    disabled={!mossReady || !activeVoice || auditioning}
-                    title={locale === "zh" ? "试听当前音色" : "Preview voice"}
-                    onClick={() => void handleQuickAudition()}
+            {dialogueConfigOpen && (
+              <div className="demo-card-body">
+                <label className="demo-field">
+                  <span>{t(locale, "voiceLabel")}</span>
+                  <div className="demo-voice-row">
+                    <select
+                      value={activeVoice}
+                      disabled={voices.length === 0 || callState !== "idle"}
+                      onChange={(e) => void handleVoiceSelect(e.target.value)}
+                    >
+                      {voices.length > 0 ? (
+                        voices.map((v: VoiceEntry) => (
+                          <option key={v.id} value={v.id}>
+                            {formatVoiceDisplayName(v, locale)}
+                          </option>
+                        ))
+                      ) : (
+                        <option value="">{t(locale, "noVoicesHint")}</option>
+                      )}
+                    </select>
+                    {isTauriEnv() && (
+                      <button
+                        type="button"
+                        className="demo-btn demo-btn-quiet demo-btn-icon"
+                        disabled={!mossReady || !activeVoice || auditioning}
+                        title={locale === "zh" ? "试听当前音色" : "Preview voice"}
+                        onClick={() => void handleQuickAudition()}
+                      >
+                        <Play size={13} />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="demo-btn demo-btn-quiet"
+                      disabled={(!mossReady && !online) || callState !== "idle"}
+                      onClick={() => setShowCloneModal(true)}
+                    >
+                      <Plus size={14} />
+                      <span>{locale === "zh" ? "克隆声音" : "Clone"}</span>
+                    </button>
+                  </div>
+                </label>
+
+                <label className="demo-field" style={{ marginTop: 10 }}>
+                  <span>{locale === "zh" ? "对话模型" : "LLM Model"}</span>
+                  <select
+                    value={selectedLlmId}
+                    disabled={callState !== "idle"}
+                    onChange={(e) => onSelectLlmId(e.target.value)}
                   >
-                    <Play size={13} />
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="demo-btn demo-btn-quiet"
-                  disabled={(!mossReady && !online) || callState !== "idle"}
-                  onClick={() => setShowCloneModal(true)}
-                >
-                  <Plus size={14} />
-                  <span>{locale === "zh" ? "克隆声音" : "Clone"}</span>
-                </button>
+                    <option value="">
+                      {locale === "zh" ? "不使用模型（内置回复）" : "No model (built-in replies)"}
+                    </option>
+                    {llmModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name} ({m.model})
+                      </option>
+                    ))}
+                  </select>
+                </label>
               </div>
-            </label>
-
-            <label className="demo-field" style={{ marginTop: 10 }}>
-              <span>{locale === "zh" ? "对话模型" : "LLM Model"}</span>
-              <select
-                value={selectedLlmId}
-                disabled={callState !== "idle"}
-                onChange={(e) => onSelectLlmId(e.target.value)}
-              >
-                <option value="">
-                  {locale === "zh" ? "不使用模型（内置回复）" : "No model (built-in replies)"}
-                </option>
-                {llmModels.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name} ({m.model})
-                  </option>
-                ))}
-              </select>
-            </label>
+            )}
 
             <div className="demo-row" style={{ marginTop: 12 }}>
               {callState === "idle" ? (
@@ -800,48 +831,12 @@ export function LiveWorkspace({
               </div>
             </div>
           </section>
-        </div>
 
-        {/* Right column: Hero 9:16 vertical stage + collapsible latency bar */}
-        <div className="live-preview">
-          <section className="demo-stage" aria-label={locale === "zh" ? "数字人画面" : "Avatar preview"}>
-            {callState === "connected" ? (
-              <>
-                <video
-                  ref={videoRef}
-                  style={{ display: nativeStreamActive ? "none" : "block" }}
-                  playsInline
-                  autoPlay
-                  poster={posterUrl}
-                />
-                <canvas
-                  ref={canvasRef}
-                  style={{ display: nativeStreamActive ? "block" : "none" }}
-                />
-              </>
-            ) : posterUrl ? (
-              <img className="demo-stage-poster" src={posterUrl} alt="Avatar" />
-            ) : (
-              <div className="demo-stage-empty">
-                <UserRound size={36} />
-              </div>
-            )}
-
-            <div className="demo-badge top">
-              <span className={`dot ${callState === "connected" ? "active" : online ? "ready" : ""}`} />
-              <span>{stageLabel}</span>
-            </div>
-
-            <div className="demo-badge bottom">
-              <span>{outputText}</span>
-              <em>24 fps</em>
-            </div>
-          </section>
-
+          {/* Card 3: Latency Telemetry (bottom of first column, collapsible) */}
           <details className="demo-log">
             <summary>
               <ChevronRight className="caret" size={14} />
-              <Gauge size={15} />
+              <Gauge size={15} className="accent-icon" />
               <span>{locale === "zh" ? "时延明细" : "Latency"}</span>
               <span className="headline">
                 {locale === "zh" ? "说完 → 回复" : "End → Reply"} {headline}
@@ -886,6 +881,43 @@ export function LiveWorkspace({
               </div>
             </dl>
           </details>
+        </div>
+
+        {/* Right column: Clean Hero 9:16 vertical stage */}
+        <div className="live-preview">
+          <section className="demo-stage" aria-label={locale === "zh" ? "数字人画面" : "Avatar preview"}>
+            {callState === "connected" ? (
+              <>
+                <video
+                  ref={videoRef}
+                  style={{ display: nativeStreamActive ? "none" : "block" }}
+                  playsInline
+                  autoPlay
+                  poster={posterUrl}
+                />
+                <canvas
+                  ref={canvasRef}
+                  style={{ display: nativeStreamActive ? "block" : "none" }}
+                />
+              </>
+            ) : posterUrl ? (
+              <img className="demo-stage-poster" src={posterUrl} alt="Avatar" />
+            ) : (
+              <div className="demo-stage-empty">
+                <UserRound size={36} />
+              </div>
+            )}
+
+            <div className="demo-badge top">
+              <span className={`dot ${callState === "connected" ? "active" : online ? "ready" : ""}`} />
+              <span>{stageLabel}</span>
+            </div>
+
+            <div className="demo-badge bottom">
+              <span>{outputText}</span>
+              <em>24 fps</em>
+            </div>
+          </section>
         </div>
       </div>
 
