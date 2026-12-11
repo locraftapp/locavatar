@@ -276,7 +276,14 @@ fn probe_gpu_summary() -> (String, String) {
                         let backend = if gpu.to_ascii_lowercase().contains("amd")
                             || gpu.to_ascii_lowercase().contains("radeon")
                         {
-                            "AMD / DirectML / ONNX"
+                            if std::env::var("HIP_PATH").is_ok()
+                                || std::env::var("HIP_PATH_62").is_ok()
+                                || Path::new(r"C:\Program Files\AMD\ROCm\6.2\bin\amdhip64_6.dll").is_file()
+                            {
+                                "AMD ROCm HIP"
+                            } else {
+                                "AMD / DirectML / ONNX"
+                            }
                         } else if gpu.to_ascii_lowercase().contains("intel") {
                             "Intel / DirectML / ONNX"
                         } else {
@@ -309,7 +316,12 @@ fn get_default_paths() -> DefaultPaths {
     let model_root = root.join("models").join("avatar-mini-int4");
     let work_dir = root.join(".locavatar-work");
     let engine_path = if cfg!(target_os = "windows") {
-        root.join("build").join("vidu_generate.exe")
+        let amd = root.join("build").join("windows-amd").join("bin").join("vidu_generate.exe");
+        if amd.is_file() {
+            amd
+        } else {
+            root.join("build").join("vidu_generate.exe")
+        }
     } else {
         root.join("build-sm75").join("vidu_generate")
     };

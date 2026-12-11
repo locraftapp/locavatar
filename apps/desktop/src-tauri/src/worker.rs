@@ -88,13 +88,31 @@ impl NativeWorker {
             .stderr(Stdio::piped());
 
         #[cfg(target_os = "windows")]
-        cmd.creation_flags(0x08000000);
+        {
+            cmd.creation_flags(0x08000000);
+            let hip_root = std::env::var("HIP_PATH")
+                .or_else(|_| std::env::var("HIP_PATH_62"))
+                .unwrap_or_else(|_| r"C:\Program Files\AMD\ROCm\6.2".to_string());
+            let hip_bin = Path::new(&hip_root).join("bin");
+            if hip_bin.is_dir() {
+                let current_path = std::env::var("PATH").unwrap_or_default();
+                cmd.env("PATH", format!("{};{}", hip_bin.display(), current_path));
+            }
+        }
 
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn vidu_generate worker: {}", e))?;
         let stdin = child.stdin.take().ok_or("Missing worker stdin")?;
         let stdout = child.stdout.take().ok_or("Missing worker stdout")?;
+        if let Some(stderr) = child.stderr.take() {
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    eprintln!("[vidu_worker] {}", line);
+                }
+            });
+        }
         let mut reader = BufReader::new(stdout);
 
         let mut line = String::new();

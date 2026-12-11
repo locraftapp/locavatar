@@ -1,0 +1,262 @@
+#include "core/hip_runtime_ctx.h"
+
+#include <windows.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <mutex>
+#include <vector>
+
+namespace h3 {
+namespace {
+
+constexpr size_t kAlignBytes = 256;
+constexpr size_t kMaxCacheBytes = size_t{1} << 30; // 1 GiB bounded free-block cache
+
+size_t align_up(size_t n) {
+    if (n == 0) return kAlignBytes;
+    return (n + kAlignBytes - 1) & ~(kAlignBytes - 1);
+}
+
+size_t compute_wddm_limit() {
+    if (const char* env = std::getenv("LOCAVATAR_GPU_MEM_LIMIT_GB"); env && *env) {
+        double gb = std::atof(env);
+        if (gb > 4.0) return static_cast<size_t>(gb * double(size_t{1} << 30));
+    }
+    // Windows WDDM on AMD Radeon 8060S (gfx1151) silently drops kernels past ~31 GiB
+    // per process even though hipMemGetInfo reports higher shared memory.
+    constexpr size_t kWddmSafeCap = size_t{29} << 30; // 29 GiB safe hard ceiling
+    MEMORYSTATUSEX mem{};
+    mem.dwLength = sizeof(mem);
+    if (GlobalMemoryStatusEx(&mem) && mem.ullTotalPhys > (size_t{4} << 30)) {
+        size_t half_ram = static_cast<size_t>(mem.ullTotalPhys / 2) - (size_t{1} << 30);
+        return std::min(kWddmSafeCap, half_ram);
+    }
+    return kWddmSafeCap;
+}
+
+struct AllocatorState {
+    std::mutex mu;
+    std::multimap<size_t, void*> free_blocks;
+    size_t live_bytes = 0;
+    size_t cached_bytes = 0;
+    size_t peak_bytes = 0;
+    size_t limit_bytes = compute_wddm_limit();
+
+    void* unpack_ptr = nullptr;
+    size_t unpack_cap = 0;
+    void* im2col_ptr = nullptr;
+    size_t im2col_cap = 0;
+
+    void* pinned_ptr = nullptr;
+    size_t pinned_cap = 0;
+
+    hipblasHandle_t blas = nullptr;
+
+    ~AllocatorState() {
+        // Avoid calling HIP runtime teardown during static destruction after DLL unload.
+    }
+
+    void flush_cache_locked() {
+        for (auto& [sz, ptr] : free_blocks) {
+            if (ptr) (void)hipFree(ptr);
+        }
+        free_blocks.clear();
+        cached_bytes = 0;
+    }
+
+    void* alloc_raw_locked(size_t aligned) {
+        // First try to reclaim from free_blocks if total committed would exceed limit.
+        if (live_bytes + cached_bytes + aligned > limit_bytes && !free_blocks.empty()) {
+            flush_cache_locked();
+        }
+        if (live_bytes + aligned > limit_bytes) {
+            // Also try releasing scratch buffers if that helps.
+            if (unpack_ptr) { (void)hipFree(unpack_ptr); unpack_ptr = nullptr; live_bytes -= unpack_cap; unpack_cap = 0; }
+            if (im2col_ptr) { (void)hipFree(im2col_ptr); im2col_ptr = nullptr; live_bytes -= im2col_cap; im2col_cap = 0; }
+        }
+        if (live_bytes + aligned > limit_bytes) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                "GPU memory budget exceeded (requested %.1f MiB, live %.2f GiB, limit %.2f GiB WDDM cap)",
+                double(aligned) / (1024.0 * 1024.0),
+                double(live_bytes) / double(size_t{1} << 30),
+                double(limit_bytes) / double(size_t{1} << 30));
+            throw std::runtime_error(buf);
+        }
+        void* ptr = nullptr;
+        hipError_t err = hipMalloc(&ptr, aligned);
+        if (err != hipSuccess) {
+            flush_cache_locked();
+            err = hipMalloc(&ptr, aligned);
+        }
+        hip_check(err, "hipMalloc");
+        live_bytes += aligned;
+        if (live_bytes > peak_bytes) peak_bytes = live_bytes;
+        return ptr;
+    }
+};
+
+AllocatorState& state() {
+    static AllocatorState* s = new AllocatorState();
+    return *s;
+}
+
+} // namespace
+
+hipblasHandle_t hipblas_handle() {
+    auto& s = state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (!s.blas) {
+        hipblas_check(hipblasCreate(&s.blas), "hipblasCreate");
+        hipblas_check(hipblasSetStream(s.blas, nullptr), "hipblasSetStream");
+    }
+    return s.blas;
+}
+
+void* gpu_alloc(size_t bytes) {
+    if (bytes == 0) return nullptr;
+    const size_t aligned = align_up(bytes);
+    auto& s = state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    // Exact-size reuse from free_blocks (safe and zero fragmentation).
+    auto it = s.free_blocks.find(aligned);
+    if (it != s.free_blocks.end()) {
+        void* ptr = it->second;
+        s.free_blocks.erase(it);
+        s.cached_bytes -= aligned;
+        s.live_bytes += aligned;
+        if (s.live_bytes > s.peak_bytes) s.peak_bytes = s.live_bytes;
+        return ptr;
+    }
+    return s.alloc_raw_locked(aligned);
+}
+
+void gpu_free(void* ptr, size_t bytes) {
+    if (!ptr) return;
+    const size_t aligned = align_up(bytes);
+    auto& s = state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (s.live_bytes >= aligned) s.live_bytes -= aligned;
+    else s.live_bytes = 0;
+
+    // Cache small/medium transient activation buffers (<= 128 MiB) up to kMaxCacheBytes.
+    if (aligned <= (size_t{128} << 20) && s.cached_bytes + aligned <= kMaxCacheBytes &&
+        s.live_bytes + s.cached_bytes + aligned <= s.limit_bytes) {
+        s.free_blocks.emplace(aligned, ptr);
+        s.cached_bytes += aligned;
+    } else {
+        (void)hipFree(ptr);
+    }
+}
+
+void release_gpu_cache(bool release_scratch) {
+    auto& s = state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    (void)hipDeviceSynchronize();
+    s.flush_cache_locked();
+    if (release_scratch) {
+        if (s.unpack_ptr) {
+            (void)hipFree(s.unpack_ptr);
+            s.unpack_ptr = nullptr;
+            if (s.live_bytes >= s.unpack_cap) s.live_bytes -= s.unpack_cap;
+            s.unpack_cap = 0;
+        }
+        if (s.im2col_ptr) {
+            (void)hipFree(s.im2col_ptr);
+            s.im2col_ptr = nullptr;
+            if (s.live_bytes >= s.im2col_cap) s.live_bytes -= s.im2col_cap;
+            s.im2col_cap = 0;
+        }
+    }
+}
+
+size_t gpu_live_bytes() {
+    auto& s = state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    return s.live_bytes;
+}
+
+size_t gpu_cached_bytes() {
+    auto& s = state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    return s.cached_bytes;
+}
+
+size_t gpu_peak_bytes() {
+    auto& s = state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    return s.peak_bytes;
+}
+
+size_t gpu_memory_limit() {
+    return state().limit_bytes;
+}
+
+void* gpu_unpack_scratch(size_t bytes) {
+    const size_t aligned = align_up(bytes);
+    auto& s = state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (aligned > s.unpack_cap) {
+        if (s.unpack_ptr) {
+            (void)hipDeviceSynchronize();
+            (void)hipFree(s.unpack_ptr);
+            s.unpack_ptr = nullptr;
+            if (s.live_bytes >= s.unpack_cap) s.live_bytes -= s.unpack_cap;
+            s.unpack_cap = 0;
+        }
+        s.unpack_ptr = s.alloc_raw_locked(aligned);
+        s.unpack_cap = aligned;
+    }
+    return s.unpack_ptr;
+}
+
+void* gpu_im2col_scratch(size_t bytes) {
+    const size_t aligned = align_up(bytes);
+    auto& s = state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (aligned > s.im2col_cap) {
+        if (s.im2col_ptr) {
+            (void)hipDeviceSynchronize();
+            (void)hipFree(s.im2col_ptr);
+            s.im2col_ptr = nullptr;
+            if (s.live_bytes >= s.im2col_cap) s.live_bytes -= s.im2col_cap;
+            s.im2col_cap = 0;
+        }
+        s.im2col_ptr = s.alloc_raw_locked(aligned);
+        s.im2col_cap = aligned;
+    }
+    return s.im2col_ptr;
+}
+
+void* host_pinned_staging(size_t bytes) {
+    auto& s = state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (bytes > s.pinned_cap) {
+        if (s.pinned_ptr) {
+            (void)hipHostFree(s.pinned_ptr);
+            s.pinned_ptr = nullptr;
+            s.pinned_cap = 0;
+        }
+        hip_check(hipHostMalloc(&s.pinned_ptr, bytes, hipHostMallocDefault), "hipHostMalloc");
+        s.pinned_cap = bytes;
+    }
+    return s.pinned_ptr;
+}
+
+void release_host_pinned_staging() {
+    auto& s = state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (s.pinned_ptr) {
+        (void)hipHostFree(s.pinned_ptr);
+        s.pinned_ptr = nullptr;
+        s.pinned_cap = 0;
+    }
+}
+
+void gpu_sync() {
+    hip_check(hipStreamSynchronize(nullptr), "hipStreamSynchronize");
+}
+
+} // namespace h3
