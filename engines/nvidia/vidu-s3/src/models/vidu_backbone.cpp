@@ -190,16 +190,25 @@ struct ProjectionBranch {
     bool aligned_math;
 
     ProjectionBranch(h3::SafetensorsLoader& checkpoint, const std::string& prefix, const std::string& name,
-                     const Tensor& time, bool active, ProjectionCache cache, bool aligned_math)
-        : qkv(checkpoint, prefix + ".self_attention." + name + "_qkv", cache), aligned_math(aligned_math) {
+                     const Tensor& time, bool active, ProjectionCache cache, bool aligned_math, bool cached = false)
+        : qkv(cached ? PackedProjection::from_cache(checkpoint, prefix + ".self_attention." + name + "_qkv", true)
+                     : PackedProjection(checkpoint, prefix + ".self_attention." + name + "_qkv", cache)),
+          aligned_math(aligned_math) {
         const auto norm = prefix + ".self_attention." + (name == "x" ? "" : name + "_");
         qnorm = weight(checkpoint, norm + "q_layernorm.weight", {head_dim});
         knorm = weight(checkpoint, norm + "k_layernorm.weight", {head_dim});
-        params = modifiers(checkpoint, prefix + "." + name + "_adamod.modulate_proj", time, true);
+        params = cached ? checkpoint.get_tensor_cuda("__cache__." + prefix + "." + name + ".params")
+                        : modifiers(checkpoint, prefix + "." + name + "_adamod.modulate_proj", time, true);
         if (active) {
-            project = std::make_unique<PackedProjection>(checkpoint, prefix + ".self_attention." + name + "_proj", cache);
-            fc1 = std::make_unique<PackedProjection>(checkpoint, prefix + "." + name + "_mlp.linear_fc1", cache);
-            fc2 = std::make_unique<PackedProjection>(checkpoint, prefix + "." + name + "_mlp.linear_fc2", cache);
+            project = std::make_unique<PackedProjection>(
+                cached ? PackedProjection::from_cache(checkpoint, prefix + ".self_attention." + name + "_proj", true)
+                       : PackedProjection(checkpoint, prefix + ".self_attention." + name + "_proj", cache));
+            fc1 = std::make_unique<PackedProjection>(
+                cached ? PackedProjection::from_cache(checkpoint, prefix + "." + name + "_mlp.linear_fc1", true)
+                       : PackedProjection(checkpoint, prefix + "." + name + "_mlp.linear_fc1", cache));
+            fc2 = std::make_unique<PackedProjection>(
+                cached ? PackedProjection::from_cache(checkpoint, prefix + "." + name + "_mlp.linear_fc2", true)
+                       : PackedProjection(checkpoint, prefix + "." + name + "_mlp.linear_fc2", cache));
         }
         const auto matches = [](const PackedProjection& projection, int input, int output) {
             return projection.is_int4() && projection.input_width() == input && projection.output_width() == output;
@@ -208,6 +217,20 @@ struct ProjectionBranch {
             (active && (!matches(*project, hidden_size, hidden_size) || !matches(*fc1, hidden_size, 2 * ffn_width) ||
                         !matches(*fc2, ffn_width, hidden_size))))
             throw std::runtime_error("Invalid Vidu backbone projection dimensions: " + prefix + "." + name);
+    }
+
+    void export_cached(const std::string& prefix, const std::string& name,
+                       std::vector<std::pair<std::string, Tensor>>& out) const {
+        const auto norm = prefix + ".self_attention." + (name == "x" ? "" : name + "_");
+        qkv.export_cached(prefix + ".self_attention." + name + "_qkv", out);
+        out.emplace_back(norm + "q_layernorm.weight", qnorm);
+        out.emplace_back(norm + "k_layernorm.weight", knorm);
+        out.emplace_back("__cache__." + prefix + "." + name + ".params", params);
+        if (project) {
+            project->export_cached(prefix + ".self_attention." + name + "_proj", out);
+            fc1->export_cached(prefix + "." + name + "_mlp.linear_fc1", out);
+            fc2->export_cached(prefix + "." + name + "_mlp.linear_fc2", out);
+        }
     }
 
     Tensor project_qkv(const Tensor& input, int step = 0) const {
@@ -275,13 +298,23 @@ struct Layer {
     bool split_kv, aligned_math;
 
     Layer(h3::SafetensorsLoader& checkpoint, const std::string& prefix, const Tensor& time, bool last, int identities,
-          bool split_kv, bool aligned_math, ProjectionCache cache)
-        : video(checkpoint, prefix, "x", time, true, cache, aligned_math),
-          audio(checkpoint, prefix, "a", time.slice_first_dim(0, 1), !last,
-                cache == ProjectionCache::mxfp8 ? ProjectionCache::mxfp8 : ProjectionCache::packed, aligned_math),
-          caption(checkpoint, prefix, "c", time.slice_first_dim(0, 1), !last, ProjectionCache::packed, aligned_math),
+          bool split_kv, bool aligned_math, ProjectionCache cache, bool cached = false)
+        : video(checkpoint, prefix, "x", time, true, cache, aligned_math, cached),
+          audio(checkpoint, prefix, "a", cached ? Tensor{} : time.slice_first_dim(0, 1), !last,
+                (cache == ProjectionCache::mxfp8 || cache == ProjectionCache::nvfp4) ? cache : ProjectionCache::packed,
+                aligned_math, cached),
+          caption(checkpoint, prefix, "c", cached ? Tensor{} : time.slice_first_dim(0, 1), !last,
+                  cache == ProjectionCache::nvfp4 ? ProjectionCache::nvfp4 : ProjectionCache::packed,
+                  aligned_math, cached),
           identity(weight(checkpoint, prefix + ".self_attention.r_embed.weight", {identities, head_dim})),
           split_kv(split_kv), aligned_math(aligned_math) {}
+
+    void export_cached(const std::string& prefix, std::vector<std::pair<std::string, Tensor>>& out) const {
+        video.export_cached(prefix, "x", out);
+        audio.export_cached(prefix, "a", out);
+        caption.export_cached(prefix, "c", out);
+        out.emplace_back(prefix + ".self_attention.r_embed.weight", identity);
+    }
 
     KV prepare_caption(Tensor& text) const {
         auto qkv = caption.prepare(text);
@@ -437,14 +470,16 @@ struct AvatarBackbone::Impl {
         return devs.front();
     }
 
-    Impl(h3::SafetensorsLoader& checkpoint, const nlohmann::json& config, bool split_kv, bool aligned_math, ProjectionCache projection_cache)
+    Impl(h3::SafetensorsLoader& checkpoint, const nlohmann::json& config, bool split_kv, bool aligned_math,
+         ProjectionCache projection_cache, bool cached = false)
         : devices(choose_backbone_devices()), home_device(init_home_device(devices)),
           video(checkpoint, "patch_embed", video_channels), audio(checkpoint, "a_embed", audio_width),
           caption(checkpoint, "c_embed.y_proj", caption_width, hidden_size),
           final(checkpoint, "final_layer.linear", hidden_size, video_channels), aligned_math(aligned_math),
           inverse_interpolation(1.0 / config.at("rope_interpolate_factor").get<double>()) {
-        const auto time = time_features(checkpoint, true);
-        final_scale = modifiers(checkpoint, "final_layer.adaln_modulation.1", time, false);
+        const auto time = cached ? Tensor{} : time_features(checkpoint, true);
+        final_scale = cached ? checkpoint.get_tensor_cuda("__cache__.final_scale")
+                             : modifiers(checkpoint, "final_layer.adaln_modulation.1", time, false);
         layers.reserve(depth);
         layer_device.resize(depth, home_device);
         const int num_devs = static_cast<int>(devices.size());
@@ -452,13 +487,43 @@ struct AvatarBackbone::Impl {
             const int dev = devices[(index * num_devs) / depth];
             layer_device[index] = dev;
             check(cudaSetDevice(dev));
-            const auto layer_time = time.backend() == Backend::CUDA ? time.to_device(dev) : time;
+            const auto layer_time = (!cached && time.backend() == Backend::CUDA) ? time.to_device(dev) : time;
             layers.emplace_back(checkpoint, "vidu_blocks." + std::to_string(index), layer_time, index == depth - 1,
-                                config.at("reference_embeddings").get<int>(), split_kv, aligned_math, projection_cache);
+                                config.at("reference_embeddings").get<int>(), split_kv, aligned_math,
+                                projection_cache, cached);
         }
         check(cudaSetDevice(home_device));
     }
+
+    void export_cached(std::vector<std::pair<std::string, Tensor>>& out) const {
+        out.emplace_back("patch_embed.0.weight", video.linear.matrix);
+        out.emplace_back("patch_embed.0.bias", video.linear.bias);
+        out.emplace_back("patch_embed.1.weight", video.norm);
+        out.emplace_back("a_embed.0.weight", audio.linear.matrix);
+        out.emplace_back("a_embed.0.bias", audio.linear.bias);
+        out.emplace_back("a_embed.1.weight", audio.norm);
+        out.emplace_back("c_embed.y_proj.weight", caption.matrix);
+        out.emplace_back("c_embed.y_proj.bias", caption.bias);
+        out.emplace_back("final_layer.linear.weight", final.matrix);
+        out.emplace_back("final_layer.linear.bias", final.bias);
+        out.emplace_back("__cache__.final_scale", final_scale);
+        for (int index = 0; index < depth; ++index) {
+            layers[index].export_cached("vidu_blocks." + std::to_string(index), out);
+        }
+    }
 };
+
+namespace {
+const char* cache_mode_name(ProjectionCache cache) {
+    switch (cache) {
+        case ProjectionCache::packed: return "packed";
+        case ProjectionCache::bf16: return "bf16";
+        case ProjectionCache::mxfp8: return "mxfp8";
+        case ProjectionCache::nvfp4: return "nvfp4";
+    }
+    return "packed";
+}
+}
 
 AvatarBackbone::AvatarBackbone(const std::filesystem::path& checkpoint_path, bool split_kv, bool aligned_math, ProjectionCache projection_cache) {
 #ifndef LOCRAFT_VIDU_USE_ATEN
@@ -475,10 +540,49 @@ AvatarBackbone::AvatarBackbone(const std::filesystem::path& checkpoint_path, boo
         config.at("reference_embeddings").get<int>() < 4 || !std::isfinite(config.at("rope_interpolate_factor").get<double>()) ||
         config.at("rope_interpolate_factor") <= 0)
         throw std::runtime_error("Unsupported Vidu Avatar Mini backbone configuration");
+
+    if (projection_cache == ProjectionCache::nvfp4) {
+        const auto prebuilt = checkpoint_path.parent_path() / "vidu_s3_avatar_mini_backbone_nvfp4.safetensors";
+        if (std::filesystem::is_regular_file(prebuilt)) {
+            h3::SafetensorsLoader cached_ckpt;
+            if (cached_ckpt.load(prebuilt.string())) {
+                cached_ckpt.enable_mmap_cuda();
+                impl_ = std::make_unique<Impl>(cached_ckpt, config, split_kv, aligned_math, projection_cache, true);
+                return;
+            }
+        }
+    }
+
+    int dev = 0, major = 8, minor = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess) {
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    }
+    const std::string tag = std::string("bb_") + cache_mode_name(projection_cache) +
+                            "_sm" + std::to_string(major) + std::to_string(minor);
+    const auto cache_file = weight_cache_path(checkpoint_path, tag);
+    if (!cache_file.empty() && std::filesystem::is_regular_file(cache_file)) {
+        try {
+            h3::SafetensorsLoader cached_ckpt;
+            if (cached_ckpt.load(cache_file.string())) {
+                cached_ckpt.enable_mmap_cuda();
+                impl_ = std::make_unique<Impl>(cached_ckpt, config, split_kv, aligned_math, projection_cache, true);
+                return;
+            }
+        } catch (...) {
+            impl_.reset();
+        }
+    }
+
     h3::SafetensorsLoader checkpoint;
     if (!checkpoint.load(checkpoint_path.string())) throw std::runtime_error("Cannot load Vidu backbone checkpoint");
     checkpoint.enable_mmap_cuda();
-    impl_ = std::make_unique<Impl>(checkpoint, config, split_kv, aligned_math, projection_cache);
+    impl_ = std::make_unique<Impl>(checkpoint, config, split_kv, aligned_math, projection_cache, false);
+    if (!cache_file.empty()) {
+        std::vector<std::pair<std::string, Tensor>> tensors;
+        impl_->export_cached(tensors);
+        save_weight_cache(cache_file, tensors);
+    }
 }
 
 AvatarBackbone::~AvatarBackbone() = default;

@@ -84,7 +84,7 @@ void* vidu_refiner_open_with_cache(const char* model_root, int cache) {
         h3::configure_cuda_memory_pool(default_pool_threshold());
         h3::configure_cuda_tensor_cache(default_pool_threshold() / 2);
         const vidu::AvatarMiniBundle bundle(model_root);
-        if (cache < 0 || cache > 2) throw std::invalid_argument("Invalid Vidu Refiner projection cache");
+        if (cache < 0 || cache > 3) throw std::invalid_argument("Invalid Vidu Refiner projection cache");
         auto model = std::make_unique<vidu::AvatarRefiner>(bundle.component("refiner"),
                                                           static_cast<vidu::ProjectionCache>(cache));
         check(cudaStreamSynchronize(nullptr));
@@ -192,8 +192,9 @@ void* vidu_backbone_open_with_attention(const char* model_root, int backend) {
         h3::configure_cuda_memory_pool(default_pool_threshold());
         h3::configure_cuda_tensor_cache(default_pool_threshold() / 2);
         const vidu::AvatarMiniBundle bundle(model_root);
-        if (backend < 0 || backend > 4) throw std::invalid_argument("Invalid Vidu backbone backend");
-        auto model = std::make_unique<vidu::AvatarBackbone>(bundle.component("backbone"), backend == 1 || backend == 4,
+        if (backend < 0 || backend > 5) throw std::invalid_argument("Invalid Vidu backbone backend");
+        auto model = std::make_unique<vidu::AvatarBackbone>(bundle.component("backbone"),
+                                                            backend == 1 || backend == 4 || backend == 5,
                                                             backend == 2 || backend == 3,
                                                             backend >= 3 ? static_cast<vidu::ProjectionCache>(backend - 2)
                                                                          : vidu::ProjectionCache::packed);

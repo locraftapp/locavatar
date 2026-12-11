@@ -278,10 +278,11 @@ class NativeWorker:
         config = self.config
         weights = config.models / "upscale_models/nanovsr_644k_x4.safetensors"
         upscale = ["--nanovsr", str(weights), "--upscale", str(scale)] if scale > 1 else []
+        cache_args = ["--weight-cache", str(config.weight_cache)] if getattr(config, "weight_cache", None) else []
         engine_flags = getattr(config, "engine_flags", ["--cache-backbone-bf16", "--sage-attention", "all"])
         command = [str(config.engine), "--live-worker", "--model-root", str(config.models), "--image", str(portrait),
                    "--avatar-size", str(width), str(height), *upscale, "--output", str(config.work),
-                   *engine_flags, "--prompt",
+                   *cache_args, *engine_flags, "--prompt",
                    "Locked tripod portrait. Keep the face centered at a constant size and the background still. "
                    "Relaxed posture, with very small head movements, natural blinks and subtle breathing."]
         with (config.work / "native.log").open("ab", buffering=0) as log:
@@ -1466,6 +1467,8 @@ def main():
     parser.add_argument("--language", nargs="+", choices=LANGUAGES, default=["zh", "en"])
     parser.add_argument("--size", choices=list(portraits.SIZES), default=None,
                         help="Initial avatar size preset (defaults to 480x2 on >=28 GiB Blackwell, 288x2 otherwise)")
+    parser.add_argument("--weight-cache", type=lambda value: Path(value).resolve(), default=None,
+                        help="Directory on fast local storage for preprocessed Backbone/Refiner safetensors cache")
     parser.add_argument("--allowed-llm-origin", action="append", type=lambda value: URL(value).origin(), default=[],
                         help="Allow a trusted private HTTP(S) origin for Chat Completions")
     parser.add_argument("--dist", type=Path, default=Path(__file__).resolve().parents[1] / "dist")

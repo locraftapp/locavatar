@@ -1110,6 +1110,320 @@ bool mxfp8_supported() {
 #endif
 }
 
+bool nvfp4_supported() {
+    return mxfp8_supported();
+}
+
+namespace {
+__device__ __forceinline__ uint8_t pack_e2m1_pair(float even, float odd) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    uint32_t out = 0;
+    asm("{ .reg .b8 pair; cvt.rn.satfinite.e2m1x2.f32 pair, %2, %1; cvt.u32.u8 %0, pair; }"
+        : "=r"(out) : "f"(even), "f"(odd));
+    return static_cast<uint8_t>(out);
+#else
+    auto encode_one = [](float v) -> uint8_t {
+        const uint8_t sign = (signbit(v) ? 8u : 0u);
+        const float m = fabsf(v);
+        uint8_t code = 0;
+        if (m > 5.0f) code = 7;
+        else if (m >= 3.5f) code = 6;
+        else if (m > 2.5f) code = 5;
+        else if (m >= 1.75f) code = 4;
+        else if (m > 1.25f) code = 3;
+        else if (m >= 0.75f) code = 2;
+        else if (m > 0.25f) code = 1;
+        else code = 0;
+        return static_cast<uint8_t>(sign | code);
+    };
+    return static_cast<uint8_t>(encode_one(even) | (encode_one(odd) << 4));
+#endif
+}
+
+__device__ __forceinline__ float decode_e2m1_nibble(uint8_t code) {
+    static constexpr float lut[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+    const float mag = lut[code & 7u];
+    return (code & 8u) ? -mag : mag;
+}
+
+template<DataType Source, bool SwiGLU = false>
+__device__ __forceinline__ float load_nvfp4_src(const void* source, const void* source_scales,
+                                                int row, int col, int width, int source_group) {
+    const int64_t index = int64_t(row) * width + col;
+    if constexpr (Source == DataType::UINT8) {
+        const auto pair = static_cast<const uint8_t*>(source)[index / 2];
+        const int nibble = (pair >> (4 * (col & 1))) & 15;
+        return (int(nibble ^ 8) - 8) * __half2float(static_cast<const __half*>(source_scales)[index / source_group]);
+    } else if constexpr (Source == DataType::INT8) {
+        return static_cast<const int8_t*>(source)[index] *
+               static_cast<const float*>(source_scales)[index / source_group];
+    } else if constexpr (SwiGLU) {
+        const auto* gate = static_cast<const BF16*>(source) + index + int64_t(row) * width;
+        const float x = __bfloat162float(*gate);
+        return __bfloat162float(__float2bfloat16_rn(__fdividef(x, 1.f + __expf(-x)) * __bfloat162float(gate[width])));
+    } else {
+        return __bfloat162float(static_cast<const BF16*>(source)[index]);
+    }
+}
+
+template<DataType Source, bool SwiGLU = false>
+__global__ void nvfp4_absmax_kernel(const void* source, const void* source_scales,
+                                    int rows, int width, int source_group, uint32_t* out_max_bits) {
+    float local_max = 0.f;
+    const int64_t total = int64_t(rows) * width;
+    for (int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+         idx += int64_t(gridDim.x) * blockDim.x) {
+        const int row = static_cast<int>(idx / width);
+        const int col = static_cast<int>(idx - int64_t(row) * width);
+        local_max = fmaxf(local_max, fabsf(load_nvfp4_src<Source, SwiGLU>(source, source_scales, row, col, width, source_group)));
+    }
+    for (int offset = 16; offset; offset /= 2)
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffff, local_max, offset));
+    __shared__ float smem[8];
+    if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = local_max;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float bmax = 0.f;
+        const int warps = (blockDim.x + 31) >> 5;
+        for (int w = 0; w < warps; ++w) bmax = fmaxf(bmax, smem[w]);
+        if (bmax > 0.f) atomicMax(out_max_bits, __float_as_uint(bmax));
+    }
+}
+
+__global__ void nvfp4_finalize_global_scale(const uint32_t* max_bits, float* global_scale) {
+    const float amax = __uint_as_float(*max_bits);
+    *global_scale = fmaxf(amax / (6.0f * 448.0f), 1.0e-12f);
+}
+
+// 16 threads per 16-element NVFP4 block; scale matrix uses Blackwell SWIZZLE_32_4_4 layout.
+template<DataType Source, bool SwiGLU = false>
+__global__ void quantize_nvfp4_kernel(const void* source, const void* source_scales,
+                                      const float* global_scale_ptr,
+                                      uint8_t* values, __nv_fp8_e4m3* scales,
+                                      int rows, int matrix_rows, int width,
+                                      int blocks, int pad_blocks, int source_group) {
+    const int seg = blockIdx.x * (blockDim.x / 16) + threadIdx.x / 16;
+    const int row = seg / pad_blocks;
+    const int block = seg % pad_blocks;
+    const int scale_rows = (matrix_rows + 127) / 128 * 128;
+    if (row >= scale_rows) return;
+    const int lane = threadIdx.x & 15;
+    const int col = block * 16 + lane;
+    const float gscale = *global_scale_ptr;
+    float norm = 0.f;
+    if (row < rows && col < width) {
+        norm = load_nvfp4_src<Source, SwiGLU>(source, source_scales, row, col, width, source_group) / gscale;
+    }
+    float amax = fabsf(norm);
+    for (int offset = 8; offset; offset /= 2)
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, offset));
+    const float clamped = fminf(fmaxf(amax / 6.0f, 1.0e-6f), 448.0f);
+    const __nv_fp8_e4m3 bscale_fp8 = (row < rows && block < blocks) ? __nv_fp8_e4m3(clamped) : __nv_fp8_e4m3(0.f);
+    const float decoded = float(bscale_fp8);
+    const float scaled = (decoded > 0.f) ? (norm / decoded) : 0.f;
+    const float odd = __shfl_down_sync(0xffffffff, scaled, 1);
+    if (lane == 0) {
+        const int tile = (row / 128) * (pad_blocks / 4) + (block / 4);
+        const int offset = (row % 32) * 16 + ((row % 128) / 32) * 4 + (block % 4);
+        scales[tile * 512 + offset] = bscale_fp8;
+    }
+    if (row < matrix_rows && block < blocks && (lane & 1) == 0) {
+        values[int64_t(row) * (width / 2) + block * 8 + (lane >> 1)] = pack_e2m1_pair(scaled, odd);
+    }
+}
+
+__global__ void unpack_nvfp4_bf16_kernel(const uint8_t* values, const __nv_fp8_e4m3* scales,
+                                         const float* global_scale_ptr, BF16* output,
+                                         int rows, int width, int pad_blocks) {
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t pairs = int64_t(rows) * (width / 2);
+    if (idx >= pairs) return;
+    const int row = static_cast<int>(idx / (width / 2));
+    const int pair_col = static_cast<int>(idx - int64_t(row) * (width / 2));
+    const int block = pair_col / 8;
+    const int tile = (row / 128) * (pad_blocks / 4) + (block / 4);
+    const int offset = (row % 32) * 16 + ((row % 128) / 32) * 4 + (block % 4);
+    const float scale = float(scales[tile * 512 + offset]) * (*global_scale_ptr);
+    const uint8_t packed = values[idx];
+    const int64_t out_idx = int64_t(row) * width + pair_col * 2;
+    output[out_idx] = __float2bfloat16_rn(decode_e2m1_nibble(packed & 15u) * scale);
+    output[out_idx + 1] = __float2bfloat16_rn(decode_e2m1_nibble(packed >> 4) * scale);
+}
+
+template<DataType Source, bool SwiGLU = false>
+std::tuple<Tensor, Tensor, Tensor> make_nvfp4(const Tensor& input, const Tensor& input_scale,
+                                              int width, int source_group) {
+    const int rows = static_cast<int>(input.size(0));
+    const int matrix_rows = (rows + 15) / 16 * 16;
+    const int scale_rows = (matrix_rows + 127) / 128 * 128;
+    const int blocks = width / 16;
+    const int pad_blocks = (blocks + 3) / 4 * 4;
+    // Use 4 bytes for uint32_t atomicMax accumulator.
+    Tensor max_buf({4}, DataType::UINT8, Backend::CUDA);
+    check_cuda(cudaMemsetAsync(max_buf.data(), 0, 4, nullptr));
+    Tensor global_scale({1}, DataType::FP32, Backend::CUDA);
+    const int red_blocks = std::min<int>(1024, static_cast<int>((int64_t(rows) * width + threads - 1) / threads));
+    if (red_blocks > 0) {
+        nvfp4_absmax_kernel<Source, SwiGLU><<<red_blocks, threads>>>(
+            input.data(), input_scale.data(), rows, width, source_group, static_cast<uint32_t*>(max_buf.data()));
+    }
+    nvfp4_finalize_global_scale<<<1, 1>>>(static_cast<const uint32_t*>(max_buf.data()),
+                                          static_cast<float*>(global_scale.data()));
+    Tensor values({matrix_rows, width / 2}, DataType::UINT8, Backend::CUDA);
+    Tensor scales({int64_t(scale_rows) * pad_blocks}, DataType::FP8_E4M3, Backend::CUDA);
+    const int64_t total_threads = int64_t(scale_rows) * pad_blocks * 16;
+    quantize_nvfp4_kernel<Source, SwiGLU><<<blocks_for(total_threads), threads>>>(
+        input.data(), input_scale.data(), static_cast<const float*>(global_scale.data()),
+        static_cast<uint8_t*>(values.data()), static_cast<__nv_fp8_e4m3*>(scales.data()),
+        rows, matrix_rows, width, blocks, pad_blocks, source_group);
+    check_cuda(cudaGetLastError());
+    return {std::move(values), std::move(scales), std::move(global_scale)};
+}
+
+#if CUBLAS_VERSION >= 120800
+__global__ void nvfp4_mul_scalars(const float* a, const float* b, float* out) {
+    *out = (*a) * (*b);
+}
+
+MxMatmulPlan& nvfp4_plan(cublasLtHandle_t handle, int rows, int columns, int width, const void* bias,
+                         const void* weight_ptr, const void* input_ptr, void* output_ptr,
+                         const void* weight_scales, const void* input_scales,
+                         const float* alpha_dev, const float* beta_dev) {
+    static thread_local std::map<std::tuple<int, int, int, bool>, std::unique_ptr<MxMatmulPlan>> plans;
+    const auto key = std::make_tuple(rows, columns, width, bias != nullptr);
+    if (const auto found = plans.find(key); found != plans.end()) return *found->second;
+    auto plan = std::make_unique<MxMatmulPlan>();
+    check_blas(cublasLtMatmulDescCreate(&plan->operation, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    const cublasOperation_t transpose = CUBLAS_OP_T;
+    check_blas(cublasLtMatmulDescSetAttribute(plan->operation, CUBLASLT_MATMUL_DESC_TRANSA, &transpose, sizeof(transpose)));
+    const cublasLtPointerMode_t ptr_mode = CUBLASLT_POINTER_MODE_DEVICE;
+    check_blas(cublasLtMatmulDescSetAttribute(plan->operation, CUBLASLT_MATMUL_DESC_POINTER_MODE, &ptr_mode, sizeof(ptr_mode)));
+    const auto mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+    check_blas(cublasLtMatmulDescSetAttribute(plan->operation, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &mode, sizeof(mode)));
+    check_blas(cublasLtMatmulDescSetAttribute(plan->operation, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &mode, sizeof(mode)));
+    check_blas(cublasLtMatmulDescSetAttribute(plan->operation, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &weight_scales, sizeof(weight_scales)));
+    check_blas(cublasLtMatmulDescSetAttribute(plan->operation, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &input_scales, sizeof(input_scales)));
+    if (bias) {
+        const cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
+        check_blas(cublasLtMatmulDescSetAttribute(plan->operation, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)));
+        check_blas(cublasLtMatmulDescSetAttribute(plan->operation, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)));
+    }
+    check_blas(cublasLtMatrixLayoutCreate(&plan->weight, CUDA_R_4F_E2M1, width, columns, width));
+    check_blas(cublasLtMatrixLayoutCreate(&plan->input, CUDA_R_4F_E2M1, width, rows, width));
+    check_blas(cublasLtMatrixLayoutCreate(&plan->output, CUDA_R_16BF, columns, rows, columns));
+    check_blas(cublasLtMatmulPreferenceCreate(&plan->preference));
+    check_blas(cublasLtMatmulPreferenceSetAttribute(plan->preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                   &mx_workspace_bytes, sizeof(mx_workspace_bytes)));
+    constexpr int max_algos = 16;
+    cublasLtMatmulHeuristicResult_t results[max_algos]{};
+    int found = 0;
+    check_blas(cublasLtMatmulAlgoGetHeuristic(handle, plan->operation, plan->weight, plan->input, plan->output,
+                                              plan->output, plan->preference, max_algos, results, &found));
+    if (found < 1) throw std::runtime_error("No cuBLASLt algorithm for Vidu NVFP4 projection");
+    int best_idx = 0;
+    for (int i = 0; i < found; ++i) {
+        if (results[i].state == CUBLAS_STATUS_SUCCESS) { best_idx = i; break; }
+    }
+    plan->heuristic = results[best_idx];
+    return *plans.emplace(key, std::move(plan)).first->second;
+}
+#endif
+} // namespace
+
+std::tuple<Tensor, Tensor, Tensor> pack_nvfp4(const Tensor& weight, const Tensor& scale) {
+    const bool int4 = weight.dtype() == DataType::UINT8;
+    if (!int4 && weight.dtype() != DataType::INT8)
+        throw std::invalid_argument("NVFP4 weight packing expects UINT8 (INT4) or INT8 weights");
+    const int width = static_cast<int>(weight.size(1) * (int4 ? 2 : 1));
+    if (width % 64 || weight.size(0) % 16)
+        throw std::invalid_argument("Invalid Vidu NVFP4 projection dimensions");
+    const int group = width / static_cast<int>(scale.size(1));
+    return int4 ? make_nvfp4<DataType::UINT8>(weight, scale, width, group)
+                : make_nvfp4<DataType::INT8>(weight, scale, width, group);
+}
+
+Tensor nvfp4_unpack_bf16(const Tensor& weight, const Tensor& scale, const Tensor& global_scale) {
+    if (weight.ndim() != 2 || weight.dtype() != DataType::UINT8 ||
+        scale.dtype() != DataType::FP8_E4M3 || global_scale.dtype() != DataType::FP32)
+        throw std::invalid_argument("Invalid NVFP4 unpack arguments");
+    const int rows = static_cast<int>(weight.size(0));
+    const int width = static_cast<int>(weight.size(1) * 2);
+    const int pad_blocks = ((width / 16) + 3) / 4 * 4;
+    Tensor output({rows, width}, DataType::BF16, Backend::CUDA);
+    const int64_t pairs = int64_t(rows) * (width / 2);
+    unpack_nvfp4_bf16_kernel<<<blocks_for(pairs), threads>>>(
+        static_cast<const uint8_t*>(weight.data()),
+        static_cast<const __nv_fp8_e4m3*>(scale.data()),
+        static_cast<const float*>(global_scale.data()),
+        static_cast<BF16*>(output.data()), rows, width, pad_blocks);
+    check_cuda(cudaGetLastError());
+    return output;
+}
+
+Tensor nvfp4_linear(const Tensor& input, const Tensor& weight, const Tensor& scale,
+                    const Tensor& global_scale, const Tensor& bias, bool swiglu) {
+#if CUBLAS_VERSION >= 120800
+    if (!nvfp4_supported())
+        throw std::runtime_error("Vidu NVFP4 projection requires NVIDIA Blackwell or newer");
+    const int width = static_cast<int>(weight.size(1) * 2);
+    const int columns = static_cast<int>(weight.size(0));
+    const int raw_rows = static_cast<int>(input.size(0));
+    const int rows = (raw_rows + 15) / 16 * 16;
+    const int scale_rows = (rows + 127) / 128 * 128;
+    const int blocks = width / 16;
+    const int pad_blocks = (blocks + 3) / 4 * 4;
+    auto [val_ptr, sc_ptr] = mx_input_scratch(int64_t(rows) * (width / 2), int64_t(scale_rows) * pad_blocks);
+    static thread_local Tensor scratch_scalars;
+    if (!scratch_scalars.data()) {
+        scratch_scalars = Tensor({4}, DataType::FP32, Backend::CUDA); // [0]=max_bits, [1]=act_gscale, [2]=alpha, [3]=zero
+        check_cuda(cudaMemsetAsync(scratch_scalars.data(), 0, 16, nullptr));
+    }
+    uint32_t* max_bits = static_cast<uint32_t*>(scratch_scalars.data());
+    float* act_gscale = static_cast<float*>(scratch_scalars.data()) + 1;
+    float* alpha_dev = static_cast<float*>(scratch_scalars.data()) + 2;
+    const float* beta_dev = static_cast<const float*>(scratch_scalars.data()) + 3;
+    check_cuda(cudaMemsetAsync(max_bits, 0, 4, nullptr));
+    const int red_blocks = std::min<int>(1024, static_cast<int>((int64_t(raw_rows) * width + threads - 1) / threads));
+    const int64_t total_threads = int64_t(scale_rows) * pad_blocks * 16;
+    if (swiglu) {
+        if (red_blocks > 0)
+            nvfp4_absmax_kernel<DataType::BF16, true><<<red_blocks, threads>>>(input.data(), nullptr, raw_rows, width, 0, max_bits);
+        nvfp4_finalize_global_scale<<<1, 1>>>(max_bits, act_gscale);
+        quantize_nvfp4_kernel<DataType::BF16, true><<<blocks_for(total_threads), threads>>>(
+            input.data(), nullptr, act_gscale, static_cast<uint8_t*>(val_ptr),
+            static_cast<__nv_fp8_e4m3*>(sc_ptr), raw_rows, rows, width, blocks, pad_blocks, 0);
+    } else {
+        if (red_blocks > 0)
+            nvfp4_absmax_kernel<DataType::BF16, false><<<red_blocks, threads>>>(input.data(), nullptr, raw_rows, width, 0, max_bits);
+        nvfp4_finalize_global_scale<<<1, 1>>>(max_bits, act_gscale);
+        quantize_nvfp4_kernel<DataType::BF16, false><<<blocks_for(total_threads), threads>>>(
+            input.data(), nullptr, act_gscale, static_cast<uint8_t*>(val_ptr),
+            static_cast<__nv_fp8_e4m3*>(sc_ptr), raw_rows, rows, width, blocks, pad_blocks, 0);
+    }
+    nvfp4_mul_scalars<<<1, 1>>>(act_gscale, static_cast<const float*>(global_scale.data()), alpha_dev);
+    check_cuda(cudaGetLastError());
+    Tensor output({rows, columns}, DataType::BF16, Backend::CUDA);
+    static thread_local BlasHandle handle;
+    const void* weight_scales = scale.data();
+    const void* input_scales = sc_ptr;
+    auto& plan = nvfp4_plan(handle.value, rows, columns, width, bias.data(),
+                            weight.data(), val_ptr, output.data(), weight_scales, input_scales,
+                            alpha_dev, beta_dev);
+    check_blas(cublasLtMatmulDescSetAttribute(plan.operation, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &weight_scales, sizeof(weight_scales)));
+    check_blas(cublasLtMatmulDescSetAttribute(plan.operation, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &input_scales, sizeof(input_scales)));
+    if (const void* offset = bias.data()) {
+        check_blas(cublasLtMatmulDescSetAttribute(plan.operation, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &offset, sizeof(offset)));
+    }
+    check_blas(cublasLtMatmul(handle.value, plan.operation, alpha_dev, weight.data(), plan.weight, val_ptr, plan.input,
+        beta_dev, output.data(), plan.output, output.data(), plan.output, &plan.heuristic.algo,
+        mx_workspace().data(), mx_workspace_bytes, nullptr));
+    return output.slice_first_dim(0, raw_rows);
+#else
+    (void)input; (void)weight; (void)scale; (void)global_scale; (void)bias; (void)swiglu;
+    throw std::runtime_error("Vidu NVFP4 projection requires cuBLAS 12.8 or newer");
+#endif
+}
+
 void pack_int4_to_mxfp8_raw(const void* packed, const void* scale, void* out_fp8, void* out_scales,
                             int rows, int width, int source_group, void* stream) {
 #if CUBLAS_VERSION >= 120800

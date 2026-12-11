@@ -92,11 +92,15 @@ Options options(int argc, char** argv) {
         else if (key == "--split-kv") args.backbone_math = 1;
         else if (key == "--cache-backbone-bf16") args.backbone_math = 3;
         else if (key == "--cache-backbone-mxfp8") args.backbone_math = 4;
+        else if (key == "--cache-backbone-nvfp4") args.backbone_math = 5;
         else if (key == "--cache-text-bf16") args.cache_text_bf16 = true;
         else if (key == "--pipeline") args.pipeline_mode = 1;
         else if (key == "--no-pipeline") args.pipeline_mode = 0;
         else if (key == "--cache-refiner-bf16") args.refiner_cache = 1;
         else if (key == "--cache-refiner-mxfp8") args.refiner_cache = 2;
+        else if (key == "--cache-refiner-nvfp4") args.refiner_cache = 3;
+        else if (key == "--no-weight-cache") setenv("LOCAVATAR_WEIGHT_CACHE", "0", 1);
+        else if (key == "--weight-cache") setenv("LOCAVATAR_WEIGHT_CACHE", next().c_str(), 1);
         else if (key == "--sage-attention") {
             const auto v = next();
             if (v == "none" || v == "0") args.sage_attention = 0;
@@ -622,18 +626,32 @@ private:
     bool closed_ = false, aborted_ = false;
 };
 
-bool should_use_pipeline(const Options& args) {
-    if (args.pipeline_mode == 0) return false;
+int select_pipeline_gpus(const Options& args) {
+    if (args.pipeline_mode == 0) return 0;
     int count = 0;
-    if (cudaGetDeviceCount(&count) != cudaSuccess || count < 4) {
-        if (args.pipeline_mode == 1) throw std::runtime_error("--pipeline requires at least 4 CUDA GPUs");
-        return false;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count < 2) {
+        if (args.pipeline_mode == 1) throw std::runtime_error("--pipeline requires at least 2 CUDA GPUs");
+        return 0;
     }
-    if (args.pipeline_mode == 1) return true;
+    int requested = 0;
+    if (const char* env = std::getenv("LOCAVATAR_PIPELINE_GPUS"); env && *env) {
+        requested = std::atoi(env);
+        if (requested != 2 && requested != 4)
+            throw std::invalid_argument("LOCAVATAR_PIPELINE_GPUS must be 2 or 4");
+        if (requested > count)
+            throw std::runtime_error("LOCAVATAR_PIPELINE_GPUS exceeds visible CUDA GPUs");
+    }
+    if (args.pipeline_mode == 1) {
+        if (requested) return requested;
+        return count >= 4 ? 4 : 2;
+    }
+    // Auto mode: enable 4-GPU pipeline on <20 GiB multi-GPU hosts (e.g. 4x RTX 2080 Ti).
     size_t free_mem = 0, total_mem = 0;
     cudaSetDevice(0);
-    if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess && total_mem < (size_t{20} << 30)) return true;
-    return false;
+    if (count >= 4 && cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess && total_mem < (size_t{20} << 30)) {
+        return requested ? requested : 4;
+    }
+    return 0;
 }
 
 struct PipelineResult {
@@ -641,13 +659,17 @@ struct PipelineResult {
     json prompts, references;
 };
 
-PipelineResult run_pipeline_4gpu(const Options& args, const vidu::AvatarMiniBundle& bundle, const Anchors& anchors,
-                                 const Tensor& dac, const Tensor& audio, const std::vector<Caption>& sequence,
-                                 const std::vector<Tensor>& captions, const std::vector<Reference>& images,
-                                 Timing& timing) {
-    // Configure GPU split: GPU 0+1 for Backbone, GPU 2+3 for Refiner + LightVAE/VideoVAE(GPU 2) + NanoVSR(GPU 3)
-    setenv("LOCAVATAR_BACKBONE_DEVICES", "0,1", 1);
-    setenv("LOCAVATAR_REFINER_DEVICES", "2,3", 1);
+PipelineResult run_pipeline(int pipeline_gpus, const Options& args, const vidu::AvatarMiniBundle& bundle,
+                            const Anchors& anchors, const Tensor& dac, const Tensor& audio,
+                            const std::vector<Caption>& sequence, const std::vector<Tensor>& captions,
+                            const std::vector<Reference>& images, Timing& timing) {
+    // 2-GPU pipeline: GPU 0 Backbone; GPU 1 Refiner + LightVAE/VideoVAE + NanoVSR.
+    // 4-GPU pipeline: GPU 0+1 Backbone; GPU 2+3 Refiner + LightVAE/VideoVAE(GPU 2) + NanoVSR(GPU 3).
+    const bool two_gpu = (pipeline_gpus == 2);
+    const int ref_home = two_gpu ? 1 : 2;
+    const int sr_dev = two_gpu ? 1 : 3;
+    setenv("LOCAVATAR_BACKBONE_DEVICES", two_gpu ? "0" : "0,1", 1);
+    setenv("LOCAVATAR_REFINER_DEVICES", two_gpu ? "1" : "2,3", 1);
 
     Model backbone_model(nullptr, vidu_backbone_close);
     Model vae_encoder(nullptr, vidu_video_vae_close);
@@ -679,8 +701,8 @@ PipelineResult run_pipeline_4gpu(const Options& args, const vidu::AvatarMiniBund
     std::thread load_ref_thread([&] {
         try {
             c10::InferenceMode inf;
-            cuda_check(cudaSetDevice(2));
-            c10::cuda::CUDAGuard g2(2);
+            cuda_check(cudaSetDevice(ref_home));
+            c10::cuda::CUDAGuard g_ref(ref_home);
             auto t0 = Clock::now();
             vae_encoder = handle(vidu_video_vae_open(bundle.component("video_vae").c_str(), false), vidu_video_vae_close);
             cuda_check(cudaStreamSynchronize(nullptr));
@@ -692,19 +714,20 @@ PipelineResult run_pipeline_4gpu(const Options& args, const vidu::AvatarMiniBund
             load_lvae_s = seconds(t0);
 
             t0 = Clock::now();
-            refiner_model = handle(vidu_refiner_open(args.root.c_str()), vidu_refiner_close, true);
-            cuda_check(cudaSetDevice(2));
+            refiner_model = handle(vidu_refiner_open_with_cache(args.root.c_str(), args.refiner_cache),
+                                   vidu_refiner_close, true);
+            cuda_check(cudaSetDevice(ref_home));
             cuda_check(cudaStreamSynchronize(nullptr));
             load_ref_s = seconds(t0);
 
             if (!args.nanovsr.empty()) {
                 t0 = Clock::now();
-                cuda_check(cudaSetDevice(3));
-                c10::cuda::CUDAGuard g3(3);
+                cuda_check(cudaSetDevice(sr_dev));
+                c10::cuda::CUDAGuard g_sr(sr_dev);
                 upscaler = std::make_unique<vidu::NanoVsr>(args.nanovsr);
                 cuda_check(cudaStreamSynchronize(nullptr));
                 load_sr_s = seconds(t0);
-                cuda_check(cudaSetDevice(2));
+                cuda_check(cudaSetDevice(ref_home));
             }
         } catch (...) { capture_err(std::current_exception()); }
     });
@@ -718,12 +741,12 @@ PipelineResult run_pipeline_4gpu(const Options& args, const vidu::AvatarMiniBund
     timing.cold["refiner"]["load"] = {{"seconds", load_ref_s}, {"calls", 1}};
     if (!args.nanovsr.empty()) timing.cold["nanovsr"]["load"] = {{"seconds", load_sr_s}, {"calls", 1}};
     timing.cold["pipeline"]["parallel_load"] = {{"seconds", parallel_load_s}, {"calls", 1}};
-    trace({{"model", "pipeline"}, {"operation", "parallel_load"}, {"seconds", parallel_load_s},
-           {"backbone_load", load_bb_s}, {"refiner_load", load_ref_s}});
+    trace({{"model", "pipeline"}, {"operation", "parallel_load"}, {"pipeline_gpus", pipeline_gpus},
+           {"seconds", parallel_load_s}, {"backbone_load", load_bb_s}, {"refiner_load", load_ref_s}});
 
     cuda_check(cudaSetDevice(0));
-    const auto anchors_high_g2 = anchors.high.to(at::Device(at::kCUDA, 2)).contiguous();
-    const auto dac_g2 = dac.to(at::Device(at::kCUDA, 2)).contiguous();
+    const auto anchors_high_ref = anchors.high.to(at::Device(at::kCUDA, ref_home)).contiguous();
+    const auto dac_ref = dac.to(at::Device(at::kCUDA, ref_home)).contiguous();
     const int total_chunks = int(args.duration * 2);
     const int64_t raw_count = std::llround(args.duration * fps) + 1;
     const int64_t final_count = args.exact ? std::llround(args.duration * fps) : raw_count;
@@ -732,7 +755,7 @@ PipelineResult run_pipeline_4gpu(const Options& args, const vidu::AvatarMiniBund
     const int bb_height = args.height / 32, bb_width = args.width / 32;
 
     PipelineResult result;
-    result.frames = timing.stage("pipeline_4gpu", [&] {
+    result.frames = timing.stage(two_gpu ? "pipeline_2gpu" : "pipeline_4gpu", [&] {
         struct LatentMsg { int index; Tensor cpu_bf16; };
         struct FrameMsg { int64_t offset; int64_t count; Tensor frames; };
         Channel<LatentMsg> q_bb_ref(4);
@@ -825,32 +848,33 @@ PipelineResult run_pipeline_4gpu(const Options& args, const vidu::AvatarMiniBund
         std::thread t_refiner([&] {
             try {
                 c10::InferenceMode inf;
-                cuda_check(cudaSetDevice(2));
-                c10::cuda::CUDAGuard g2(2);
+                cuda_check(cudaSetDevice(ref_home));
+                c10::cuda::CUDAGuard g_ref(ref_home);
                 const auto th0 = Clock::now();
                 vidu_refiner_reset(refiner_model.get());
                 vidu_video_vae_reset(lightvae_decoder.get());
-                auto anchor = anchors_high_g2;
+                auto anchor = anchors_high_ref;
                 int64_t start = 0, decoded = 0;
 
                 LatentMsg msg0;
                 if (!q_bb_ref.pop(msg0)) { q_ref_sr.close(); return; }
-                auto low0 = msg0.cpu_bf16.to(at::Device(at::kCUDA, 2));
+                auto low0 = msg0.cpu_bf16.to(at::Device(at::kCUDA, ref_home));
 
                 struct PrefetchState {
                     Channel<LatentMsg>* queue;
+                    int ref_home;
                     std::optional<std::pair<int, Tensor>> next_chunk;
-                } pf{&q_bb_ref, std::nullopt};
+                } pf{&q_bb_ref, ref_home, std::nullopt};
 
                 auto prefetch_cb = [](void* ctx, vidu_refiner_busy_fn is_busy, void* busy_ctx,
                                       int next_frames, int h, int w, void* dst_fp32_device) -> int {
                     auto* state = static_cast<PrefetchState*>(ctx);
-                    c10::cuda::CUDAGuard guard(2);
+                    c10::cuda::CUDAGuard guard(state->ref_home);
                     while (is_busy(busy_ctx)) {
                         if (state->queue->empty_and_done()) return 0;
                         LatentMsg next_msg;
                         if (state->queue->try_pop_for(next_msg, std::chrono::microseconds(500))) {
-                            auto next_fp32 = next_msg.cpu_bf16.to(at::Device(at::kCUDA, 2)).to(at::kFloat).contiguous();
+                            auto next_fp32 = next_msg.cpu_bf16.to(at::Device(at::kCUDA, state->ref_home)).to(at::kFloat).contiguous();
                             const bool match = next_fp32.dim() == 5 && next_fp32.size(0) == 1 &&
                                                next_fp32.size(1) == 48 && next_fp32.size(2) == next_frames &&
                                                next_fp32.size(3) == h && next_fp32.size(4) == w;
@@ -876,31 +900,31 @@ PipelineResult run_pipeline_4gpu(const Options& args, const vidu::AvatarMiniBund
                         LatentMsg msg;
                         if (!q_bb_ref.pop(msg)) break;
                         index = msg.index;
-                        auto low_i = msg.cpu_bf16.to(at::Device(at::kCUDA, 2));
+                        auto low_i = msg.cpu_bf16.to(at::Device(at::kCUDA, ref_home));
                         input = (index == 1 ? at::cat({low0, low_i}, 2) : low_i).to(at::kFloat).contiguous();
                     }
-                    auto sound = dac_g2.narrow(2, head_tokens + (index - 1) * chunk_tokens, chunk_tokens)
-                                       .squeeze(0).transpose(0, 1).contiguous();
+                    auto sound = dac_ref.narrow(2, head_tokens + (index - 1) * chunk_tokens, chunk_tokens)
+                                        .squeeze(0).transpose(0, 1).contiguous();
                     const int frames = input.size(2);
 
                     auto t0 = Clock::now();
-                    auto state = at::empty({1, 48, frames, 2 * bb_height, 2 * bb_width}, gpu(at::kFloat, 2));
+                    auto state = at::empty({1, 48, frames, 2 * bb_height, 2 * bb_width}, gpu(at::kFloat, ref_home));
                     checked(vidu_refiner_infer_with_prefetch(
                                 refiner_model.get(), input.const_data_ptr(), sound.const_data_ptr(),
                                 anchor.const_data_ptr(), state.data_ptr(), frames, bb_height, bb_width,
                                 chunk_tokens, start, args.seed,
-                                index < total_chunks ? +prefetch_cb : nullptr,
-                                index < total_chunks ? &pf : nullptr),
+                                (!two_gpu && index < total_chunks) ? +prefetch_cb : nullptr,
+                                (!two_gpu && index < total_chunks) ? &pf : nullptr),
                             true);
                     auto latent = state.to(at::kBFloat16);
-                    cuda_check(cudaSetDevice(2));
+                    cuda_check(cudaSetDevice(ref_home));
                     cuda_check(cudaStreamSynchronize(nullptr));
                     ref_s += seconds(t0);
                     ++ref_calls;
 
                     const int pixels = frames * 4 - (index == 1 ? 3 : 0);
                     t0 = Clock::now();
-                    auto decoded_chunk = at::empty({pixels, 3, args.height, args.width}, gpu(at::kFloat, 2));
+                    auto decoded_chunk = at::empty({pixels, 3, args.height, args.width}, gpu(at::kFloat, ref_home));
                     checked(vidu_video_vae_decode(lightvae_decoder.get(), latent.data_ptr(), decoded_chunk.data_ptr(),
                                                   frames, 2 * bb_height, 2 * bb_width, true));
                     cuda_check(cudaStreamSynchronize(nullptr));
@@ -909,7 +933,7 @@ PipelineResult run_pipeline_4gpu(const Options& args, const vidu::AvatarMiniBund
 
                     if (index < total_chunks) {
                         t0 = Clock::now();
-                        anchor = encode_image(vae_encoder.get(), decoded_chunk.narrow(0, pixels - 1, 1).unsqueeze(2), 2);
+                        anchor = encode_image(vae_encoder.get(), decoded_chunk.narrow(0, pixels - 1, 1).unsqueeze(2), ref_home);
                         cuda_check(cudaStreamSynchronize(nullptr));
                         fb_s += seconds(t0);
                         ++fb_calls;
@@ -919,8 +943,8 @@ PipelineResult run_pipeline_4gpu(const Options& args, const vidu::AvatarMiniBund
                     if (emit_count > 0) {
                         if (!args.nanovsr.empty()) {
                             // Hand the decoded chunk over while it is still on the GPU; the
-                            // NanoVSR thread copies device-to-device instead of bouncing it
-                            // through the host twice.
+                            // NanoVSR thread copies device-to-device (or reuses the tensor on the
+                            // same device in 2-GPU mode) instead of bouncing through host RAM.
                             if (!q_ref_sr.push({decoded, emit_count, decoded_chunk.narrow(0, 0, emit_count)})) break;
                         } else {
                             frames_cpu.narrow(0, decoded, emit_count).copy_(decoded_chunk.narrow(0, 0, emit_count));
@@ -940,16 +964,18 @@ PipelineResult run_pipeline_4gpu(const Options& args, const vidu::AvatarMiniBund
             t_nanovsr = std::thread([&] {
                 try {
                     c10::InferenceMode inf;
-                    cuda_check(cudaSetDevice(3));
-                    c10::cuda::CUDAGuard g3(3);
-                    auto sr_stream = c10::cuda::getStreamFromPool(false, 3);
+                    cuda_check(cudaSetDevice(sr_dev));
+                    c10::cuda::CUDAGuard g_sr(sr_dev);
+                    auto sr_stream = c10::cuda::getStreamFromPool(false, sr_dev);
                     c10::cuda::CUDAStreamGuard sguard(sr_stream);
                     const auto th0 = Clock::now();
                     FrameMsg fmsg;
                     while (q_ref_sr.pop(fmsg)) {
                         const auto t0 = Clock::now();
-                        auto chunk_gpu3 = fmsg.frames.to(at::Device(at::kCUDA, 3), true);
-                        auto up = upscaler->upscale(chunk_gpu3, args.sr_scale);
+                        auto chunk_sr = (fmsg.frames.device().index() == sr_dev)
+                            ? fmsg.frames
+                            : fmsg.frames.to(at::Device(at::kCUDA, sr_dev), true);
+                        auto up = upscaler->upscale(chunk_sr, args.sr_scale);
                         frames_cpu.narrow(0, fmsg.offset, fmsg.count).copy_(up, true);
                         sr_s += seconds(t0);
                         ++sr_calls;
@@ -1146,7 +1172,9 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--help") {
             std::cout << "vidu_generate --model-root DIR --image IMAGE --audio AUDIO --prompt TEXT [--prompt-file FILE instead] "
                          "--avatar-size WIDTH HEIGHT --duration SECONDS --output FILE.mp4 "
-                         "[--exact-duration] [--benchmark] [--inference-only] [--cache-backbone-bf16|--cache-backbone-mxfp8] [--cache-text-bf16] [--cache-refiner-bf16|--cache-refiner-mxfp8] "
+                         "[--exact-duration] [--benchmark] [--inference-only] [--pipeline|--no-pipeline] [--weight-cache DIR|--no-weight-cache] "
+                         "[--cache-backbone-bf16|--cache-backbone-mxfp8|--cache-backbone-nvfp4] [--cache-text-bf16] "
+                         "[--cache-refiner-bf16|--cache-refiner-mxfp8|--cache-refiner-nvfp4] "
                          "[--nanovsr WEIGHTS.safetensors --upscale 2|4]\n"
                          "vidu_generate --live-worker --model-root DIR --image IMAGE --avatar-size WIDTH HEIGHT "
                          "--nanovsr WEIGHTS.safetensors --upscale 2 --output SCRATCH_DIR\n";
@@ -1189,9 +1217,9 @@ int main(int argc, char** argv) {
         auto anchors = encode_anchors(args, bundle, changes, timing, tmp);
         Tensor frames;
         json prompt_changes, reference_changes;
-        const bool use_pipeline = should_use_pipeline(args);
-        if (use_pipeline) {
-            auto pipelined = run_pipeline_4gpu(args, bundle, anchors, dac, audio, text, encoded_text, changes, timing);
+        const int pipeline_gpus = select_pipeline_gpus(args);
+        if (pipeline_gpus > 0) {
+            auto pipelined = run_pipeline(pipeline_gpus, args, bundle, anchors, dac, audio, text, encoded_text, changes, timing);
             frames = std::move(pipelined.frames);
             prompt_changes = std::move(pipelined.prompts);
             reference_changes = std::move(pipelined.references);
@@ -1210,7 +1238,7 @@ int main(int argc, char** argv) {
             }
         }
         json report{{"status", "passed"}, {"backend", "locavatar-vidu-native"}, {"seed", args.seed},
-                    {"pipeline_4gpu", use_pipeline},
+                    {"pipeline_gpus", pipeline_gpus}, {"pipeline_4gpu", pipeline_gpus == 4},
                     {"base_size", {args.width, args.height}}, {"backbone_size", {args.width / 2, args.height / 2}},
                     {"output_size", {frames.size(3), frames.size(2)}}, {"frames", frames.size(0)}, {"fps", fps},
                     {"backbone_math", args.backbone_math}, {"cache_text_bf16", args.cache_text_bf16},
