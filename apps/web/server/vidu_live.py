@@ -11,6 +11,7 @@ import math
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -276,15 +277,35 @@ class NativeWorker:
 
     async def start(self, portrait, width, height, scale):
         config = self.config
-        weights = config.models / "upscale_models/nanovsr_644k_x4.safetensors"
-        upscale = ["--nanovsr", str(weights), "--upscale", str(scale)] if scale > 1 else []
-        cache_args = ["--weight-cache", str(config.weight_cache)] if getattr(config, "weight_cache", None) else []
-        engine_flags = getattr(config, "engine_flags", ["--cache-backbone-bf16", "--sage-attention", "all"])
-        command = [str(config.engine), "--live-worker", "--model-root", str(config.models), "--image", str(portrait),
-                   "--avatar-size", str(width), str(height), *upscale, "--output", str(config.work),
-                   *cache_args, *engine_flags, "--prompt",
-                   "Locked tripod portrait. Keep the face centered at a constant size and the background still. "
-                   "Relaxed posture, with very small head movements, natural blinks and subtle breathing."]
+        engine_type = getattr(config, "engine_type", "vidu-s3")
+        if engine_type == "h3":
+            h3_worker = Path(__file__).resolve().parents[3] / "engines/nvidia/h3/scripts/h3_live_worker.py"
+            h3_models = getattr(config, "h3_models", None) or config.models
+            command = [
+                sys.executable, str(h3_worker), "--live-worker",
+                "--daemon-bin", str(config.engine),
+                "--model-root", str(h3_models),
+                "--image", str(portrait),
+                "--avatar-size", str(width), str(height),
+                "--upscale", str(scale),
+                "--output", str(config.work),
+                "--h3-variant", getattr(config, "h3_variant", "nvfp4-dwd"),
+            ]
+            if getattr(config, "h3_lora", None):
+                command += ["--h3-lora", str(config.h3_lora)]
+            command += ["--prompt",
+                        "Locked tripod portrait. Keep the face centered at a constant size and the background still. "
+                        "Relaxed posture, with very small head movements, natural blinks and subtle breathing."]
+        else:
+            weights = config.models / "upscale_models/nanovsr_644k_x4.safetensors"
+            upscale = ["--nanovsr", str(weights), "--upscale", str(scale)] if scale > 1 else []
+            cache_args = ["--weight-cache", str(config.weight_cache)] if getattr(config, "weight_cache", None) else []
+            engine_flags = getattr(config, "engine_flags", ["--cache-backbone-bf16", "--sage-attention", "all"])
+            command = [str(config.engine), "--live-worker", "--model-root", str(config.models), "--image", str(portrait),
+                       "--avatar-size", str(width), str(height), *upscale, "--output", str(config.work),
+                       *cache_args, *engine_flags, "--prompt",
+                       "Locked tripod portrait. Keep the face centered at a constant size and the background still. "
+                       "Relaxed posture, with very small head movements, natural blinks and subtle breathing."]
         with (config.work / "native.log").open("ab", buffering=0) as log:
             self.process = await asyncio.create_subprocess_exec(
                 *command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=log,
@@ -293,7 +314,7 @@ class NativeWorker:
         ready = await asyncio.wait_for(self.message(), 360)
         if (ready.get("event"), ready.get("fps")) != ("ready", FPS) or \
                 (ready.get("width"), ready.get("height")) != (width * scale, height * scale):
-            raise RuntimeError("Unexpected Vidu worker configuration")
+            raise RuntimeError(f"Unexpected {engine_type} worker configuration")
         GEOMETRY.width, GEOMETRY.height = ready["width"], ready["height"]
 
     async def message(self):
@@ -1461,6 +1482,15 @@ def main():
         parser.add_argument(f"--{argument}", type=lambda value: Path(value).resolve(), required=True)
     for argument in ("moss", "asr", "vad"):
         parser.add_argument(f"--{argument}", type=lambda value: Path(value).resolve(), default=None)
+    parser.add_argument("--engine-type", choices=("vidu-s3", "h3"), default="vidu-s3",
+                        help="Avatar video engine backend: vidu-s3 (default) or h3 (SenseNova-Realita-V1.0)")
+    parser.add_argument("--h3-models", type=lambda value: Path(value).resolve(),
+                        default=Path("/mnt/WujieAITeam/private/zgp/locraft/locavatar/SenseNova-Realita-V1.0-Comfyui"),
+                        help="SenseNova-Realita-V1.0 (H3) ComfyUI model root when --engine-type h3")
+    parser.add_argument("--h3-variant", default="nvfp4-dwd",
+                        help="H3 DiT variant (nvfp4-dwd, nvfp4-base, int8) when --engine-type h3")
+    parser.add_argument("--h3-lora", default=None,
+                        help="Optional H3 LoRA preset or filename under loras/ when --engine-type h3")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8894)
     parser.add_argument("--allowed-origin", action="append", default=[], help="Allow an external page origin served through a reverse proxy. Repeat for additional origins.")

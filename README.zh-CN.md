@@ -2,7 +2,7 @@
 
 # LocAvatar
 
-**基于 Vidu S3 的本地实时交互数字人引擎**
+**基于 Vidu S3 与 SenseNova-Realita（H3）的本地实时交互数字人引擎**
 
 [![Product](https://img.shields.io/badge/官网-locraft.app%2Fzh--cn%2Flocavatar-087db7.svg)](https://locraft.app/zh-cn/locavatar/)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20(CUDA)-blue.svg)](docs/LINUX_NVIDIA.md)
@@ -113,6 +113,7 @@ xychart-beta
 
 - [x] 多 GPU 支持（`--pipeline` 2 卡 / 4 卡并发流水线 + `2/3/4/8` 卡层切分；4× RTX 2080 Ti 已实测，2 卡及 3090/4090/5090 代码就绪待实测）
 - [x] Blackwell NVFP4（`E2M1` + `1×16` UE4M3 `SWIZZLE_32_4_4`）后端与预导出权重（合计 `12.63 GiB`）+ 持久化权重缓存（`--weight-cache`）
+- [x] **SenseNova-Realita-V1.0（H3）**原生 CUDA 引擎（`engines/nvidia/h3`）：支持 RefA2VA / RefA2V、NVFP4 ConvRot-256 + Pi-H3 1.5 DWD 离线折叠、17 帧因果 KV-Cache 流式推理（`h3_stream_daemon`）、FAST8 VAE 及 Web 实时 Demo 接入（`apps/web/run-h3-demo.sh`）。详见 [docs/H3_REALITA.md](docs/H3_REALITA.md)。
 - [ ] Windows 桌面应用
 - [ ] macOS 桌面应用
 

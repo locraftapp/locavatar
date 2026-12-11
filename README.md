@@ -2,7 +2,7 @@
 
 # LocAvatar
 
-**Real-Time Local Interactive AI Avatars Powered by Vidu S3**
+**Real-Time Local Interactive AI Avatars Powered by Vidu S3 & SenseNova-Realita (H3)**
 
 [![Product](https://img.shields.io/badge/Website-locraft.app%2Flocavatar-087db7.svg)](https://locraft.app/locavatar/)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20(CUDA)-blue.svg)](docs/LINUX_NVIDIA.md)
@@ -113,6 +113,7 @@ xychart-beta
 
 - [x] Multi-GPU support (`--pipeline` 2-GPU & 4-GPU concurrent modes + `2/3/4/8`-GPU layer sharding; 4× RTX 2080 Ti verified, 2-GPU & 3090/4090/5090 code-ready pending verification)
 - [x] Blackwell NVFP4 (`E2M1` + `1×16` UE4M3 `SWIZZLE_32_4_4`) backend & pre-exported weights (`12.63 GiB` total) + persistent weight cache (`--weight-cache`)
+- [x] **SenseNova-Realita-V1.0 (H3)** native CUDA engine (`engines/nvidia/h3`): RefA2VA / RefA2V, NVFP4 ConvRot-256 + offline Pi-H3 1.5 DWD folding, 17-frame causal KV-cache streaming (`h3_stream_daemon`), FAST8 VAE, and Web Live Demo integration (`apps/web/run-h3-demo.sh`). See [docs/H3_REALITA.md](docs/H3_REALITA.md).
 - [ ] Windows desktop app
 - [ ] macOS desktop app
 
