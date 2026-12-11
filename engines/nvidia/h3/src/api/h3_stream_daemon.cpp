@@ -34,7 +34,13 @@
 using namespace h3;
 namespace {
 
-Tensor read_rgb_file(const nlohmann::json& image) {
+static double h3_vram_used_mib() {
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return 0.0;
+    return double(total_b - free_b) / (1024.0 * 1024.0);
+}
+
+static Tensor read_rgb_file(const nlohmann::json& image) {
     const int height = image.at("height"), width = image.at("width");
     const int frames = image.value("frames", 1);
     std::ifstream file(image.at("rgb").get<std::string>(), std::ios::binary | std::ios::ate);
@@ -401,6 +407,8 @@ struct PersistentEngine {
     float lora_strength = 1.0f;
     std::string math_mode;
     std::string attention_backend;
+    int active_cache_mib = 0;
+    int active_reserve_mib = 0;
     std::unique_ptr<H3Transformer> dit;
 
     // Persistent resident FAST8 Video VAE (~1.02 GiB FP16) and Audio VAE (~577 MiB)
@@ -538,7 +546,22 @@ struct PersistentEngine {
         cuda::set_linear_math_mode(want_math.c_str());
         cuda::set_attention_backend(want_attn.c_str());
 
+        const int cache_mib = req.value("dit_weight_cache_mib", 20480);
+        const int reserve_mib = req.value("dit_weight_cache_reserve_mib", 1024);
+        const int host_cache_mib = req.value("dit_host_weight_cache_mib", 14336);
         if (dit && dit_path == want_dit && lora_path == want_lora && lora_strength == want_strength) {
+            if (cache_mib != active_cache_mib || reserve_mib != active_reserve_mib) {
+                dit->set_allow_int8_weight_promotion(false);
+                dit->set_weight_cache_budget(size_t(cache_mib) * 1024 * 1024);
+                dit->set_weight_cache_reserve(size_t(reserve_mib) * 1024 * 1024);
+                if (host_cache_mib > 0) dit->set_host_weight_cache_budget(size_t(host_cache_mib) * 1024 * 1024);
+                active_cache_mib = cache_mib;
+                active_reserve_mib = reserve_mib;
+                int dev = 0; cudaMemPool_t pool = nullptr;
+                if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess)
+                    cudaMemPoolTrimTo(pool, 0);
+            }
+            dit->set_mlp_chunk_rows(req.value("mlp_chunk_rows", 0));
             return;
         }
         dit.reset();
@@ -546,11 +569,12 @@ struct PersistentEngine {
         clear_h3_dwd_cache();
         dit = std::make_unique<H3Transformer>(want_dit);
         if (!want_lora.empty()) dit->load_lora(want_lora, want_strength);
-        const int cache_mib = req.value("dit_weight_cache_mib", 20480);
-        const int reserve_mib = req.value("dit_weight_cache_reserve_mib", 1024);
         dit->set_weight_cache_budget(size_t(cache_mib) * 1024 * 1024);
         dit->set_weight_cache_reserve(size_t(reserve_mib) * 1024 * 1024);
+        if (host_cache_mib > 0) dit->set_host_weight_cache_budget(size_t(host_cache_mib) * 1024 * 1024);
         dit->set_mlp_chunk_rows(req.value("mlp_chunk_rows", 0));
+        active_cache_mib = cache_mib;
+        active_reserve_mib = reserve_mib;
         dit_path = want_dit;
         lora_path = want_lora;
         lora_strength = want_strength;
@@ -733,6 +757,7 @@ struct PersistentEngine {
             }
         }
         const double text_encode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - text_t0).count();
+        const double vram_after_cond_mib = h3_vram_used_mib();
 
         // 3. Prefill GLOBAL + REFERENCE + MOTION PROMPT into Causal KV-Cache (once per session!)
         const auto prefill_t0 = std::chrono::steady_clock::now();
@@ -802,6 +827,8 @@ struct PersistentEngine {
         }
         cudaDeviceSynchronize();
         const double prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - prefill_t0).count();
+        const double vram_after_prefill_mib = h3_vram_used_mib();
+        double vram_chunk_peak_mib = vram_after_prefill_mib;
 
         // 4. Streaming 17-frame causal chunk generation loop
         const float pi_max_t = req.value("pi_max_raw_t", 1.0f);
@@ -1121,6 +1148,7 @@ struct PersistentEngine {
                 }
             }
             const double c_tot = std::chrono::duration<double>(std::chrono::steady_clock::now() - c_t0).count();
+            vram_chunk_peak_mib = std::max(vram_chunk_peak_mib, h3_vram_used_mib());
             const double fps = sp.video_frames / std::max(c_tot, 1e-6);
             log_out << "chunk " << (c + 1) << "/" << num_chunks
                     << " (" << sp.video_frames << "f): denoise=" << denoise_s
@@ -1197,6 +1225,12 @@ struct PersistentEngine {
             {"dit_resident_gib", double(dit->weight_cache_bytes()) / (1024.0 * 1024.0 * 1024.0)},
             {"dit_cache_hits", dit->weight_cache_hits()},
             {"dit_cache_uploads", dit->weight_cache_uploads()},
+            {"vram_mib", {
+                {"after_cond", vram_after_cond_mib},
+                {"after_prefill", vram_after_prefill_mib},
+                {"chunk_peak", vram_chunk_peak_mib},
+                {"peak", std::max({vram_after_cond_mib, vram_after_prefill_mib, vram_chunk_peak_mib})}
+            }},
             {"chunk_reports", chunk_reports}
         };
         std::ofstream(out_dir + "/streaming_metrics.json") << report.dump(2) << '\n';
@@ -1235,15 +1269,20 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 if (cmd == "run_request") {
-                    nlohmann::json req;
-                    if (msg.contains("request_path")) {
-                        std::ifstream in(msg.at("request_path").get<std::string>());
-                        in >> req;
-                    } else {
-                        req = msg.at("request");
+                    try {
+                        nlohmann::json req;
+                        if (msg.contains("request_path")) {
+                            std::ifstream in(msg.at("request_path").get<std::string>());
+                            in >> req;
+                        } else {
+                            req = msg.at("request");
+                        }
+                        auto res = engine.run_streaming(req);
+                        std::cout << res.dump() << '\n' << std::flush;
+                    } catch (const std::exception& err) {
+                        std::cout << nlohmann::json({{"event", "error"}, {"status", "failed"}, {"error", err.what()}}).dump()
+                                  << '\n' << std::flush;
                     }
-                    auto res = engine.run_streaming(req);
-                    std::cout << res.dump() << '\n' << std::flush;
                 }
             }
             return 0;
