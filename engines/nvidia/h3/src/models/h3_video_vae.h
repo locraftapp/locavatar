@@ -38,6 +38,10 @@ public:
     // 5 frames, and returns denormalized [emitted,16H,16W,3] in [0,1] (17 frames for
     // intermediate windows, up to 22 frames when is_last=true). Bit-exact with decode().
     Tensor decode_streaming_window(const Tensor& window_7, Tensor& overlap, bool is_last, int max_frames);
+    // GPU-accelerated streaming decode returning CPU UINT8 RGB24 [emitted,16H,16W,3].
+    // For single-tile resolutions (H,W <= decode_tile_size), keeps overlap blending,
+    // ImageNet denorm, and FP32->UINT8 packing on GPU to avoid 50MB FP32 D2H copies.
+    Tensor decode_streaming_window_rgb24(const Tensor& window_7, Tensor& overlap, bool is_last, int max_frames);
     bool is_fast_decoder() const { return fast_decoder_; }
     // RGB CPU float [H,W,3] in [0,1] -> posterior mean [1,H/16,W/16,24].
     Tensor encode_image(const Tensor& rgb, bool sample_posterior = false);

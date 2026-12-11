@@ -77,6 +77,7 @@ add_library(h3_core STATIC
     src/cuda/normalization.cu
     src/cuda/linear.cu
     src/cuda/h3_kernels.cu
+    src/cuda/h3_nvfp4_gemm.cu
     src/cuda/h3_lora_merge.cu
     src/cuda/flash_attention.cu
     src/cuda/h3_conv.cu
@@ -90,6 +91,10 @@ set_source_files_properties(
     src/cuda/h3_lora_merge.cu
     src/cuda/h3_kernels.cu
     PROPERTIES COMPILE_OPTIONS "--fmad=false"
+)
+set_source_files_properties(
+    src/cuda/h3_nvfp4_gemm.cu
+    PROPERTIES COMPILE_OPTIONS "--ptxas-options=-v"
 )
 set_source_files_properties(
     src/cuda/flash_attention.cu

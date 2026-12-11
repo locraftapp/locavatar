@@ -15,4 +15,6 @@ Tensor flash_attention_rect_bf16_output(const Tensor& q, const Tensor& k, const 
 // Comfy-Kitchen/SageAttention INT8 QK/V path. Inputs and output contract are
 // BF16 head-major tensors; quantization is internal and therefore opt-in.
 Tensor sage_attention_heads_bf16(const Tensor& q, const Tensor& k, const Tensor& v);
+// Rectangular SageAttention INT8 for causal KV-cache streaming (returns reusable BF16 [nq, heads*dim]).
+Tensor sage_attention_rect_bf16_output(const Tensor& q, const Tensor& k, const Tensor& v);
 }

@@ -54,5 +54,14 @@ Tensor h3_attend_with_kvcache(const Tensor& q_rot,
                               const std::vector<const Tensor*>& v_segments,
                               const Tensor& key_positions,
                               const Tensor& inv_freq);
+// Fast streaming KV-cache attention returning reusable BF16 [nq, 7168].
+// Uses rectangular SageAttention INT8 when attention_backend()=="sage-int8" and skips RoPE
+// on any segment marked `k_is_roped[i] != 0`.
+Tensor h3_attend_with_kvcache_bf16(const Tensor& q_rot,
+                                   const std::vector<const Tensor*>& k_segments,
+                                   const std::vector<const Tensor*>& v_segments,
+                                   const Tensor& key_positions,
+                                   const Tensor& inv_freq,
+                                   const std::vector<uint8_t>* k_is_roped = nullptr);
 void clear_h3_kv_workspace();
 }

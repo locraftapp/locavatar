@@ -122,8 +122,9 @@ public:
     // Native 17-frame causal streaming KV-cache (SenseNova-Realita protocol).
     struct KVCache {
         struct Entry {
-            Tensor key;   // CUDA BF16 [56, L, 128] (pre-RoPE, post-RMSNorm)
-            Tensor value; // CUDA BF16 [56, L, 128]
+            Tensor key;   // CUDA FP8 [56, L, 128] (pre-RoPE or post-RoPE per `roped`)
+            Tensor value; // CUDA FP8 [56, L, 128]
+            bool roped = false;
         };
         std::array<std::unordered_map<std::string, Entry>, 50> blocks;
         void clear() { for (auto& b : blocks) b.clear(); }
@@ -153,7 +154,10 @@ public:
                                 const Tensor& chunk_positions, const Tensor& prefix_positions,
                                 KVCache& cache, const std::string& entry_key,
                                 const std::vector<std::string>& prefix_keys,
-                                bool persist, bool clean_only = false);
+                                bool persist, bool clean_only = false, bool persist_roped = false);
+    // Reserve-guarded opportunistic in-place NVFP4 -> resident INT8 weight promotion.
+    void set_allow_int8_weight_promotion(bool enabled) { allow_int8_promotion_ = enabled; }
+    size_t int8_promoted_weights() const { return int8_weight_cache_.size(); }
 private:
     friend struct H3ReplayAccess; // Diagnostic executable; no production math change.
     SafetensorsLoader weights_;
@@ -221,7 +225,32 @@ private:
                                   const Tensor& modulation_indices, const Tensor& query_positions,
                                   const Tensor& key_positions, KVCache& cache,
                                   const std::string& entry_key,
-                                  const std::vector<std::string>& prefix_keys, bool persist);
+                                  const std::vector<std::string>& prefix_keys, bool persist,
+                                  bool persist_roped = false, bool skip_post_kv = false,
+                                  const Tensor* prepared_mods = nullptr);
+    struct Nvfp4RowScales {
+        Tensor inv_row_max;
+        Tensor w_row_scale;
+    };
+    std::unordered_map<std::string, Nvfp4RowScales> nvfp4_row_scales_;
+    const Nvfp4RowScales& get_nvfp4_row_scales(const std::string& prefix,
+                                               const Tensor& block_scales, float scale2);
+    bool allow_int8_promotion_ = false;
+    std::unordered_map<std::string, Tensor> int8_weight_cache_;
+    const Tensor* maybe_get_cached_int8_weight(const std::string& prefix, const Tensor& packed_w,
+                                               const Tensor& block_scales, const Tensor& inv_row_max);
+    struct KvAdalnEntry {
+        std::vector<float> timesteps;
+        std::array<Tensor, 50> block_mods;
+        Tensor final_mods;
+    };
+    std::vector<KvAdalnEntry> kv_adaln_cache_;
+    const KvAdalnEntry& get_or_build_kv_adaln(const std::vector<float>& timesteps);
+    Tensor cached_adaln_table_;
+    // Reusable scratch for zero-allocation fused KV streaming blocks
+    Tensor kv_x_i8_buf_, kv_x_scale_buf_, kv_q_rot_buf_, kv_k_tmp_buf_, kv_v_tmp_buf_;
+    int64_t kv_x_i8_elems_ = 0, kv_x_scale_elems_ = 0;
+    int kv_qkv_tokens_ = 0;
     struct AdalnCacheEntry {
         std::vector<std::vector<float>> timestep_rows;
         std::vector<Tensor> block_mods;

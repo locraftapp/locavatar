@@ -1,6 +1,7 @@
 #include "h3_transformer.h"
 #include "core/ops.h"
 #include "cuda/h3_kernels.h"
+#include "cuda/h3_nvfp4_gemm.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -156,6 +157,8 @@ void H3Transformer::clear_weight_cache() {
     host_weights_.clear();
     host_cache_bytes_ = 0;
     scalar_metadata_.clear();
+    nvfp4_row_scales_.clear();
+    int8_weight_cache_.clear();
     merged_qkv_host_.clear();
     merged_qkv_host_bytes_ = 0;
 }
@@ -314,6 +317,7 @@ void H3Transformer::launch_block_prefetch(int index) {
 
 void H3Transformer::clear_adaln_cache() {
     adaln_cache_.clear();
+    kv_adaln_cache_.clear();
 }
 
 Tensor H3Transformer::device_weight(SafetensorsLoader& source, const std::string& name,
@@ -533,7 +537,15 @@ Tensor H3Transformer::project(const Tensor& input, const std::string& prefix, fl
             scalar_metadata_.emplace(s2_key, scale2);
         }
         auto block_scales = device_weight(weights_, prefix + ".weight_scale", "base:" + prefix + ".weight_scale", false);
-        output = cuda::convrot_linear_nvfp4(input, weight, block_scales, scale2, bias);
+        if (std::string(cuda::nvfp4_execution_backend()) == "sm89_nvfp4_int8_tc" &&
+            std::string(cuda::linear_math_mode()) == "nvfp4" &&
+            input.size(0) >= 16 && input.size(1) <= 16384 && (input.size(1) % 256 == 0) && (weight.size(0) % 16 == 0)) {
+            const auto& rs = get_nvfp4_row_scales(prefix, block_scales, scale2);
+            output = cuda::h3_convrot_linear_nvfp4_int8_tc(input, weight, block_scales, scale2, bias,
+                                                           &rs.inv_row_max, &rs.w_row_scale);
+        } else {
+            output = cuda::convrot_linear_nvfp4(input, weight, block_scales, scale2, bias);
+        }
     } else if (weight.dtype() == DataType::INT8) {
         if (!validated_convrot_.contains(prefix)) {
             if (!weights_.has_tensor(prefix + ".weight_scale") || !weights_.has_tensor(prefix + ".comfy_quant") ||
@@ -950,7 +962,9 @@ void H3Transformer::set_mlp_chunk_rows(int rows) {
 }
 
 Tensor H3Transformer::time_features(const std::vector<float>& timesteps) {
-    auto table = weights_.get_tensor_as_float("adaln_t_table");
+    if (!cached_adaln_table_.data())
+        cached_adaln_table_ = weights_.get_tensor_as_float("adaln_t_table");
+    const Tensor& table = cached_adaln_table_;
     Tensor features({static_cast<int64_t>(timesteps.size()), 8}, DataType::FP32, Backend::CPU);
     const auto* src = static_cast<const float*>(table.data());
     auto* dst = static_cast<float*>(features.data());
@@ -1369,6 +1383,7 @@ void H3Transformer::KVCache::keep_audio_slice(const std::string& src_key, const 
         if (video_rows < 0 || video_rows + audio_rows > total_len)
             throw std::invalid_argument("Invalid audio slice bounds in KV cache");
         Entry dst;
+        dst.roped = src.roped;
         const size_t elem_bytes = (src.key.dtype() == DataType::FP8_E4M3) ? 1 : 2;
         dst.key = Tensor({56, audio_rows, 128}, src.key.dtype(), Backend::CUDA);
         dst.value = Tensor({56, audio_rows, 128}, src.value.dtype(), Backend::CUDA);
@@ -1398,48 +1413,275 @@ Tensor H3Transformer::embed_audio_patches(const Tensor& latents) {
     return project(latents.reshape({latents.size(1) * 2, 32}), "audio_patch_proj");
 }
 
+const H3Transformer::Nvfp4RowScales& H3Transformer::get_nvfp4_row_scales(
+    const std::string& prefix, const Tensor& block_scales, float scale2) {
+    auto it = nvfp4_row_scales_.find(prefix);
+    if (it != nvfp4_row_scales_.end()) return it->second;
+    Nvfp4RowScales rs;
+    cuda::h3_nvfp4_prepare_row_scales(block_scales, scale2, rs.inv_row_max, rs.w_row_scale);
+    return nvfp4_row_scales_.emplace(prefix, std::move(rs)).first->second;
+}
+
+const Tensor* H3Transformer::maybe_get_cached_int8_weight(
+    const std::string& prefix, const Tensor& packed_w,
+    const Tensor& block_scales, const Tensor& inv_row_max) {
+    static const bool disabled = []() {
+        const char* e = std::getenv("H3_INT8_WEIGHT_CACHE");
+        return e && e[0] == '0';
+    }();
+    if (disabled) return nullptr;
+    auto it = int8_weight_cache_.find(prefix);
+    if (it != int8_weight_cache_.end()) return &it->second;
+    if (!allow_int8_promotion_) return nullptr;
+    // Skip out_proj (38 MB fits in L2 cache and unpacks in 1.1ms total);
+    // prioritize large fc1 / qkv_proj / fc2 matrices that spill out of L2.
+    const int64_t n = packed_w.size(0);
+    const int64_t k = packed_w.size(1) * 2;
+    const size_t bytes = size_t(n) * size_t(k);
+    if (bytes < (64ULL << 20)) return nullptr;
+    // Respect the caller's reserve (at least 2.25 GiB for 8-chunk KV + FAST8 VAE tile=32,
+    // or larger e.g. 5.5 GiB in Web Demo so MOSS-TTS ONNXRuntime loads cleanly after idle warmup).
+    size_t free_bytes = 0, total_bytes = 0;
+    const size_t min_free = std::max(cache_reserve_bytes_, size_t(2304) << 20);
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess || free_bytes < bytes + min_free)
+        return nullptr;
+    Tensor w_i8({n, k}, DataType::INT8, Backend::CUDA);
+    cuda::h3_nvfp4_unpack_to_int8(packed_w, block_scales, inv_row_max, w_i8);
+    auto& stored = int8_weight_cache_.emplace(prefix, std::move(w_i8)).first->second;
+    // In-place replacement: release the superseded NVFP4 weight + scales from device_weights_
+    // so net VRAM growth is only ~0.44 B/param instead of 1.0 B/param!
+    const std::string w_key = "base:" + prefix + ".weight";
+    const std::string s_key = "base:" + prefix + ".weight_scale";
+    for (const auto& k_evict : {w_key, s_key}) {
+        auto dit = device_weights_.find(k_evict);
+        if (dit != device_weights_.end()) {
+            const size_t sz = dit->second.size_bytes();
+            cache_bytes_ = (cache_bytes_ >= sz) ? (cache_bytes_ - sz) : 0;
+            device_weights_.erase(dit);
+        }
+    }
+    return &stored;
+}
+
+const H3Transformer::KvAdalnEntry& H3Transformer::get_or_build_kv_adaln(const std::vector<float>& timesteps) {
+    for (const auto& entry : kv_adaln_cache_) {
+        if (entry.timesteps == timesteps) return entry;
+    }
+    auto features = time_features(timesteps);
+    KvAdalnEntry entry;
+    entry.timesteps = timesteps;
+    for (int i = 0; i < 50; ++i) {
+        entry.block_mods[i] = project(features, "blocks." + std::to_string(i) + ".adaln_proj.linear");
+    }
+    entry.final_mods = project(features, "final_layer.adaln_proj.linear");
+    kv_adaln_cache_.push_back(std::move(entry));
+    return kv_adaln_cache_.back();
+}
+
 Tensor H3Transformer::block_kv_with_features(const Tensor& hidden, int index, const Tensor& features,
                                              const Tensor& indices, const Tensor& query_positions,
                                              const Tensor& key_positions, KVCache& cache,
                                              const std::string& entry_key,
-                                             const std::vector<std::string>& prefix_keys, bool persist) {
+                                             const std::vector<std::string>& prefix_keys, bool persist,
+                                             bool persist_roped, bool skip_post_kv,
+                                             const Tensor* prepared_mods) {
     finish_prefetch(prefault_ready_only_);
     launch_block_prefetch(index);
     const std::string prefix = "blocks." + std::to_string(index);
-    auto mods = project(features, prefix + ".adaln_proj.linear");
+    auto mods = prepared_mods ? *prepared_mods : project(features, prefix + ".adaln_proj.linear");
     auto norm1_weight = device_weight(weights_, prefix + ".norm1.weight",
                                       "base:" + prefix + ".norm1.weight", true);
-    auto mod1 = cuda::h3_rms_modulate(hidden, norm1_weight, mods, indices, 0);
-    auto qkv = project(mod1, prefix + ".attn.qkv_proj");
-    mod1 = Tensor();
     auto qn = device_weight(weights_, prefix + ".attn.q_norm.weight",
                             "base:" + prefix + ".attn.q_norm.weight", true);
     auto kn = device_weight(weights_, prefix + ".attn.k_norm.weight",
                             "base:" + prefix + ".attn.k_norm.weight", true);
     auto inv = device_weight(weights_, "rope.inv_freq", "base:rope.inv_freq", true);
 
+    const int lq = static_cast<int>(hidden.size(0));
+    const bool use_fused_nvfp4_i8 =
+        loras_.empty() && lq >= 16 &&
+        std::string(cuda::linear_math_mode()) == "nvfp4" &&
+        std::string(cuda::nvfp4_execution_backend()) == "sm89_nvfp4_int8_tc" &&
+        weights_.tensor_dtype(prefix + ".attn.qkv_proj.weight") == DataType::UINT8;
+
+    auto& block_cache = cache.blocks[index];
+
+    if (use_fused_nvfp4_i8) {
+        const int m_pad = (lq + 15) & ~15;
+        const int64_t need_x = int64_t(m_pad) * 14336;
+        if (kv_x_i8_elems_ < need_x) {
+            kv_x_i8_buf_ = Tensor({need_x}, DataType::INT8, Backend::CUDA);
+            kv_x_i8_elems_ = need_x;
+        }
+        if (kv_x_scale_elems_ < lq) {
+            kv_x_scale_buf_ = Tensor({lq}, DataType::FP32, Backend::CUDA);
+            kv_x_scale_elems_ = lq;
+        }
+        if (kv_qkv_tokens_ < lq) {
+            kv_q_rot_buf_ = Tensor({56, lq, 128}, DataType::BF16, Backend::CUDA);
+            kv_k_tmp_buf_ = Tensor({56, lq, 128}, DataType::FP8_E4M3, Backend::CUDA);
+            kv_v_tmp_buf_ = Tensor({56, lq, 128}, DataType::FP8_E4M3, Backend::CUDA);
+            kv_qkv_tokens_ = lq;
+        }
+        auto get_nvfp4_proj = [&](const std::string& pfx, Tensor& w_out, Tensor& bs_out, Tensor& bias_out,
+                                  const Nvfp4RowScales*& rs_out, const Tensor*& cached_i8_out) {
+            if (weights_.has_tensor(pfx + ".bias"))
+                bias_out = device_weight(weights_, pfx + ".bias", "base:" + pfx + ".bias", true);
+            else
+                bias_out = Tensor();
+            auto i8_it = int8_weight_cache_.find(pfx);
+            if (i8_it != int8_weight_cache_.end()) {
+                cached_i8_out = &i8_it->second;
+                rs_out = &nvfp4_row_scales_.at(pfx);
+                w_out = Tensor();
+                bs_out = Tensor();
+                return;
+            }
+            w_out = device_weight(weights_, pfx + ".weight", "base:" + pfx + ".weight");
+            bs_out = device_weight(weights_, pfx + ".weight_scale", "base:" + pfx + ".weight_scale", false);
+            const std::string s2_key = "base:" + pfx + ".weight_scale_2";
+            float s2 = 1.0f;
+            auto sit = scalar_metadata_.find(s2_key);
+            if (sit != scalar_metadata_.end()) {
+                s2 = sit->second;
+            } else {
+                auto t = weights_.get_tensor(pfx + ".weight_scale_2");
+                s2 = static_cast<const float*>(t.data())[0];
+                scalar_metadata_.emplace(s2_key, s2);
+            }
+            rs_out = &get_nvfp4_row_scales(pfx, bs_out, s2);
+            cached_i8_out = maybe_get_cached_int8_weight(pfx, w_out, bs_out, rs_out->inv_row_max);
+            if (cached_i8_out) {
+                w_out = Tensor();
+                bs_out = Tensor();
+            }
+        };
+
+        Tensor xs_view = kv_x_scale_buf_.slice_first_dim(0, lq);
+        Tensor x5376 = kv_x_i8_buf_.slice_first_dim(0, int64_t(m_pad) * 5376).reshape({m_pad, 5376});
+
+        // 1. Fused RMSNorm1 + AdaLN + ConvRot-256 + Per-Row INT8 -> QKV INT8 TC -> Fused QKV Prepare
+        cuda::h3_rms_modulate_convrot_s8_rowwise(hidden, norm1_weight, mods, indices, 0, x5376, xs_view);
+        Tensor w_qkv, bs_qkv, b_qkv;
+        const Nvfp4RowScales* rs_qkv = nullptr;
+        const Tensor* cw_qkv = nullptr;
+        get_nvfp4_proj(prefix + ".attn.qkv_proj", w_qkv, bs_qkv, b_qkv, rs_qkv, cw_qkv);
+        const int32_t* qkv_i32 = cuda::h3_nvfp4_gemm_int8_raw(x5376, lq, w_qkv, bs_qkv, rs_qkv->inv_row_max, cw_qkv);
+
+        const int64_t qkv_elems = int64_t(56) * lq * 128;
+        Tensor q_rot = kv_q_rot_buf_.reshape({int64_t(56) * kv_qkv_tokens_ * 128})
+                           .slice_first_dim(0, qkv_elems).reshape({56, lq, 128});
+        Tensor k_cur = persist ? Tensor({56, lq, 128}, DataType::FP8_E4M3, Backend::CUDA)
+                               : kv_k_tmp_buf_.reshape({int64_t(56) * kv_qkv_tokens_ * 128})
+                                     .slice_first_dim(0, qkv_elems).reshape({56, lq, 128});
+        Tensor v_cur = persist ? Tensor({56, lq, 128}, DataType::FP8_E4M3, Backend::CUDA)
+                               : kv_v_tmp_buf_.reshape({int64_t(56) * kv_qkv_tokens_ * 128})
+                                     .slice_first_dim(0, qkv_elems).reshape({56, lq, 128});
+        const bool k_cur_roped = !persist || persist_roped;
+        cuda::h3_dequant_i32_prepare_qkv_kvcache(
+            qkv_i32, xs_view, rs_qkv->w_row_scale, b_qkv, qn, kn, inv, query_positions,
+            q_rot, k_cur, v_cur, lq, k_cur_roped);
+
+        if (persist && skip_post_kv) {
+            block_cache[entry_key] = KVCache::Entry{std::move(k_cur), std::move(v_cur), k_cur_roped};
+            return hidden;
+        }
+
+        // 2. Rectangular SageAttention INT8 (or FlashAttn BF16) with zero-RoPE static prefix reuse
+        std::vector<const Tensor*> k_segs, v_segs;
+        std::vector<uint8_t> k_roped;
+        k_segs.reserve(prefix_keys.size() + 1);
+        v_segs.reserve(prefix_keys.size() + 1);
+        k_roped.reserve(prefix_keys.size() + 1);
+        for (const auto& pk : prefix_keys) {
+            auto it = block_cache.find(pk);
+            if (it == block_cache.end())
+                throw std::runtime_error("Missing KV cache prefix entry: " + pk);
+            k_segs.push_back(&it->second.key);
+            v_segs.push_back(&it->second.value);
+            k_roped.push_back(it->second.roped ? 1 : 0);
+        }
+        k_segs.push_back(&k_cur);
+        v_segs.push_back(&v_cur);
+        k_roped.push_back(k_cur_roped ? 1 : 0);
+
+        Tensor attended_bf16 = cuda::h3_attend_with_kvcache_bf16(
+            q_rot, k_segs, v_segs, key_positions, inv, &k_roped);
+        if (persist) {
+            block_cache[entry_key] = KVCache::Entry{std::move(k_cur), std::move(v_cur), k_cur_roped};
+        }
+
+        // 3. Fused ConvRot+INT8 (from BF16 attended) -> OutProj INT8 TC -> Fused Gated Residual 1
+        Tensor x7168 = kv_x_i8_buf_.slice_first_dim(0, int64_t(m_pad) * 7168).reshape({m_pad, 7168});
+        cuda::h3_convrot_quantize_s8_rowwise(attended_bf16, x7168, xs_view);
+        Tensor w_out, bs_out, b_out;
+        const Nvfp4RowScales* rs_out = nullptr;
+        const Tensor* cw_out = nullptr;
+        get_nvfp4_proj(prefix + ".attn.out_proj", w_out, bs_out, b_out, rs_out, cw_out);
+        const int32_t* out_i32 = cuda::h3_nvfp4_gemm_int8_raw(x7168, lq, w_out, bs_out, rs_out->inv_row_max, cw_out);
+        auto residual = hidden;
+        cuda::h3_dequant_i32_gated_residual_inplace(
+            out_i32, xs_view, rs_out->w_row_scale, b_out, residual, mods, indices, 2);
+
+        // 4. Fused RMSNorm2 + AdaLN + ConvRot+INT8 -> FC1 INT8 TC -> Fused SwiGLU+ConvRot+INT8
+        //    -> FC2 INT8 TC -> Fused Gated Residual 2
+        auto norm2_weight = device_weight(weights_, prefix + ".norm2.weight",
+                                          "base:" + prefix + ".norm2.weight", true);
+        cuda::h3_rms_modulate_convrot_s8_rowwise(residual, norm2_weight, mods, indices, 3, x5376, xs_view);
+        Tensor w_fc1, bs_fc1, b_fc1;
+        const Nvfp4RowScales* rs_fc1 = nullptr;
+        const Tensor* cw_fc1 = nullptr;
+        get_nvfp4_proj(prefix + ".mlp.fc1", w_fc1, bs_fc1, b_fc1, rs_fc1, cw_fc1);
+        const int32_t* fc1_i32 = cuda::h3_nvfp4_gemm_int8_raw(x5376, lq, w_fc1, bs_fc1, rs_fc1->inv_row_max, cw_fc1);
+
+        Tensor x14336 = kv_x_i8_buf_.slice_first_dim(0, int64_t(m_pad) * 14336).reshape({m_pad, 14336});
+        cuda::h3_dequant_i32_swiglu_convrot_s8_rowwise(
+            fc1_i32, xs_view, rs_fc1->w_row_scale, b_fc1, lq, 14336, x14336, xs_view);
+
+        Tensor w_fc2, bs_fc2, b_fc2;
+        const Nvfp4RowScales* rs_fc2 = nullptr;
+        const Tensor* cw_fc2 = nullptr;
+        get_nvfp4_proj(prefix + ".mlp.fc2", w_fc2, bs_fc2, b_fc2, rs_fc2, cw_fc2);
+        const int32_t* fc2_i32 = cuda::h3_nvfp4_gemm_int8_raw(x14336, lq, w_fc2, bs_fc2, rs_fc2->inv_row_max, cw_fc2);
+        cuda::h3_dequant_i32_gated_residual_inplace(
+            fc2_i32, xs_view, rs_fc2->w_row_scale, b_fc2, residual, mods, indices, 5);
+        return residual;
+    }
+
+    // Generic path (LoRA / non-NVFP4 / Blackwell sm_120 native NVFP4 / tiny m < 16)
+    auto mod1 = cuda::h3_rms_modulate(hidden, norm1_weight, mods, indices, 0);
+    auto qkv = project(mod1, prefix + ".attn.qkv_proj");
+    mod1 = Tensor();
+
     Tensor q_rot, k_cur, v_cur;
     cuda::h3_prepare_qkv_kvcache(qkv, qn, kn, inv, query_positions, q_rot, k_cur, v_cur);
     qkv = Tensor();
+    if (persist && skip_post_kv) {
+        block_cache[entry_key] = KVCache::Entry{std::move(k_cur), std::move(v_cur), false};
+        return hidden;
+    }
 
     std::vector<const Tensor*> k_segs, v_segs;
+    std::vector<uint8_t> k_roped;
     k_segs.reserve(prefix_keys.size() + 1);
     v_segs.reserve(prefix_keys.size() + 1);
-    auto& block_cache = cache.blocks[index];
+    k_roped.reserve(prefix_keys.size() + 1);
     for (const auto& pk : prefix_keys) {
         auto it = block_cache.find(pk);
         if (it == block_cache.end())
             throw std::runtime_error("Missing KV cache prefix entry: " + pk);
         k_segs.push_back(&it->second.key);
         v_segs.push_back(&it->second.value);
+        k_roped.push_back(it->second.roped ? 1 : 0);
     }
     k_segs.push_back(&k_cur);
     v_segs.push_back(&v_cur);
+    k_roped.push_back(0);
 
     auto attended = cuda::h3_attend_with_kvcache(q_rot, k_segs, v_segs, key_positions, inv);
     q_rot = Tensor();
     if (persist) {
-        block_cache[entry_key] = KVCache::Entry{std::move(k_cur), std::move(v_cur)};
+        block_cache[entry_key] = KVCache::Entry{std::move(k_cur), std::move(v_cur), false};
     } else {
         k_cur = Tensor();
         v_cur = Tensor();
@@ -1475,13 +1717,16 @@ void H3Transformer::prefill_kv(const Tensor& hidden_in, const std::vector<float>
     }
     check_copy(static_cast<float*>(k_pos.data()) + lp * 3, q_pos.data(), q_pos.size_bytes());
 
-    auto features = time_features(timesteps);
+    const auto& adaln = get_or_build_kv_adaln(timesteps);
+    Tensor empty_features;
     auto indices = index_tensor(mod_rows);
     Tensor hidden({lq, 5376}, DataType::FP32, Backend::CUDA);
     check_copy(hidden.data(), hidden_in.data(), hidden_in.size_bytes());
     for (int index = 0; index < 50; ++index) {
-        hidden = block_kv_with_features(hidden, index, features, indices, q_pos, k_pos,
-                                        cache, entry_key, prefix_keys, persist);
+        hidden = block_kv_with_features(hidden, index, empty_features, indices, q_pos, k_pos,
+                                        cache, entry_key, prefix_keys, persist,
+                                        /*persist_roped=*/true, /*skip_post_kv=*/(persist && index == 49),
+                                        &adaln.block_mods[index]);
     }
 }
 
@@ -1491,7 +1736,7 @@ H3Transformer::Prediction H3Transformer::forward_chunk_kv(
     const Tensor& chunk_positions, const Tensor& prefix_positions,
     KVCache& cache, const std::string& entry_key,
     const std::vector<std::string>& prefix_keys,
-    bool persist, bool clean_only) {
+    bool persist, bool clean_only, bool persist_roped) {
     const int frames = chunk_video.size(0), height = chunk_video.size(1), width = chunk_video.size(2);
     const int nv = frames * (height / 2) * (width / 2);
     const int na = chunk_audio.size(1) * 2;
@@ -1520,11 +1765,15 @@ H3Transformer::Prediction H3Transformer::forward_chunk_kv(
     }
     check_copy(static_cast<float*>(k_pos.data()) + lp * 3, q_pos.data(), q_pos.size_bytes());
 
-    auto features = time_features(timesteps);
+    const auto& adaln = get_or_build_kv_adaln(timesteps);
+    Tensor empty_features;
     auto indices = index_tensor(mod_rows);
+    const bool use_persist_roped = persist_roped || (entry_key == "chunk_0");
     for (int index = 0; index < 50; ++index) {
-        hidden = block_kv_with_features(hidden, index, features, indices, q_pos, k_pos,
-                                        cache, entry_key, prefix_keys, persist);
+        hidden = block_kv_with_features(hidden, index, empty_features, indices, q_pos, k_pos,
+                                        cache, entry_key, prefix_keys, persist,
+                                        use_persist_roped, /*skip_post_kv=*/(clean_only && persist && index == 49),
+                                        &adaln.block_mods[index]);
     }
 
     Prediction out;
@@ -1536,7 +1785,7 @@ H3Transformer::Prediction H3Transformer::forward_chunk_kv(
         dwd_time_ = time_features({video_t}).to_cpu();
     }
 
-    auto final_mods = project(features, "final_layer.adaln_proj.linear");
+    const Tensor& final_mods = adaln.final_mods;
     std::vector<int> video_final_rows(nv, 0), audio_final_rows(na, 1);
     auto video_hidden = normalized(copy_rows(hidden, 0, nv), "final_layer.norm");
     auto audio_hidden = normalized(copy_rows(hidden, nv, na), "final_layer.norm");

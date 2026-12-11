@@ -194,6 +194,41 @@ static int flash_split_count(int heads, int queries, int keys) {
  return 1;
 }
 
+struct RectScratch {
+ Tensor ob, lse, out_fp32, out_bf16;
+ Tensor q8, k8, v8, qscale, kscale, vscale, anchors;
+ int h = 0, nq = 0, nk = 0, d = 0, padded_nk = 0;
+ void ensure_flash(int heads, int qlen, int dim) {
+  if (h == heads && nq == qlen && d == dim && ob.data()) return;
+  h = heads; nq = qlen; d = dim;
+  ob = Tensor({heads, qlen, dim}, DataType::BF16, Backend::CUDA);
+  lse = Tensor({heads, qlen}, DataType::FP32, Backend::CUDA);
+  out_fp32 = Tensor();
+  out_bf16 = Tensor();
+ }
+ void ensure_sage(int heads, int qlen, int klen, int dim) {
+  ensure_flash(heads, qlen, dim);
+  const int padded = ((klen + 127) / 128) * 128;
+  const int qblocks = (qlen + 127) / 128;
+  const int kblocks = (klen + 127) / 128;
+  if (!q8.data() || q8.size(0) != heads || q8.size(1) != qlen || q8.size(2) != dim) {
+   q8 = Tensor({heads, qlen, dim}, DataType::INT8, Backend::CUDA);
+   qscale = Tensor({1, heads, qblocks * 32}, DataType::FP32, Backend::CUDA);
+  }
+  if (!k8.data() || nk != klen || padded_nk != padded || k8.size(0) != heads || k8.size(2) != dim) {
+   nk = klen; padded_nk = padded;
+   k8 = Tensor({heads, klen, dim}, DataType::INT8, Backend::CUDA);
+   v8 = Tensor({int64_t(heads) * dim, padded}, DataType::INT8, Backend::CUDA);
+   kscale = Tensor({1, heads, kblocks * 4}, DataType::FP32, Backend::CUDA);
+   vscale = Tensor({int64_t(heads) * dim}, DataType::FP32, Backend::CUDA);
+   anchors = Tensor({static_cast<int64_t>(heads * sizeof(int))}, DataType::UINT8, Backend::CUDA);
+  }
+  if (!out_bf16.data() || out_bf16.size(0) != qlen || out_bf16.size(1) != int64_t(heads) * dim)
+   out_bf16 = Tensor({qlen, int64_t(heads) * dim}, DataType::BF16, Backend::CUDA);
+ }
+};
+thread_local RectScratch rect_scratch;
+
 static Tensor rectangular_attention(const Tensor& q, const Tensor& k, const Tensor& v, DataType output_dtype,
                                     bool split_kv = false) {
  if(q.backend()!=Backend::CUDA || k.backend()!=Backend::CUDA || v.backend()!=Backend::CUDA ||
@@ -203,7 +238,9 @@ static Tensor rectangular_attention(const Tensor& q, const Tensor& k, const Tens
     !q.is_contiguous() || !k.is_contiguous() || !v.is_contiguous())
   throw std::invalid_argument("Invalid rectangular BF16 QKV");
  const int h=q.size(0),nq=q.size(1),nk=k.size(1),d=q.size(2);
- Tensor ob(q.shape(),DataType::BF16,Backend::CUDA),lse({h,nq},DataType::FP32,Backend::CUDA);
+ rect_scratch.ensure_flash(h, nq, d);
+ Tensor& ob = rect_scratch.ob;
+ Tensor& lse = rect_scratch.lse;
  Flash_fwd_params p{};
  p.q_ptr=const_cast<void*>(q.data());p.k_ptr=const_cast<void*>(k.data());p.v_ptr=const_cast<void*>(v.data());
  p.o_ptr=ob.data();p.softmax_lse_ptr=lse.data();
@@ -230,12 +267,19 @@ static Tensor rectangular_attention(const Tensor& q, const Tensor& k, const Tens
  if(d==64)run_mha_fwd_<cutlass::bfloat16_t,64,false>(p,nullptr);
  else run_mha_fwd_<cutlass::bfloat16_t,128,false>(p,nullptr);
  check(cudaGetLastError());
- Tensor out({nq,int64_t(h)*d},output_dtype,Backend::CUDA);
- if (output_dtype == DataType::BF16)
+ Tensor out;
+ if (output_dtype == DataType::BF16) {
+  if (!rect_scratch.out_bf16.data() || rect_scratch.out_bf16.size(0) != nq || rect_scratch.out_bf16.size(1) != int64_t(h) * d)
+   rect_scratch.out_bf16 = Tensor({nq, int64_t(h) * d}, DataType::BF16, Backend::CUDA);
+  out = rect_scratch.out_bf16;
   merge_bf16<<<(out.numel()+255)/256,256>>>(static_cast<const __nv_bfloat16*>(ob.data()),
     static_cast<__nv_bfloat16*>(out.data()),out.numel(),nq,d,h);
- else
+ } else {
+  if (!rect_scratch.out_fp32.data() || rect_scratch.out_fp32.size(0) != nq || rect_scratch.out_fp32.size(1) != int64_t(h) * d)
+   rect_scratch.out_fp32 = Tensor({nq, int64_t(h) * d}, DataType::FP32, Backend::CUDA);
+  out = rect_scratch.out_fp32;
   merge_output<<<(out.numel()+255)/256,256>>>((const __nv_bfloat16*)ob.data(),(float*)out.data(),out.numel(),nq,d,h);
+ }
  check(cudaGetLastError());return out;
 }
 Tensor flash_attention_rect_bf16(const Tensor& q,const Tensor& k,const Tensor& v) {
@@ -252,5 +296,42 @@ Tensor sage_attention_heads_bf16(const Tensor&q,const Tensor&k,const Tensor&v) {
    throw std::invalid_argument("Invalid SageAttention H3 QKV");
  if(current_device_major()<8)throw std::runtime_error("sage-int8 requires SM80 or newer");
  return sage_attention_bf16_core(q,k,v);
+}
+Tensor sage_attention_rect_bf16_output(const Tensor& q, const Tensor& k, const Tensor& v) {
+ if (q.backend()!=Backend::CUDA || k.backend()!=Backend::CUDA || v.backend()!=Backend::CUDA ||
+     q.dtype()!=DataType::BF16 || k.dtype()!=DataType::BF16 || v.dtype()!=DataType::BF16 ||
+     q.ndim()!=3 || k.ndim()!=3 || k.shape()!=v.shape() ||
+     q.size(0)!=56 || k.size(0)!=56 || q.size(2)!=128 || k.size(2)!=128 || q.size(1)<1 || k.size(1)<1)
+   throw std::invalid_argument("Invalid rectangular SageAttention H3 QKV");
+ if (current_device_major() < 8) throw std::runtime_error("sage-int8 requires SM80 or newer");
+ const int h = q.size(0), nq = q.size(1), nk = k.size(1), d = q.size(2);
+ rect_scratch.ensure_sage(h, nq, nk, d);
+ auto& s = rect_scratch;
+ const int padded = s.padded_nk;
+ constexpr int dtype_bf16 = jasna_ltx::sage_attention::kBFloat16;
+ const int64_t q_stride_b = int64_t(h) * nq * d, q_stride_h = int64_t(nq) * d, q_stride_n = d;
+ const int64_t k_stride_b = int64_t(h) * nk * d, k_stride_h = int64_t(nk) * d, k_stride_n = d;
+ jasna_ltx::sage_attention::launch_quant_qk_per_thread_int8(
+     q.data(), s.q8.data(), s.qscale.data(), k.data(), s.k8.data(), s.kscale.data(),
+     1, h, nq, h, nk, d, 128, 32, 128, 128,
+     q_stride_b, q_stride_h, q_stride_n, k_stride_b, k_stride_h, k_stride_n,
+     dtype_bf16, s.anchors.data(), nullptr);
+ jasna_ltx::sage_attention::launch_quant_v_int8_kernel(
+     v.data(), s.v8.data(), s.vscale.data(), 1, h, nk, d, padded,
+     k_stride_b, k_stride_h, k_stride_n, dtype_bf16, nullptr);
+ jasna_ltx::sage_attention::launch_sage_attn_kernel(
+     s.q8.data(), s.k8.data(), s.v8.data(), s.ob.data(), s.qscale.data(), s.kscale.data(),
+     s.vscale.data(), nullptr, 0, 0, 0, 0, -1, 128, 1, nq, nk, h, h, d,
+     q_stride_b, d, q_stride_h, k_stride_b, d, k_stride_h,
+     int64_t(h) * d * padded, int64_t(d) * padded, padded,
+     q_stride_b, d, q_stride_h, 1.f / std::sqrt(float(d)), dtype_bf16, nullptr, nullptr);
+ check(cudaGetLastError());
+ ++calls;
+ Tensor& out = s.out_bf16;
+ merge_bf16<<<(out.numel() + 255) / 256, 256>>>(
+     static_cast<const __nv_bfloat16*>(s.ob.data()),
+     static_cast<__nv_bfloat16*>(out.data()), out.numel(), nq, d, h);
+ check(cudaGetLastError());
+ return out;
 }
 }

@@ -1,0 +1,82 @@
+#pragma once
+#include "core/tensor.h"
+
+namespace h3::cuda {
+
+// True on SM 8.0+ GPUs where INT8 Tensor Core (m16n8k32.s8, 660 TOPS on RTX 4090) is available.
+bool nvfp4_int8_tc_available();
+
+// Computes per-row unpack & dequant scales ONCE from FP8 block-16 scales [N, K/16]:
+//   inv_row_max[r] = (127.0f / 6.0f) / max_g(block_scales[r, g])
+//   w_row_scale[r] = max_g(block_scales[r, g]) * (6.0f / 127.0f) * global_scale
+void h3_nvfp4_prepare_row_scales(const Tensor& block_scales_fp8, float global_scale,
+                                 Tensor& inv_row_max_out, Tensor& w_row_scale_out);
+
+// Single-pass ConvRot-256 + per-row INT8 activation quantization (0 DRAM temp).
+// Supports CUDA FP32 or BF16 [M, K] (K % 256 == 0, K <= 16384).
+// Writes x_i8 [m_pad, K] (INT8, zero-padded rows [M..m_pad)) and x_row_scale [M] (FP32).
+void h3_convrot_quantize_s8_rowwise(const Tensor& input, Tensor& x_i8, Tensor& x_row_scale);
+
+// Fused RMSNorm + AdaLN Modulate + ConvRot-256 + per-row INT8 quantization (0 DRAM temp).
+void h3_rms_modulate_convrot_s8_rowwise(const Tensor& input, const Tensor& norm_weight,
+                                        const Tensor& mods, const Tensor& indices, int mod_offset,
+                                        Tensor& x_i8, Tensor& x_row_scale);
+
+// Unpacks NVFP4 [N, K/2] -> reusable INT8 scratch (unless pre-unpacked `cached_w_i8` is supplied)
+// + runs cached cuBLASLt INT8 Tensor Core GEMM writing INT32 [m_pad, N] into reusable scratch.
+const int32_t* h3_nvfp4_gemm_int8_raw(const Tensor& x_i8, int m,
+                                      const Tensor& packed_weight,
+                                      const Tensor& block_scales_fp8,
+                                      const Tensor& inv_row_max,
+                                      const Tensor* cached_w_i8 = nullptr);
+
+// Unpacks NVFP4 [N, K/2] -> INT8 [N, K] into caller-owned destination (for opportunistic VRAM cache).
+void h3_nvfp4_unpack_to_int8(const Tensor& packed_weight, const Tensor& block_scales_fp8,
+                             const Tensor& inv_row_max, Tensor& out_i8);
+
+// GPU-native streaming FAST8 VAE window post-process:
+// blends pixels[3..7] with previous GPU overlap[0..4], updates overlap = pixels[23..27],
+// applies ImageNet denorm, and outputs packed RGB24 UINT8 [emit_frames, H, W, 3] on CUDA.
+Tensor h3_vae_stream_blend_rgb24(const Tensor& decoded_28_gpu, Tensor& overlap_gpu,
+                                 bool is_last, int max_frames);
+
+// Fused epilogue 1: INT32 GEMM output -> FP32 [M, N] (with optional bias).
+void h3_dequant_i32_to_fp32(const int32_t* src_i32, const Tensor& x_row_scale,
+                            const Tensor& w_row_scale, const Tensor& bias,
+                            Tensor& out_fp32, int m, int n);
+
+// Fused epilogue 2: INT32 GEMM output -> gated residual add directly into FP32 `residual` [M, N].
+void h3_dequant_i32_gated_residual_inplace(const int32_t* src_i32, const Tensor& x_row_scale,
+                                           const Tensor& w_row_scale, const Tensor& bias,
+                                           Tensor& residual, const Tensor& mods,
+                                           const Tensor& indices, int mod_offset);
+
+// Fused epilogue 3: INT32 QKV [M, 21504] -> QK-RMSNorm + 3D MRoPE(Q) + pre/post-RoPE FP8 K & V.
+// When `rope_k` is true, also applies 3D MRoPE to K before storing into FP8 `k_out` so static
+// KV-cache segments need zero RoPE recomputation on subsequent denoising steps.
+void h3_dequant_i32_prepare_qkv_kvcache(const int32_t* qkv_i32, const Tensor& x_row_scale,
+                                        const Tensor& w_row_scale, const Tensor& bias,
+                                        const Tensor& qnorm, const Tensor& knorm,
+                                        const Tensor& inv_freq, const Tensor& query_positions,
+                                        Tensor& q_rot_out, Tensor& k_out, Tensor& v_out,
+                                        int tokens, bool rope_k);
+
+// Fused epilogue 4: INT32 FC1 [M, 2*K] -> dequant + bias + SwiGLU (gate first, value second) +
+// ConvRot-256 + per-row INT8 quantization directly into `x_i8_out` [m_pad, K] & `x_row_scale_out` [M].
+void h3_dequant_i32_swiglu_convrot_s8_rowwise(const int32_t* fc1_i32, const Tensor& fc1_x_scale,
+                                              const Tensor& fc1_w_scale, const Tensor& fc1_bias,
+                                              int m, int inner_k,
+                                              Tensor& x_i8_out, Tensor& x_row_scale_out);
+
+// Standalone convenience wrapper for convrot_linear_nvfp4 (allocates FP32 [M, N] output).
+Tensor h3_convrot_linear_nvfp4_int8_tc(const Tensor& input, const Tensor& packed_weight,
+                                       const Tensor& block_scales_fp8, float global_scale,
+                                       const Tensor& bias,
+                                       const Tensor* cached_inv_row_max = nullptr,
+                                       const Tensor* cached_w_row_scale = nullptr);
+
+// GPU-native Philox4x32-10 Box-Muller Renoise step (zero host sync / H2D / D2H).
+void h3_renoise_inplace_gpu(Tensor& x, const Tensor& velocity,
+                            float sigma, float sigma_next, uint64_t seed, uint64_t step_salt);
+
+} // namespace h3::cuda

@@ -1,4 +1,5 @@
 #include "h3_kernels.h"
+#include "h3_nvfp4_gemm.h"
 #include "flash_attention.h"
 #include "kernels.h"
 #include <cuda_runtime.h>
@@ -898,6 +899,8 @@ struct Nvfp4Fp8Workspace {
     Tensor max_bits;
     Tensor a_scale;
     Tensor b_scale;
+    Tensor row_scales;
+    int64_t row_scales_elems = 0;
     Tensor lt_ws;
 };
 thread_local Nvfp4Fp8Workspace nvfp4_fp8_ws;
@@ -1034,6 +1037,11 @@ const char* nvfp4_execution_backend() {
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && defined(CUDA_R_4F_E2M1)
     if (runtime_sm120_available()) return "sm120_hw_nvfp4_tc";
 #endif
+    static const bool disable_int8_tc = []() {
+        const char* e = std::getenv("H3_DISABLE_INT8_NVFP4");
+        return e && e[0] == '1';
+    }();
+    if (!disable_int8_tc && nvfp4_int8_tc_available()) return "sm89_nvfp4_int8_tc";
     if (runtime_sm89_available()) return "sm89_nvfp4_unpack_fp8_tc";
     return "sm80_nvfp4_unpack_bf16_tc";
 }
@@ -1124,7 +1132,19 @@ Tensor convrot_linear_nvfp4(const Tensor& input, const Tensor& packed_weight,
     }
 #endif
 
-    // Ada SM 8.9+ (RTX 4090 / Hopper) FP8 E4M3 Tensor Core path:
+    // SM 8.0+ / Ada SM 8.9 vectorized NVFP4 -> per-row INT8 + 660 TOPS cuBLASLt INT8 TC path:
+    static const bool disable_int8_tc = []() {
+        const char* e = std::getenv("H3_DISABLE_INT8_NVFP4");
+        return e && e[0] == '1';
+    }();
+    if (!disable_int8_tc && mode != "fp32" && mode != "tf32" && mode != "bf16" &&
+        nvfp4_int8_tc_available() && m >= 16 && k <= 16384 && (k % 256 == 0) && (n % 16 == 0)) {
+        auto out = h3_convrot_linear_nvfp4_int8_tc(input, packed_weight, block_scales_fp8, global_scale, bias);
+        finish();
+        return out;
+    }
+
+    // Ada SM 8.9+ (RTX 4090 / Hopper) FP8 E4M3 Tensor Core fallback path:
     // Vectorized NVFP4 -> FP8 E4M3 unpack (1 B/param, half DRAM traffic of BF16) +
     // zero-host-sync ConvRot-256 FP8 activation quantize + 660 TFLOPS cuBLASLt FP8 GEMM.
     if (mode != "fp32" && mode != "tf32" && mode != "bf16" && runtime_sm89_available() &&
@@ -1335,6 +1355,41 @@ __global__ void concat_rope_kv_segment_fp8_kernel(
     k_dst[didx] = __float2bfloat16_rn(kr);
 }
 
+// Vectorized 16-elem/thread fast copy for post-RoPE KV segments (zero sincosf, zero SMEM).
+__global__ void concat_kv_segment_fp8_norope_kernel(
+    const __nv_fp8_e4m3* __restrict__ k_src,
+    const __nv_fp8_e4m3* __restrict__ v_src,
+    __nv_bfloat16* __restrict__ k_dst,
+    __nv_bfloat16* __restrict__ v_dst,
+    int seg_len, int dst_off, int total_len) {
+    // 128 elements per (head, row) = 16 elements per thread x 8 threads/row -> 32 rows/block (256 threads).
+    const int head = blockIdx.y;
+    const int lane8 = threadIdx.x & 7;
+    const int row = blockIdx.x * 32 + (threadIdx.x >> 3);
+    if (row >= seg_len) return;
+    const int64_t s_vec = ((int64_t(head) * seg_len + row) * 8) + lane8;
+    const int64_t d_vec = ((int64_t(head) * total_len + (dst_off + row)) * 8) + lane8;
+    auto convert16 = [](uint4 in_u4, uint4& out_lo, uint4& out_hi) {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(&in_u4);
+        __nv_bfloat16 tmp[16];
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            __nv_fp8_e4m3 v;
+            v.__x = p[i];
+            tmp[i] = __float2bfloat16_rn(static_cast<float>(v));
+        }
+        out_lo = *reinterpret_cast<const uint4*>(&tmp[0]);
+        out_hi = *reinterpret_cast<const uint4*>(&tmp[8]);
+    };
+    uint4 klo, khi, vlo, vhi;
+    convert16(reinterpret_cast<const uint4*>(k_src)[s_vec], klo, khi);
+    convert16(reinterpret_cast<const uint4*>(v_src)[s_vec], vlo, vhi);
+    reinterpret_cast<uint4*>(k_dst)[d_vec * 2] = klo;
+    reinterpret_cast<uint4*>(k_dst)[d_vec * 2 + 1] = khi;
+    reinterpret_cast<uint4*>(v_dst)[d_vec * 2] = vlo;
+    reinterpret_cast<uint4*>(v_dst)[d_vec * 2 + 1] = vhi;
+}
+
 thread_local Tensor kv_k_workspace, kv_v_workspace;
 thread_local int64_t kv_workspace_tokens = 0;
 }
@@ -1408,5 +1463,72 @@ Tensor h3_attend_with_kvcache(const Tensor& q_rot,
     }
     check(cudaGetLastError());
     return flash_attention_rect_bf16(q_rot, kv_k_workspace, kv_v_workspace);
+}
+
+Tensor h3_attend_with_kvcache_bf16(const Tensor& q_rot,
+                                   const std::vector<const Tensor*>& k_segments,
+                                   const std::vector<const Tensor*>& v_segments,
+                                   const Tensor& key_positions,
+                                   const Tensor& inv_freq,
+                                   const std::vector<uint8_t>* k_is_roped) {
+    if (k_segments.empty() || k_segments.size() != v_segments.size() ||
+        q_rot.ndim() != 3 || q_rot.size(0) != 56 || q_rot.size(2) != 128 || q_rot.dtype() != DataType::BF16)
+        throw std::invalid_argument("Invalid h3_attend_with_kvcache_bf16 inputs");
+    int total_len = 0;
+    for (size_t i = 0; i < k_segments.size(); ++i) {
+        const auto* ks = k_segments[i];
+        const auto* vs = v_segments[i];
+        if (!ks || !vs || ks->ndim() != 3 || ks->shape() != vs->shape() ||
+            ks->size(0) != 56 || ks->size(2) != 128 || ks->dtype() != DataType::FP8_E4M3)
+            throw std::invalid_argument("Invalid FP8 KV segment shape/dtype");
+        total_len += static_cast<int>(ks->size(1));
+    }
+    if (key_positions.shape() != std::vector<int64_t>{total_len, 3} || inv_freq.numel() != 16)
+        throw std::invalid_argument("KV key_positions shape mismatch");
+    if (kv_workspace_tokens < total_len) {
+        kv_k_workspace = Tensor({56, total_len, 128}, DataType::BF16, Backend::CUDA);
+        kv_v_workspace = Tensor({56, total_len, 128}, DataType::BF16, Backend::CUDA);
+        kv_workspace_tokens = total_len;
+    }
+    // View exact [56, total_len, 128] contiguous region inside workspace.
+    const int64_t active_elems = int64_t(56) * total_len * 128;
+    Tensor k_view = kv_k_workspace.reshape({kv_workspace_tokens * 56 * 128})
+                        .slice_first_dim(0, active_elems).reshape({56, total_len, 128});
+    Tensor v_view = kv_v_workspace.reshape({kv_workspace_tokens * 56 * 128})
+                        .slice_first_dim(0, active_elems).reshape({56, total_len, 128});
+    int offset = 0;
+    for (size_t i = 0; i < k_segments.size(); ++i) {
+        const int seg_len = static_cast<int>(k_segments[i]->size(1));
+        if (seg_len <= 0) continue;
+        const bool already_roped = k_is_roped && i < k_is_roped->size() && (*k_is_roped)[i] != 0;
+        if (already_roped) {
+            concat_kv_segment_fp8_norope_kernel<<<dim3((seg_len + 31) / 32, 56), 256>>>(
+                static_cast<const __nv_fp8_e4m3*>(k_segments[i]->data()),
+                static_cast<const __nv_fp8_e4m3*>(v_segments[i]->data()),
+                static_cast<__nv_bfloat16*>(k_view.data()),
+                static_cast<__nv_bfloat16*>(v_view.data()),
+                seg_len, offset, total_len);
+        } else {
+            concat_rope_kv_segment_fp8_kernel<<<dim3(seg_len, 56), 128>>>(
+                static_cast<const __nv_fp8_e4m3*>(k_segments[i]->data()),
+                static_cast<const __nv_fp8_e4m3*>(v_segments[i]->data()),
+                static_cast<const float*>(key_positions.data()),
+                static_cast<const float*>(inv_freq.data()),
+                static_cast<__nv_bfloat16*>(k_view.data()),
+                static_cast<__nv_bfloat16*>(v_view.data()),
+                seg_len, offset, total_len);
+        }
+        offset += seg_len;
+    }
+    check(cudaGetLastError());
+    static const bool disable_rect_sage = []() {
+        const char* e = std::getenv("H3_DISABLE_RECT_SAGE");
+        return e && e[0] == '1';
+    }();
+    if (!disable_rect_sage && std::string(attention_backend()) == "sage-int8" &&
+        q_rot.size(1) >= 64 && total_len >= 64) {
+        return sage_attention_rect_bf16_output(q_rot, k_view, v_view);
+    }
+    return flash_attention_rect_bf16_output(q_rot, k_view, v_view, false);
 }
 }

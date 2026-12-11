@@ -1,6 +1,7 @@
 #include "h3_video_vae.h"
 #include "core/ops.h"
 #include "cuda/h3_kernels.h"
+#include "cuda/h3_nvfp4_gemm.h"
 #include "cuda/h3_conv.h"
 #include "cuda/kernels.h"
 #include <cuda_runtime.h>
@@ -554,6 +555,27 @@ Tensor H3VideoVAE::decode_streaming_window(const Tensor& window_7, Tensor& overl
     constexpr float means[] = {.485f, .456f, .406f}, stds[] = {.229f, .224f, .225f};
     for (int64_t i = 0; i < out.numel(); ++i)
         dst[i] = std::clamp(dst[i] * stds[i % 3] + means[i % 3], 0.0f, 1.0f);
+    return out;
+}
+
+Tensor H3VideoVAE::decode_streaming_window_rgb24(const Tensor& window_7, Tensor& overlap, bool is_last, int max_frames) {
+    if (window_7.backend() != Backend::CPU || window_7.dtype() != DataType::FP32 || window_7.ndim() != 4 ||
+        window_7.size(0) != 7 || window_7.size(3) != 24 || max_frames < 1)
+        throw std::invalid_argument("decode_streaming_window_rgb24 expects CPU [7,H,W,24]");
+    const int h = static_cast<int>(window_7.size(1));
+    const int w = static_cast<int>(window_7.size(2));
+    if (h <= decode_tile_size_ && w <= decode_tile_size_) {
+        // Single-tile fast path: keep decode + overlap blend + ImageNet denorm + RGB24 pack on GPU.
+        auto decoded_gpu = decode_chunk(window_7.to_cuda(), {}, false);
+        auto rgb_gpu = cuda::h3_vae_stream_blend_rgb24(decoded_gpu, overlap, is_last, max_frames);
+        return rgb_gpu.to_cpu();
+    }
+    auto pixels = decode_streaming_window(window_7, overlap, is_last, max_frames);
+    Tensor out(pixels.shape(), DataType::UINT8, Backend::CPU);
+    const auto* src = static_cast<const float*>(pixels.data());
+    auto* dst = static_cast<uint8_t*>(out.data());
+    for (int64_t i = 0; i < pixels.numel(); ++i)
+        dst[i] = static_cast<uint8_t>(std::clamp(src[i] * 255.0f + 0.5f, 0.0f, 255.0f));
     return out;
 }
 

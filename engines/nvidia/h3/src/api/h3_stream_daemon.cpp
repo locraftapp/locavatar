@@ -6,6 +6,7 @@
 #include "models/h3_vision_encoder.h"
 #include "models/h3_dwd.h"
 #include "cuda/h3_kernels.h"
+#include "cuda/h3_nvfp4_gemm.h"
 #include "cuda/kernels.h"
 #include "cuda/flash_attention.h"
 #include <nlohmann/json.hpp>
@@ -717,25 +718,12 @@ struct PersistentEngine {
                     dev_v, dev_a, 1.0f - sv[s], driving_audio ? 1.0f : (1.0f - sa[s]),
                     chunk_pos, noisy_prefix_pos, kv_cache, "noisy", noisy_keys, false, false);
                 if (renoise) {
-                    auto pv = pred.video.to_cpu();
-                    auto cv_cpu = dev_v.to_cpu();
-                    auto* x = static_cast<float*>(cv_cpu.data());
-                    const auto* vel = static_cast<const float*>(pv.data());
-                    for (int64_t k = 0; k < cv_cpu.numel(); ++k) {
-                        const float x0 = x[k] + sv[s] * vel[k];
-                        x[k] = sv[s + 1] > 0 ? (1.f - sv[s + 1]) * x0 + sv[s + 1] * normal(renoise_rng) : x0;
-                    }
-                    dev_v = cv_cpu.to_cuda();
+                    const uint64_t rseed = uint64_t(seed) ^ 0x9e3779b97f4a7c15ULL;
+                    cuda::h3_renoise_inplace_gpu(dev_v, pred.video, sv[s], sv[s + 1],
+                                                 rseed, uint64_t(c) * 16ULL + uint64_t(s) * 2ULL);
                     if (!driving_audio) {
-                        auto pa = pred.audio.to_cpu();
-                        auto ca_cpu = dev_a.to_cpu();
-                        auto* ax = static_cast<float*>(ca_cpu.data());
-                        const auto* avel = static_cast<const float*>(pa.data());
-                        for (int64_t k = 0; k < ca_cpu.numel(); ++k) {
-                            const float x0 = ax[k] + sa[s] * avel[k];
-                            ax[k] = sa[s + 1] > 0 ? (1.f - sa[s + 1]) * x0 + sa[s + 1] * normal(renoise_rng) : x0;
-                        }
-                        dev_a = ca_cpu.to_cuda();
+                        cuda::h3_renoise_inplace_gpu(dev_a, pred.audio, sa[s], sa[s + 1],
+                                                     rseed, uint64_t(c) * 16ULL + uint64_t(s) * 2ULL + 1ULL);
                     }
                 } else {
                     cuda::h3_euler_inplace(dev_v, pred.video, sv[s] - sv[s + 1]);
@@ -750,8 +738,10 @@ struct PersistentEngine {
             if (c + 1 < num_chunks) {
                 const auto kv_t0 = std::chrono::steady_clock::now();
                 dit->capture_dwd_features(false);
+                const bool can_persist_roped = (num_chunks <= max_rope_offset + 1) || (c == 0);
                 dit->forward_chunk_kv(dev_v, dev_a, 1.0f, 1.0f, chunk_pos, clean_prefix_pos,
-                                      kv_cache, "chunk_" + std::to_string(c), clean_keys, true, true);
+                                      kv_cache, "chunk_" + std::to_string(c), clean_keys,
+                                      true, true, can_persist_roped);
                 // Prune expired chunks for c + 1
                 const int nxt = c + 1;
                 std::set<int> keep_full, keep_aud;
@@ -842,25 +832,15 @@ struct PersistentEngine {
                                     latent_frame_elems * sizeof(float));
                     }
                     const bool is_last_win = (vae_win_idx + 1 == vae_windows);
-                    auto pixels = active_vae->decode_streaming_window(
+                    auto rgb_u8 = active_vae->decode_streaming_window_rgb24(
                         win7, vae_overlap, is_last_win, total_frames - vae_emitted);
-                    const int emit_f = static_cast<int>(pixels.size(0));
-                    const auto* vals = static_cast<const float*>(pixels.data());
-                    std::vector<uint8_t> win_rgb;
-                    if (stream_chunks) {
-                        win_rgb.resize(pixels.numel());
-                        for (int64_t i = 0; i < pixels.numel(); ++i)
-                            win_rgb[i] = static_cast<uint8_t>(std::clamp(vals[i] * 255.0f + 0.5f, 0.0f, 255.0f));
-                    }
+                    const int emit_f = static_cast<int>(rgb_u8.size(0));
+                    const auto* rgb_ptr = static_cast<const uint8_t*>(rgb_u8.data());
+                    const size_t rgb_bytes = rgb_u8.size_bytes();
                     if (!skip_disk_rgb) {
                         const size_t base_off = streamed_rgb.size();
-                        streamed_rgb.resize(base_off + pixels.numel());
-                        if (!win_rgb.empty()) {
-                            std::memcpy(streamed_rgb.data() + base_off, win_rgb.data(), win_rgb.size());
-                        } else {
-                            for (int64_t i = 0; i < pixels.numel(); ++i)
-                                streamed_rgb[base_off + i] = static_cast<uint8_t>(std::clamp(vals[i] * 255.0f + 0.5f, 0.0f, 255.0f));
-                        }
+                        streamed_rgb.resize(base_off + rgb_bytes);
+                        std::memcpy(streamed_rgb.data() + base_off, rgb_ptr, rgb_bytes);
                     }
                     const double win_dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - dec_t0).count();
                     decode_s += win_dec_s;
@@ -872,15 +852,18 @@ struct PersistentEngine {
                     if (stream_chunks) {
                         nlohmann::json ev = {
                             {"event", "chunk"}, {"chunk", vae_win_idx}, {"frames", emit_f},
-                            {"rgb_bytes", win_rgb.size()}, {"denoise_s", denoise_s},
+                            {"rgb_bytes", rgb_bytes}, {"denoise_s", denoise_s},
                             {"kv_commit_s", kv_commit_s}, {"decode_s", win_dec_s}
                         };
                         std::cout << ev.dump() << '\n';
-                        std::cout.write(reinterpret_cast<const char*>(win_rgb.data()), win_rgb.size());
+                        std::cout.write(reinterpret_cast<const char*>(rgb_ptr), rgb_bytes);
                         std::cout.flush();
                     }
                     vae_emitted += emit_f;
                     ++vae_win_idx;
+                    // Once resident FAST8 VAE has completed its first window, VRAM residency is exact:
+                    // enable reserve-guarded in-place NVFP4 -> INT8 promotion for subsequent chunks.
+                    if (vae_win_idx == 1) dit->set_allow_int8_weight_promotion(true);
                 }
             }
             const double c_tot = std::chrono::duration<double>(std::chrono::steady_clock::now() - c_t0).count();
@@ -960,6 +943,9 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
+        // Retain up to 512 MiB in the CUDA stream-ordered memory pool (covers FAST8 VAE
+        // single-tile scratch without starving co-resident TTS/ASR or 8-chunk KV cache).
+        configure_cuda_memory_pool(size_t(512) << 20);
         PersistentEngine engine;
         if (std::string(argv[1]) == "--daemon") {
             std::string line;
