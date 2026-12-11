@@ -7,7 +7,11 @@
 | Windows | AMD | Planned, GPU runtime selection and parity testing pending |
 | macOS | Apple Silicon with MLX | Planned |
 
-The root CMake project selects a platform and backend profile. The current implementation lives under `engines/nvidia/vidu-s3`. The model bundle lives outside the source tree and is addressed by explicit paths. Each future backend can map the same model component names to its supported tensor format and kernels.
+The root CMake project selects a platform and backend profile. Under Linux NVIDIA, LocAvatar ships two co-resident native engines that share the same vendored CUDA attention primitives (`third_party/cutlass`, `third_party/flash-attn`, `third_party/sage-attention`):
+- `engines/nvidia/vidu-s3` — **Vidu S3 Avatar Mini** (`vidu_generate`, `vidu_validate`)
+- `engines/nvidia/h3` — **SenseNova-Realita-V1.0 / H3** (`h3_stream_daemon`, `h3_generate`, `h3_decode`, `h3_media`, `h3_upscale`; see [H3_REALITA.md](H3_REALITA.md))
+
+Both model bundles live outside the source tree and are addressed by explicit paths. Both engines expose the same `--live-worker` newline-delimited JSON + RGB24 + 48 kHz stereo PCM bridge protocol (`vidu_live.py --engine-type vidu-s3|h3`). Each future backend can map the same model component names to its supported tensor format and kernels.
 
 ```mermaid
 flowchart LR
