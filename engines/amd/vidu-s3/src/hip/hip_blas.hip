@@ -1,4 +1,5 @@
 #include "hip/hip_ops.h"
+#include "hip/gfx1151_wmma.h"
 #include "core/hip_runtime_ctx.h"
 
 #include <hip/hip_bf16.h>
@@ -413,6 +414,10 @@ __global__ void fp32_nchw_to_rgb24_kernel(const float* __restrict__ src, uint8_t
 
 void bf16_linear_raw(const void* input, const void* weight, const void* bias,
                      void* output, int M, int N, int K) {
+    if (wmma::supported() && K >= 16 && int64_t(M) * N >= 256) {
+        wmma::bf16_gemm_nt(input, weight, bias, output, M, N, K);
+        return;
+    }
     const float alpha = 1.f, beta = 0.f;
     // Row-major: Out[M, N] = In[M, K] * W[N, K]^T
     // Col-major: Out^T[N, M] = W^T[N, K] * In^T[K, M]
@@ -454,6 +459,10 @@ Tensor fp16_linear(const Tensor& input, const Tensor& weight, const Tensor& bias
     std::vector<int64_t> out_shape = input.shape();
     out_shape.back() = N;
     Tensor out(out_shape, DataType::FP16, Backend::HIP);
+    if (wmma::supported() && K >= 16 && int64_t(M) * N >= 256) {
+        wmma::fp16_gemm_nt(input.data(), weight.data(), bias.data(), out.data(), M, N, K, false, 0.f);
+        return out;
+    }
     const float alpha = 1.f, beta = 0.f;
     hipblas_check(hipblasGemmEx(
         hipblas_handle(),
@@ -474,34 +483,36 @@ Tensor fp16_linear(const Tensor& input, const Tensor& weight, const Tensor& bias
     return out;
 }
 
-void fp16_addmm_pair(const Tensor& a, const Tensor& w0_t, const Tensor& b, const Tensor& w1_t,
+void fp16_addmm_pair(const Tensor& a, const Tensor& w0_nk, const Tensor& b, const Tensor& w1_nk,
                      const Tensor& bias, Tensor& out) {
-    // a: [M, K], w0_t: [K, N], b: [M, K], w1_t: [K, N], out: [M, N] (all row-major FP16)
-    // Col-major: Out^T[N, M] = (w0_t^T)[N, K] * a^T[K, M]
-    // w0_t row-major [K, N] == col-major [N, K], so OP_N!
+    // a: [M, K], w0_nk: [N, K], b: [M, K], w1_nk: [N, K], out: [M, N] (all row-major FP16)
     const int M = static_cast<int>(a.size(0));
     const int K = static_cast<int>(a.size(1));
-    const int N = static_cast<int>(w0_t.size(1));
+    const int N = static_cast<int>(w0_nk.size(0));
+    if (wmma::supported() && K % 8 == 0 && N <= 64) {
+        wmma::fp16_addmm_pair_nt(a.data(), w0_nk.data(), b.data(), w1_nk.data(), bias.data(), out.data(), M, N, K);
+        return;
+    }
     const float one = 1.f, zero = 0.f;
     hipblas_check(hipblasGemmEx(
         hipblas_handle(),
-        HIPBLAS_OP_N, HIPBLAS_OP_N,
+        HIPBLAS_OP_T, HIPBLAS_OP_N,
         N, M, K,
         &one,
-        w0_t.data(), HIP_R_16F, N,
-        a.data(),    HIP_R_16F, K,
+        w0_nk.data(), HIP_R_16F, K,
+        a.data(),     HIP_R_16F, K,
         &zero,
-        out.data(),  HIP_R_16F, N,
+        out.data(),   HIP_R_16F, N,
         HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT), "fp16_addmm_pair 0");
     hipblas_check(hipblasGemmEx(
         hipblas_handle(),
-        HIPBLAS_OP_N, HIPBLAS_OP_N,
+        HIPBLAS_OP_T, HIPBLAS_OP_N,
         N, M, K,
         &one,
-        w1_t.data(), HIP_R_16F, N,
-        b.data(),    HIP_R_16F, K,
+        w1_nk.data(), HIP_R_16F, K,
+        b.data(),     HIP_R_16F, K,
         &one,
-        out.data(),  HIP_R_16F, N,
+        out.data(),   HIP_R_16F, N,
         HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT), "fp16_addmm_pair 1");
     if (bias.defined()) {
         const int64_t total = int64_t(M) * N;
@@ -678,6 +689,12 @@ Tensor sdpa_bf16(const Tensor& q, const Tensor& k, const Tensor& v,
 Tensor sdpa_rect_bf16_to_tokens(const Tensor& q, const Tensor& k, const Tensor& v) {
     // q: [H, Q, D], k: [H, K, D], v: [H, K, D] -> [Q, H * D]
     const int64_t H = q.size(0), Q = q.size(1), D = q.size(2);
+    if (wmma::supported() && D == 128) {
+        Tensor out({Q, H * D}, DataType::BF16, Backend::HIP);
+        wmma::flash_attn_bf16_h128(q.data(), k.data(), v.data(), out.data(),
+                                   static_cast<int>(H), static_cast<int>(Q), static_cast<int>(k.size(1)));
+        return out;
+    }
     auto attended = sdpa_bf16(q.reshape({1, H, Q, D}), k.reshape({1, H, k.size(1), D}), v.reshape({1, H, v.size(1), D}));
     auto transposed = transpose_0123_to_0213_bf16(attended); // [1, Q, H, D]
     return transposed.reshape({Q, H * D});

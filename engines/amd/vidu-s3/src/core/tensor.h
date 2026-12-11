@@ -115,6 +115,9 @@ public:
 
     // Non-owning view wrapping an existing pointer (CPU or HIP).
     static Tensor wrap(void* ptr, const std::vector<int64_t>& shape, DataType dtype, Backend backend);
+    // Owning view sharing an existing storage block (e.g., GPU arena slab).
+    static Tensor from_storage(std::shared_ptr<void> storage, void* ptr,
+                               const std::vector<int64_t>& shape, DataType dtype, Backend backend);
 
     void* data() { return data_ptr_; }
     const void* data() const { return data_ptr_; }

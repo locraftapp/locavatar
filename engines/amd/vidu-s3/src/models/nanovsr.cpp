@@ -169,16 +169,15 @@ struct NanoVsr::Impl {
         if (mw.size(2) == 1 && mw.size(3) == 1 && mw.size(1) == 96) {
             merge_is_1x1 = true;
             const int64_t Cout = mw.size(0); // 48
-            Tensor w0_cpu({48, Cout}, DataType::FP32, Backend::CPU);
-            Tensor w1_cpu({48, Cout}, DataType::FP32, Backend::CPU);
+            // Store as [Cout, 48] (NT layout) for WMMA fp16_addmm_pair_nt
+            Tensor w0_cpu({Cout, 48}, DataType::FP32, Backend::CPU);
+            Tensor w1_cpu({Cout, 48}, DataType::FP32, Backend::CPU);
             const auto* src = static_cast<const float*>(mw.data());
             auto* d0 = static_cast<float*>(w0_cpu.data());
             auto* d1 = static_cast<float*>(w1_cpu.data());
             for (int64_t co = 0; co < Cout; ++co) {
-                for (int64_t ci = 0; ci < 48; ++ci) {
-                    d0[ci * Cout + co] = src[co * 96 + ci];
-                    d1[ci * Cout + co] = src[co * 96 + 48 + ci];
-                }
+                std::memcpy(d0 + co * 48, src + co * 96, 48 * sizeof(float));
+                std::memcpy(d1 + co * 48, src + co * 96 + 48, 48 * sizeof(float));
             }
             merge_w0_t = h3::hip::cast_fp32_to_fp16(w0_cpu.to_hip());
             merge_w1_t = h3::hip::cast_fp32_to_fp16(w1_cpu.to_hip());
@@ -218,11 +217,7 @@ struct NanoVsr::Impl {
         const int c2_out = static_cast<int>(second.weight_ohwi.size(0));
 
         Tensor features({length, height, width, feat_c}, DataType::FP16, Backend::HIP);
-        for (int64_t f = 0; f < length; ++f) {
-            auto src = inputs_nhwc.slice_first_dim(f, 1);
-            auto dst = features.slice_first_dim(f, 1);
-            extract.fused_lrelu_into(src, dst, 0.1f);
-        }
+        extract.fused_lrelu_into(inputs_nhwc, features, 0.1f);
 
         Tensor buf_a({1, height, width, feat_c}, DataType::FP16, Backend::HIP);
         Tensor buf_b({1, height, width, feat_c}, DataType::FP16, Backend::HIP);

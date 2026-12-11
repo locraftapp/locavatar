@@ -24,15 +24,33 @@ DataType parse_dtype(const std::string& s) {
     throw std::runtime_error("Unsupported Safetensors dtype: " + s);
 }
 
-constexpr size_t kStagingChunkBytes = size_t{64} << 20; // 64 MiB pinned chunk
+constexpr size_t kStagingSlotBytes  = size_t{32} << 20; // 2 x 32 MiB double-buffered pinned staging
+constexpr size_t kWeightSlabBytes   = size_t{512} << 20; // 512 MiB reusable weight arena slab
+
+size_t align_256(size_t n) {
+    return (n + 255u) & ~size_t{255u};
+}
 
 } // namespace
 
 struct SafetensorsLoader::FileImpl {
     HANDLE handle = INVALID_HANDLE_VALUE;
     uint64_t file_size = 0;
+    uint64_t total_tensor_bytes = 0;
+    std::shared_ptr<void> cur_slab;
+    size_t slab_cap = 0;
+    size_t slab_off = 0;
+    hipEvent_t slot_ev[2] = {nullptr, nullptr};
+    bool slot_busy[2] = {false, false};
+    int cur_slot = 0;
 
     ~FileImpl() {
+        for (int i = 0; i < 2; ++i) {
+            if (slot_ev[i]) {
+                if (slot_busy[i]) (void)hipEventSynchronize(slot_ev[i]);
+                (void)hipEventDestroy(slot_ev[i]);
+            }
+        }
         if (handle != INVALID_HANDLE_VALUE && handle != nullptr) {
             CloseHandle(handle);
         }
@@ -115,6 +133,7 @@ bool SafetensorsLoader::load(const std::filesystem::path& path) {
         }
         td.offset = begin;
         td.length = end - begin;
+        impl_->total_tensor_bytes += align_256(static_cast<size_t>(td.length));
         tensors_.emplace(name, std::move(td));
     }
     return true;
@@ -155,23 +174,57 @@ Tensor SafetensorsLoader::get_tensor(const std::string& name) const {
     return t;
 }
 
-Tensor SafetensorsLoader::get_tensor_hip(const std::string& name) const {
+Tensor SafetensorsLoader::get_tensor_hip(const std::string& name, bool transient) const {
     auto it = tensors_.find(name);
     if (it == tensors_.end()) throw std::runtime_error("Missing tensor: " + name);
     const auto& td = it->second;
-    Tensor t(td.shape, td.dtype, Backend::HIP);
-    if (td.length == 0) return t;
+    if (td.length == 0) return Tensor(td.shape, td.dtype, Backend::HIP);
+    Tensor t;
+    if (transient) {
+        t = Tensor(td.shape, td.dtype, Backend::HIP);
+    } else {
+        const size_t aligned = align_256(static_cast<size_t>(td.length));
+        if (!impl_->cur_slab || impl_->slab_off + aligned > impl_->slab_cap) {
+            size_t req = kWeightSlabBytes;
+            if (impl_->total_tensor_bytes < (size_t{256} << 20)) {
+                // Small checkpoint (e.g., VAE / DAC / NanoVSR): pack into one single exact-fit slab.
+                req = std::max(aligned, static_cast<size_t>(impl_->total_tensor_bytes) + 4096u);
+            } else if (aligned > req) {
+                req = aligned;
+            }
+            impl_->cur_slab = gpu_acquire_slab(req);
+            impl_->slab_cap = req;
+            impl_->slab_off = 0;
+        }
+        void* sub_ptr = static_cast<char*>(impl_->cur_slab.get()) + impl_->slab_off;
+        impl_->slab_off += aligned;
+        t = Tensor::from_storage(impl_->cur_slab, sub_ptr, td.shape, td.dtype, Backend::HIP);
+    }
     if (t.size_bytes() != td.length) throw std::runtime_error("Tensor byte length mismatch: " + name);
 
-    const size_t chunk_cap = std::min<size_t>(td.length, kStagingChunkBytes);
-    void* staging = host_pinned_staging(chunk_cap);
+    // Double-buffered pinned staging + async H2D so ReadFile overlaps with GPU DMA.
+    char* staging_base = static_cast<char*>(host_pinned_staging(kStagingSlotBytes * 2));
+    for (int i = 0; i < 2; ++i) {
+        if (!impl_->slot_ev[i]) {
+            hip_check(hipEventCreateWithFlags(&impl_->slot_ev[i], hipEventDisableTiming), "hipEventCreate");
+        }
+    }
     uint64_t file_off = data_start_ + td.offset;
     auto* dst = static_cast<char*>(t.data());
     uint64_t remaining = td.length;
     while (remaining > 0) {
-        const size_t step = static_cast<size_t>(std::min<uint64_t>(remaining, chunk_cap));
-        impl_->read_at(file_off, staging, step);
-        hip_check(hipMemcpy(dst, staging, step, hipMemcpyHostToDevice), "SafetensorsLoader H2D");
+        const int slot = impl_->cur_slot;
+        impl_->cur_slot ^= 1;
+        if (impl_->slot_busy[slot]) {
+            hip_check(hipEventSynchronize(impl_->slot_ev[slot]), "SafetensorsLoader wait slot");
+            impl_->slot_busy[slot] = false;
+        }
+        const size_t step = static_cast<size_t>(std::min<uint64_t>(remaining, kStagingSlotBytes));
+        char* buf = staging_base + size_t(slot) * kStagingSlotBytes;
+        impl_->read_at(file_off, buf, step);
+        hip_check(hipMemcpyAsync(dst, buf, step, hipMemcpyHostToDevice, nullptr), "SafetensorsLoader H2D");
+        hip_check(hipEventRecord(impl_->slot_ev[slot], nullptr), "SafetensorsLoader record slot");
+        impl_->slot_busy[slot] = true;
         file_off += step;
         dst += step;
         remaining -= step;

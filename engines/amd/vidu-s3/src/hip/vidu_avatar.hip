@@ -1,6 +1,7 @@
 #include "models/vidu_avatar.h"
 #include "core/hip_runtime_ctx.h"
 #include "hip/hip_ops.h"
+#include "hip/gfx1151_wmma.h"
 
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
@@ -272,9 +273,13 @@ Tensor w4a16(const Tensor& input, const Tensor& weight, const Tensor& scale, con
     const int M = static_cast<int>(input.size(0));
     const int K = static_cast<int>(input.size(1));
     const int N = static_cast<int>(weight.size(0));
+    Tensor out({M, N}, DataType::BF16, Backend::HIP);
+    if (h3::hip::wmma::supported() && (K % 128 == 0)) {
+        h3::hip::wmma::w4a16_bf16_gemm(input.data(), weight.data(), scale.data(), bias.data(), out.data(), M, N, K);
+        return out;
+    }
     void* scratch = h3::gpu_unpack_scratch(size_t(N) * K * sizeof(BF16));
     unpack_int4(weight.data(), scale.data(), scratch, weight.numel());
-    Tensor out({M, N}, DataType::BF16, Backend::HIP);
     h3::hip::bf16_linear_raw(input.data(), scratch, bias.data(), out.data(), M, N, K);
     return out;
 }
@@ -284,12 +289,16 @@ Tensor w8a16(const Tensor& input, const Tensor& weight, const Tensor& scale, con
     const int K = static_cast<int>(input.size(1));
     const int N = static_cast<int>(weight.size(0));
     const int group_size = static_cast<int>(weight.size(1) / scale.size(1));
+    Tensor out({M, N}, DataType::BF16, Backend::HIP);
+    if (h3::hip::wmma::supported() && (group_size == 64 || group_size == 128) && (K % group_size == 0)) {
+        h3::hip::wmma::w8a16_bf16_gemm(input.data(), weight.data(), scale.data(), bias.data(), out.data(), M, N, K, group_size);
+        return out;
+    }
     void* scratch = h3::gpu_unpack_scratch(size_t(N) * K * sizeof(BF16));
     unpack_w8_kernel<<<blocks_for(weight.numel()), threads>>>(
         static_cast<const int8_t*>(weight.data()), static_cast<const float*>(scale.data()),
         static_cast<BF16*>(scratch), weight.numel(), group_size);
     check_hip(hipGetLastError());
-    Tensor out({M, N}, DataType::BF16, Backend::HIP);
     h3::hip::bf16_linear_raw(input.data(), scratch, bias.data(), out.data(), M, N, K);
     return out;
 }

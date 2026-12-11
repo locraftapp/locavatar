@@ -8,7 +8,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <stdexcept>
 #include <vector>
@@ -45,17 +48,19 @@ uint64_t frame_seed(int64_t seed, int64_t frame) {
     return result & INT64_MAX;
 }
 
-Tensor weight(h3::SafetensorsLoader& checkpoint, const std::string& key, const std::vector<int64_t>& shape) {
+Tensor weight(h3::SafetensorsLoader& checkpoint, const std::string& key, const std::vector<int64_t>& shape,
+              bool transient = false) {
     if (checkpoint.tensor_dtype(key) != DataType::BF16 || checkpoint.tensor_shape(key) != shape)
         throw std::runtime_error("Invalid Vidu Refiner weight: " + key);
-    return checkpoint.get_tensor_hip(key);
+    return checkpoint.get_tensor_hip(key, transient);
 }
 
 struct Linear {
     Tensor matrix, bias;
-    Linear(h3::SafetensorsLoader& checkpoint, const std::string& prefix, int input, int output)
-        : matrix(weight(checkpoint, prefix + ".weight", {output, input})),
-          bias(weight(checkpoint, prefix + ".bias", {output})) {}
+    Linear(h3::SafetensorsLoader& checkpoint, const std::string& prefix, int input, int output,
+           bool transient = false)
+        : matrix(weight(checkpoint, prefix + ".weight", {output, input}, transient)),
+          bias(weight(checkpoint, prefix + ".bias", {output}, transient)) {}
 
     Tensor forward(const Tensor& input) const { return kernels::bf16_linear(input, matrix, bias); }
 };
@@ -80,14 +85,14 @@ Tensor timestep(h3::SafetensorsLoader& checkpoint, int hidden) {
             buffer[row * 256 + 128 + index] = h3::float_to_bf16(std::sin(angle));
         }
     }
-    const Linear first(checkpoint, "timestep_embed.linear1", 256, hidden);
-    const Linear second(checkpoint, "timestep_embed.linear2", hidden, hidden);
+    const Linear first(checkpoint, "timestep_embed.linear1", 256, hidden, true);
+    const Linear second(checkpoint, "timestep_embed.linear2", hidden, hidden, true);
     return kernels::silu(second.forward(kernels::silu(first.forward(features.to_hip()))));
 }
 
 std::array<Tensor, 4> adaln(h3::SafetensorsLoader& checkpoint, const std::string& prefix,
                             const Tensor& embedding, int hidden) {
-    const Linear linear(checkpoint, prefix, hidden, hidden * 4);
+    const Linear linear(checkpoint, prefix, hidden, hidden * 4, true);
     const auto table = kernels::modulation(linear.forward(embedding), true);
     const auto bytes = size_t(hidden) * sizeof(float);
     std::array<Tensor, 4> output;
@@ -190,7 +195,7 @@ struct AvatarRefiner::Impl {
           output(checkpoint, "final_layer.linear", heads * 128, channels),
           upscaler(checkpoint, channels, config.at("upscaler_channels"), config.at("upscaler_blocks")) {
         auto embedding = timestep(checkpoint, heads * 128);
-        const Linear final_mod(checkpoint, "final_layer.adaln_modulation.1", heads * 128, heads * 128);
+        const Linear final_mod(checkpoint, "final_layer.adaln_modulation.1", heads * 128, heads * 128, true);
         final_scale = kernels::modulation(final_mod.forward(embedding), false);
         const int depth = config.at("num_layers").get<int>();
         const int ffn = config.at("ffn_hidden_size").get<int>();
@@ -238,9 +243,37 @@ Tensor AvatarRefiner::velocity(const Tensor& state, const Tensor& audio) const {
     Tensor value(dimensions, DataType::BF16, Backend::HIP);
     const auto video_rope = kernels::refiner_rope(visual_tokens, height, width, 1.f);
     const auto audio_rope = kernels::refiner_rope(sound_tokens, 0, 0, impl_->inverse_interpolation);
+    const bool prof = std::getenv("LOCAVATAR_PROFILE") != nullptr;
+    auto now = [] { return std::chrono::steady_clock::now(); };
+    auto ms_since = [](auto t0) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
+    double t_vqkv = 0, t_aqkv = 0, t_attn = 0, t_vmlp = 0, t_amlp = 0;
     for (size_t index = 0; index < impl_->blocks.size(); ++index) {
-        impl_->blocks[index].forward(visual, sound, query, key, value, height * width,
-                                     video_rope, audio_rope, index + 1 < impl_->blocks.size());
+        if (!prof) {
+            impl_->blocks[index].forward(visual, sound, query, key, value, height * width,
+                                         video_rope, audio_rope, index + 1 < impl_->blocks.size());
+        } else {
+            const auto& blk = impl_->blocks[index];
+            const int tokens = static_cast<int>(visual.size(0));
+            const int prefix = height * width;
+            h3::gpu_sync(); auto t0 = now();
+            { auto inp = blk.video.qkv.forward(kernels::rms(visual, blk.video.modulation[0], prefix));
+              kernels::refiner_qkv(inp, blk.video.qnorm, blk.video.knorm, query, key, value, 0, video_rope); }
+            h3::gpu_sync(); t_vqkv += ms_since(t0); t0 = now();
+            { auto inp = blk.audio.qkv.forward(kernels::rms(sound, blk.audio.modulation[0]));
+              kernels::refiner_qkv(inp, blk.audio.qnorm, blk.audio.knorm, query, key, value, tokens, audio_rope); }
+            h3::gpu_sync(); t_aqkv += ms_since(t0); t0 = now();
+            auto attention = h3::hip::sdpa_rect_bf16_to_tokens(query, key, value);
+            h3::gpu_sync(); t_attn += ms_since(t0); t0 = now();
+            visual = blk.video.forward_mlp(visual, attention.slice_first_dim(0, tokens), prefix);
+            h3::gpu_sync(); t_vmlp += ms_since(t0); t0 = now();
+            if (index + 1 < impl_->blocks.size())
+                sound = blk.audio.forward_mlp(sound, attention.slice_first_dim(tokens, sound.size(0)), 0);
+            h3::gpu_sync(); t_amlp += ms_since(t0);
+        }
+    }
+    if (prof) {
+        std::fprintf(stderr, "[ref-prof] M_v=%d M_a=%d | v_qkv=%.1fms a_qkv=%.1fms attn=%.1fms v_mlp=%.1fms a_mlp=%.1fms\n",
+                     visual_tokens, sound_tokens, t_vqkv, t_aqkv, t_attn, t_vmlp, t_amlp);
     }
     return kernels::latent(impl_->output.forward(kernels::rms(visual, impl_->final_scale, height * width)), state.shape());
 }
@@ -282,7 +315,16 @@ Tensor AvatarRefiner::infer(const Tensor& video, const Tensor& audio, const Tens
         copy_rows(window, 0, pitch, model.previous_lr, 0, pixels, pixels, model.channels);
         copy_rows(window, pixels, pitch, video, 0, frames * pixels, frames * pixels, model.channels);
     }
+    const bool prof = std::getenv("LOCAVATAR_PROFILE") != nullptr;
+    if (prof) h3::gpu_sync();
+    const auto t_up0 = std::chrono::steady_clock::now();
     Tensor state = upscale(window);
+    if (prof) {
+        h3::gpu_sync();
+        double up_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_up0).count();
+        std::fprintf(stderr, "[ref-prof] upscale(%lldx%lldx%lld) = %.1f ms\n",
+                     (long long)window.size(2), (long long)window.size(3), (long long)window.size(4), up_ms);
+    }
 
     const int64_t hr_pixels = 4 * pixels, state_pitch = (body + 1) * hr_pixels;
     copy_rows(state, 0, state_pitch, reference, 0, hr_pixels, hr_pixels, model.channels);

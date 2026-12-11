@@ -37,8 +37,8 @@ public:
     std::vector<std::string> list_tensors() const;
 
     Tensor get_tensor(const std::string& name) const;
-    Tensor get_tensor_hip(const std::string& name) const;
-    Tensor get_tensor_cuda(const std::string& name) const { return get_tensor_hip(name); }
+    Tensor get_tensor_hip(const std::string& name, bool transient = false) const;
+    Tensor get_tensor_cuda(const std::string& name, bool transient = false) const { return get_tensor_hip(name, transient); }
 
 private:
     struct FileImpl;

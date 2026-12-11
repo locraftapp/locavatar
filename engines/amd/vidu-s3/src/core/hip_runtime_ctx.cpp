@@ -39,8 +39,10 @@ size_t compute_wddm_limit() {
 struct AllocatorState {
     std::mutex mu;
     std::multimap<size_t, void*> free_blocks;
+    std::multimap<size_t, void*> free_slabs;
     size_t live_bytes = 0;
     size_t cached_bytes = 0;
+    size_t slab_cached_bytes = 0;
     size_t peak_bytes = 0;
     size_t limit_bytes = compute_wddm_limit();
 
@@ -66,10 +68,21 @@ struct AllocatorState {
         cached_bytes = 0;
     }
 
+    void flush_slabs_locked() {
+        for (auto& [sz, ptr] : free_slabs) {
+            if (ptr) (void)hipFree(ptr);
+        }
+        free_slabs.clear();
+        slab_cached_bytes = 0;
+    }
+
     void* alloc_raw_locked(size_t aligned) {
         // First try to reclaim from free_blocks if total committed would exceed limit.
-        if (live_bytes + cached_bytes + aligned > limit_bytes && !free_blocks.empty()) {
+        if (live_bytes + cached_bytes + slab_cached_bytes + aligned > limit_bytes && !free_blocks.empty()) {
             flush_cache_locked();
+        }
+        if (live_bytes + cached_bytes + slab_cached_bytes + aligned > limit_bytes && !free_slabs.empty()) {
+            flush_slabs_locked();
         }
         if (live_bytes + aligned > limit_bytes) {
             // Also try releasing scratch buffers if that helps.
@@ -89,6 +102,7 @@ struct AllocatorState {
         hipError_t err = hipMalloc(&ptr, aligned);
         if (err != hipSuccess) {
             flush_cache_locked();
+            flush_slabs_locked();
             err = hipMalloc(&ptr, aligned);
         }
         hip_check(err, "hipMalloc");
@@ -143,12 +157,49 @@ void gpu_free(void* ptr, size_t bytes) {
 
     // Cache small/medium transient activation buffers (<= 128 MiB) up to kMaxCacheBytes.
     if (aligned <= (size_t{128} << 20) && s.cached_bytes + aligned <= kMaxCacheBytes &&
-        s.live_bytes + s.cached_bytes + aligned <= s.limit_bytes) {
+        s.live_bytes + s.cached_bytes + s.slab_cached_bytes + aligned <= s.limit_bytes) {
         s.free_blocks.emplace(aligned, ptr);
         s.cached_bytes += aligned;
     } else {
         (void)hipFree(ptr);
     }
+}
+
+std::shared_ptr<void> gpu_acquire_slab(size_t bytes) {
+    const size_t aligned = align_up(bytes);
+    auto& s = state();
+    void* ptr = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(s.mu);
+        auto it = s.free_slabs.find(aligned);
+        if (it != s.free_slabs.end()) {
+            ptr = it->second;
+            s.free_slabs.erase(it);
+            s.slab_cached_bytes -= aligned;
+            s.live_bytes += aligned;
+            if (s.live_bytes > s.peak_bytes) s.peak_bytes = s.live_bytes;
+        } else {
+            ptr = s.alloc_raw_locked(aligned);
+        }
+    }
+    return std::shared_ptr<void>(ptr, [aligned](void* p) {
+        if (!p) return;
+        auto& st = state();
+        std::lock_guard<std::mutex> lock(st.mu);
+        if (st.live_bytes >= aligned) st.live_bytes -= aligned;
+        else st.live_bytes = 0;
+        // Retain standard large weight slabs (>= 256 MiB, up to 12 GiB pooled) across sequential model
+        // stages so WDDM never suffers fragmentation / slow-segment demotion from hipMalloc/hipFree churn.
+        constexpr size_t kMaxSlabPoolBytes = size_t{12} << 30;
+        if (aligned >= (size_t{256} << 20) &&
+            st.slab_cached_bytes + aligned <= kMaxSlabPoolBytes &&
+            st.live_bytes + st.cached_bytes + st.slab_cached_bytes + aligned <= st.limit_bytes) {
+            st.free_slabs.emplace(aligned, p);
+            st.slab_cached_bytes += aligned;
+        } else {
+            (void)hipFree(p);
+        }
+    });
 }
 
 void release_gpu_cache(bool release_scratch) {

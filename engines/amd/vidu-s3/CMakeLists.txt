@@ -13,6 +13,7 @@ set(VIDU_TOKENIZER_ROOT "${CMAKE_SOURCE_DIR}/engines/nvidia/vidu-s3/tokenizer")
 add_library(vidu_amd_hip STATIC
     src/core/hip_runtime_ctx.cpp
     src/core/tensor.cpp
+    src/hip/gfx1151_wmma.hip
     src/hip/hip_blas.hip
     src/hip/hip_conv.hip
     src/hip/vidu_avatar.hip

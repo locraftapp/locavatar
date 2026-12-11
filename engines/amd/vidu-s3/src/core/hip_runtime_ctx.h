@@ -4,6 +4,7 @@
 #include <hipblas/hipblas.h>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -33,6 +34,10 @@ hipblasHandle_t hipblas_handle();
 void* gpu_alloc(size_t bytes);
 void gpu_free(void* ptr, size_t bytes);
 void release_gpu_cache(bool release_scratch = false);
+
+// Acquire a reusable GPU arena slab (ref-counted; returned to pool when last Tensor dies).
+// Eliminates thousands of WDDM hipMalloc/hipFree calls across sequential model loads.
+std::shared_ptr<void> gpu_acquire_slab(size_t bytes);
 
 size_t gpu_live_bytes();
 size_t gpu_cached_bytes();

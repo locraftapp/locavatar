@@ -6,7 +6,10 @@
 #include <nlohmann/json.hpp>
 
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <stdexcept>
 #include <vector>
@@ -34,17 +37,19 @@ bool valid(const Tensor& tensor, const std::vector<int64_t>& shape, DataType typ
            tensor.shape() == shape;
 }
 
-Tensor weight(h3::SafetensorsLoader& checkpoint, const std::string& name, const std::vector<int64_t>& shape) {
+Tensor weight(h3::SafetensorsLoader& checkpoint, const std::string& name, const std::vector<int64_t>& shape,
+              bool transient = false) {
     if (checkpoint.tensor_dtype(name) != DataType::BF16 || checkpoint.tensor_shape(name) != shape)
         throw std::runtime_error("Invalid Avatar Mini backbone weight: " + name);
-    return checkpoint.get_tensor_hip(name);
+    return checkpoint.get_tensor_hip(name, transient);
 }
 
 struct Linear {
     Tensor matrix, bias;
-    Linear(h3::SafetensorsLoader& checkpoint, const std::string& name, int input, int output)
-        : matrix(weight(checkpoint, name + ".weight", {output, input})),
-          bias(weight(checkpoint, name + ".bias", {output})) {}
+    Linear(h3::SafetensorsLoader& checkpoint, const std::string& name, int input, int output,
+           bool transient = false)
+        : matrix(weight(checkpoint, name + ".weight", {output, input}, transient)),
+          bias(weight(checkpoint, name + ".bias", {output}, transient)) {}
 
     Tensor forward(const Tensor& input) const {
         return kernels::bf16_linear(input, matrix, bias);
@@ -64,8 +69,8 @@ struct Embedding {
 };
 
 Tensor time_features(h3::SafetensorsLoader& checkpoint) {
-    const Linear first(checkpoint, "timestep_embed.linear1", 256, hidden_size);
-    const Linear second(checkpoint, "timestep_embed.linear2", hidden_size, hidden_size);
+    const Linear first(checkpoint, "timestep_embed.linear1", 256, hidden_size, true);
+    const Linear second(checkpoint, "timestep_embed.linear2", hidden_size, hidden_size, true);
     Tensor features({int64_t(schedule.size()), 256}, DataType::BF16, Backend::CPU);
     auto* values = static_cast<uint16_t*>(features.data());
     for (size_t step = 0; step < schedule.size(); ++step) {
@@ -80,7 +85,7 @@ Tensor time_features(h3::SafetensorsLoader& checkpoint) {
 }
 
 Tensor modifiers(h3::SafetensorsLoader& checkpoint, const std::string& name, const Tensor& time, bool gated) {
-    const auto value = Linear(checkpoint, name, hidden_size, gated ? 4 * hidden_size : hidden_size).forward(time);
+    const auto value = Linear(checkpoint, name, hidden_size, gated ? 4 * hidden_size : hidden_size, true).forward(time);
     return kernels::to_bf16(kernels::modulation(value, gated)).reshape({value.numel() / hidden_size, hidden_size});
 }
 
@@ -392,6 +397,11 @@ Tensor AvatarBackbone::infer(const Tensor& video, const Tensor& caption, const T
         refs = model.video.forward(input);
     }
 
+    const bool prof = std::getenv("LOCAVATAR_PROFILE") != nullptr;
+    auto now = [] { return std::chrono::steady_clock::now(); };
+    auto ms_since = [](auto t0) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
+    if (prof) h3::gpu_sync();
+    auto tp0 = now();
     if (caption.defined() || model.caption_cache.empty()) {
         auto text = model.caption.forward(prompt);
         model.caption_cache.clear();
@@ -400,6 +410,7 @@ Tensor AvatarBackbone::infer(const Tensor& video, const Tensor& caption, const T
             model.caption_cache.push_back(model.layers[index].prepare_caption(text));
         }
     }
+    if (prof) { h3::gpu_sync(); std::fprintf(stderr, "[bb-prof] caption_cache=%.1fms", ms_since(tp0)); tp0 = now(); }
 
     auto sound = model.audio.forward(audio);
     std::vector<Conditions> conditions;
@@ -411,8 +422,10 @@ Tensor AvatarBackbone::infer(const Tensor& video, const Tensor& caption, const T
             audio_positions, audio_history, cached_history,
             reference_rope, current[index].audio, frames * height * width));
     }
+    if (prof) { h3::gpu_sync(); std::fprintf(stderr, " audio_prep=%.1fms", ms_since(tp0)); tp0 = now(); }
 
     const auto forward = [&](const Tensor& state, int step, bool write) {
+        auto tstep = now();
         auto value = model.video.forward(state);
         for (int index = 0; index < depth; ++index) {
             const bool need_out = (step != 0 || index + 1 < depth);
@@ -420,6 +433,7 @@ Tensor AvatarBackbone::infer(const Tensor& video, const Tensor& caption, const T
                 value, step, conditions[index], model.cache, index,
                 positions, history, write ? &current[index].video : nullptr, need_out);
         }
+        if (prof) { h3::gpu_sync(); std::fprintf(stderr, " step%d=%.1fms", step, ms_since(tstep)); }
         if (step == 0) return Tensor{};
         return model.final.forward(backbone::scaled_rms(value, model.final_scale.slice_first_dim(step, 1)));
     };
@@ -435,6 +449,7 @@ Tensor AvatarBackbone::infer(const Tensor& video, const Tensor& caption, const T
         }
         if (clean_sink) forward(kernels::to_bf16(state), 0, true);
     }
+    if (prof) std::fprintf(stderr, "\n");
     auto result = kernels::latent(kernels::to_bf16(state), {1, video_channels, frames, height, width});
     model.cache.push_back(std::move(current));
     if (model.cache.size() > sink_chunks + window_chunks) model.cache.erase(model.cache.begin() + sink_chunks);

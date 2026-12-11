@@ -46,6 +46,19 @@ Tensor Tensor::wrap(void* ptr, const std::vector<int64_t>& shape, DataType dtype
     return t;
 }
 
+Tensor Tensor::from_storage(std::shared_ptr<void> storage, void* ptr,
+                            const std::vector<int64_t>& shape, DataType dtype, Backend backend) {
+    Tensor t;
+    t.storage_ = std::move(storage);
+    t.shape_ = shape;
+    t.numel_ = compute_numel(shape);
+    t.dtype_ = dtype;
+    t.backend_ = backend;
+    t.device_ = 0;
+    t.data_ptr_ = ptr;
+    return t;
+}
+
 Tensor Tensor::reshape(const std::vector<int64_t>& new_shape) const {
     std::vector<int64_t> resolved = new_shape;
     int infer_idx = -1;

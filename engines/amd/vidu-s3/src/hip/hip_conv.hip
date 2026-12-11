@@ -1,4 +1,5 @@
 #include "hip/hip_ops.h"
+#include "hip/gfx1151_wmma.h"
 #include "core/hip_runtime_ctx.h"
 
 #include <hip/hip_bf16.h>
@@ -138,6 +139,77 @@ __global__ void scatter_3d_ncdhw_f32_kernel(const float* __restrict__ mat, const
     const int v_local = static_cast<int>(idx / Cout);
     const int co = static_cast<int>(idx % Cout);
     out[int64_t(co) * vol + (v0 + v_local)] = mat[idx] + (bias ? bias[co] : 0.f);
+}
+
+// Vectorized uint4 (8 elements = 16 bytes) im2col_2d_nhwc when Cin % 8 == 0
+__global__ void im2col_2d_nhwc_vec8_kernel(const uint4* __restrict__ in, uint4* __restrict__ col,
+                                           int H, int W, int Cin8, int Kh, int Kw,
+                                           int stride, int pad_t, int pad_l,
+                                           int out_H, int out_W, int p0, int chunk_p) {
+    const int K_col8 = Kh * Kw * Cin8;
+    const int64_t total = int64_t(chunk_p) * K_col8;
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int p_local = static_cast<int>(idx / K_col8);
+    const int rem = static_cast<int>(idx % K_col8);
+    const int c8 = rem % Cin8;
+    const int khw = rem / Cin8;
+    const int ky = khw / Kw;
+    const int kx = khw % Kw;
+    const int p = p0 + p_local;
+    const int n = p / (out_H * out_W);
+    const int rem_p = p % (out_H * out_W);
+    const int oy = rem_p / out_W;
+    const int ox = rem_p % out_W;
+    const int iy = oy * stride - pad_t + ky;
+    const int ix = ox * stride - pad_l + kx;
+    if (iy >= 0 && iy < H && ix >= 0 && ix < W) {
+        col[idx] = in[(((int64_t(n) * H + iy) * W + ix) * Cin8) + c8];
+    } else {
+        col[idx] = uint4{};
+    }
+}
+
+// Block-per-voxel vectorized uint4 (8 elements = 16 bytes) im2col_3d_ndhwc when Cin % 8 == 0.
+// Eliminates per-element 3D coordinate divisions for full memory bandwidth on LightVAE.
+__global__ void im2col_3d_ndhwc_vec8_kernel(const uint4* __restrict__ in, uint4* __restrict__ col,
+                                            int T, int H, int W, int Cin8, int Kt, int Kh, int Kw,
+                                            int pad_t, int pad_h, int pad_w,
+                                            int out_T, int out_H, int out_W, int v0, int chunk_v) {
+    const int v_local = blockIdx.x;
+    if (v_local >= chunk_v) return;
+    const int v = v0 + v_local;
+    const int hw = out_H * out_W;
+    const int vol = out_T * hw;
+    const int n = v / vol;
+    const int rem_v = v - n * vol;
+    const int ot = rem_v / hw;
+    const int rem_hw = rem_v - ot * hw;
+    const int oy = rem_hw / out_W;
+    const int ox = rem_hw - oy * out_W;
+
+    const int K_col8 = Kt * Kh * Kw * Cin8;
+    uint4* dst = col + int64_t(v_local) * K_col8;
+    const uint4* in_n = in + int64_t(n) * T * H * W * Cin8;
+
+    const int taps = Kt * Kh * Kw;
+    for (int idx = threadIdx.x; idx < K_col8; idx += blockDim.x) {
+        const int tap = idx / Cin8;
+        const int c8 = idx - tap * Cin8;
+        const int kt = tap / (Kh * Kw);
+        const int rem_k = tap - kt * (Kh * Kw);
+        const int ky = rem_k / Kw;
+        const int kx = rem_k - ky * Kw;
+        const int it = ot - pad_t + kt;
+        const int iy = oy - pad_h + ky;
+        const int ix = ox - pad_w + kx;
+        if (it >= 0 && it < T && iy >= 0 && iy < H && ix >= 0 && ix < W) {
+            dst[idx] = in_n[(((int64_t(it) * H + iy) * W + ix) * Cin8) + c8];
+        } else {
+            dst[idx] = uint4{};
+        }
+    }
+    (void)taps;
 }
 
 // ---- Conv2D NHWC im2col (BF16 or FP16): [chunk_p, Kh * Kw * Cin] ----
@@ -529,12 +601,16 @@ Tensor conv1d_bf16(const Tensor& x, const Tensor& w, const Tensor& bias,
                 im2col_1d_ncl_kernel<BF16><<<blocks_for(int64_t(cl) * K_col), kThreads>>>(
                     x_n, col_ptr, Cin, L, K, stride, padding, dilation, l0, cl, g_cin, g * g_cin);
                 check_launch("im2col_1d_bf16");
-                hipblas_check(hipblasGemmEx(
-                    hipblas_handle(), HIPBLAS_OP_T, HIPBLAS_OP_N,
-                    g_cout, cl, K_col,
-                    &one, w_g, HIP_R_16BF, K_col, col_ptr, HIP_R_16BF, K_col,
-                    &zero, mat_ptr, HIP_R_16BF, g_cout,
-                    HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT), "conv1d_bf16 GemmEx");
+                if (wmma::supported() && K_col >= 16 && int64_t(cl) * g_cout >= 256) {
+                    wmma::bf16_gemm_nt(col_ptr, w_g, nullptr, mat_ptr, cl, g_cout, K_col);
+                } else {
+                    hipblas_check(hipblasGemmEx(
+                        hipblas_handle(), HIPBLAS_OP_T, HIPBLAS_OP_N,
+                        g_cout, cl, K_col,
+                        &one, w_g, HIP_R_16BF, K_col, col_ptr, HIP_R_16BF, K_col,
+                        &zero, mat_ptr, HIP_R_16BF, g_cout,
+                        HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT), "conv1d_bf16 GemmEx");
+                }
                 scatter_1d_ncl_kernel<BF16><<<blocks_for(int64_t(cl) * g_cout), kThreads>>>(
                     mat_ptr, b_ptr, y_n, out_L, l0, cl, g_cout, g * g_cout);
                 check_launch("scatter_1d_bf16");
@@ -665,21 +741,33 @@ Tensor conv2d_bf16_nhwc(const Tensor& x, const Tensor& w_nhwc, const Tensor& bia
     auto* col_ptr = static_cast<BF16*>(gpu_im2col_scratch(size_t(max_chunk) * K_col * sizeof(BF16)));
     const float one = 1.f, zero = 0.f;
 
+    const bool use_wmma = wmma::supported() && K_col >= 16;
     for (int64_t p0 = 0; p0 < total_p; p0 += max_chunk) {
         const int cp = static_cast<int>(std::min<int64_t>(max_chunk, total_p - p0));
-        im2col_2d_nhwc_kernel<BF16><<<blocks_for(int64_t(cp) * K_col), kThreads>>>(
-            static_cast<const BF16*>(x.data()), col_ptr,
-            H, W, Cin, Kh, Kw, stride, pad_top, pad_left, out_H, out_W, static_cast<int>(p0), cp);
+        if (Cin % 8 == 0) {
+            im2col_2d_nhwc_vec8_kernel<<<blocks_for(int64_t(cp) * (K_col / 8)), kThreads>>>(
+                reinterpret_cast<const uint4*>(x.data()), reinterpret_cast<uint4*>(col_ptr),
+                H, W, Cin / 8, Kh, Kw, stride, pad_top, pad_left, out_H, out_W, static_cast<int>(p0), cp);
+        } else {
+            im2col_2d_nhwc_kernel<BF16><<<blocks_for(int64_t(cp) * K_col), kThreads>>>(
+                static_cast<const BF16*>(x.data()), col_ptr,
+                H, W, Cin, Kh, Kw, stride, pad_top, pad_left, out_H, out_W, static_cast<int>(p0), cp);
+        }
         check_launch("im2col_2d_bf16_nhwc");
-        hipblas_check(hipblasGemmEx(
-            hipblas_handle(), HIPBLAS_OP_T, HIPBLAS_OP_N,
-            Cout, cp, K_col,
-            &one, w_nhwc.data(), HIP_R_16BF, K_col,
-            col_ptr, HIP_R_16BF, K_col,
-            &zero, static_cast<BF16*>(out.data()) + p0 * Cout, HIP_R_16BF, Cout,
-            HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT), "conv2d_bf16_nhwc GemmEx");
+        if (use_wmma) {
+            wmma::bf16_gemm_nt(col_ptr, w_nhwc.data(), bias.data(),
+                               static_cast<BF16*>(out.data()) + p0 * Cout, cp, Cout, K_col);
+        } else {
+            hipblas_check(hipblasGemmEx(
+                hipblas_handle(), HIPBLAS_OP_T, HIPBLAS_OP_N,
+                Cout, cp, K_col,
+                &one, w_nhwc.data(), HIP_R_16BF, K_col,
+                col_ptr, HIP_R_16BF, K_col,
+                &zero, static_cast<BF16*>(out.data()) + p0 * Cout, HIP_R_16BF, Cout,
+                HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT), "conv2d_bf16_nhwc GemmEx");
+        }
     }
-    if (bias.defined()) {
+    if (!use_wmma && bias.defined()) {
         bias_bf16_cl_kernel<<<blocks_for(out.numel()), kThreads>>>(
             static_cast<BF16*>(out.data()), static_cast<const BF16*>(bias.data()), out.numel(), Cout);
         check_launch("conv2d_bf16_nhwc bias");
@@ -717,22 +805,35 @@ Tensor conv3d_bf16_ndhwc(const Tensor& x, const Tensor& w_ndhwc, const Tensor& b
     auto* col_ptr = static_cast<BF16*>(gpu_im2col_scratch(size_t(max_chunk) * K_col * sizeof(BF16)));
     const float one = 1.f, zero = 0.f;
 
+    const bool use_wmma = wmma::supported() && K_col >= 16;
     for (int64_t v0 = 0; v0 < total_v; v0 += max_chunk) {
         const int cv = static_cast<int>(std::min<int64_t>(max_chunk, total_v - v0));
-        im2col_3d_ndhwc_bf16_kernel<<<blocks_for(int64_t(cv) * K_col), kThreads>>>(
-            static_cast<const BF16*>(x.data()), col_ptr,
-            T, H, W, Cin, Kt, Kh, Kw, pad_t, pad_h, pad_w,
-            out_T, out_H, out_W, static_cast<int>(v0), cv);
+        if (Cin % 8 == 0) {
+            im2col_3d_ndhwc_vec8_kernel<<<cv, kThreads>>>(
+                reinterpret_cast<const uint4*>(x.data()), reinterpret_cast<uint4*>(col_ptr),
+                T, H, W, Cin / 8, Kt, Kh, Kw, pad_t, pad_h, pad_w,
+                out_T, out_H, out_W, static_cast<int>(v0), cv);
+        } else {
+            im2col_3d_ndhwc_bf16_kernel<<<blocks_for(int64_t(cv) * K_col), kThreads>>>(
+                static_cast<const BF16*>(x.data()), col_ptr,
+                T, H, W, Cin, Kt, Kh, Kw, pad_t, pad_h, pad_w,
+                out_T, out_H, out_W, static_cast<int>(v0), cv);
+        }
         check_launch("im2col_3d_bf16_ndhwc");
-        hipblas_check(hipblasGemmEx(
-            hipblas_handle(), HIPBLAS_OP_T, HIPBLAS_OP_N,
-            Cout, cv, K_col,
-            &one, w_ndhwc.data(), HIP_R_16BF, K_col,
-            col_ptr, HIP_R_16BF, K_col,
-            &zero, static_cast<BF16*>(out.data()) + v0 * Cout, HIP_R_16BF, Cout,
-            HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT), "conv3d_bf16_ndhwc GemmEx");
+        if (use_wmma) {
+            wmma::bf16_gemm_nt(col_ptr, w_ndhwc.data(), bias.data(),
+                               static_cast<BF16*>(out.data()) + v0 * Cout, cv, Cout, K_col);
+        } else {
+            hipblas_check(hipblasGemmEx(
+                hipblas_handle(), HIPBLAS_OP_T, HIPBLAS_OP_N,
+                Cout, cv, K_col,
+                &one, w_ndhwc.data(), HIP_R_16BF, K_col,
+                col_ptr, HIP_R_16BF, K_col,
+                &zero, static_cast<BF16*>(out.data()) + v0 * Cout, HIP_R_16BF, Cout,
+                HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT), "conv3d_bf16_ndhwc GemmEx");
+        }
     }
-    if (bias.defined()) {
+    if (!use_wmma && bias.defined()) {
         bias_bf16_cl_kernel<<<blocks_for(out.numel()), kThreads>>>(
             static_cast<BF16*>(out.data()), static_cast<const BF16*>(bias.data()), out.numel(), Cout);
         check_launch("conv3d_bf16_ndhwc bias");
@@ -754,7 +855,20 @@ void conv2d_fp16_nhwc_into(const Tensor& x, const Tensor& w_nhwc, const Tensor& 
     const int64_t total_p = int64_t(N) * out_H * out_W;
     const float one = 1.f, zero = 0.f;
 
+    if (Kh == 3 && Kw == 3 && pad == 1 && wmma::supported() &&
+        (Cin == 16 || Cin == 32 || Cin == 48 || Cin == 64)) {
+        if (wmma::direct_conv3x3_fp16_nhwc(x.data(), w_nhwc.data(), bias.data(), out.data(),
+                                           N, H, W, Cin, Cout, apply_lrelu, slope)) {
+            return;
+        }
+    }
+
     if (Kh == 1 && Kw == 1 && pad == 0) {
+        if (wmma::supported() && Cin >= 16) {
+            wmma::fp16_gemm_nt(x.data(), w_nhwc.data(), bias.data(), out.data(),
+                               static_cast<int>(total_p), Cout, Cin, apply_lrelu, slope);
+            return;
+        }
         hipblas_check(hipblasGemmEx(
             hipblas_handle(), HIPBLAS_OP_T, HIPBLAS_OP_N,
             Cout, static_cast<int>(total_p), Cin,
@@ -764,22 +878,35 @@ void conv2d_fp16_nhwc_into(const Tensor& x, const Tensor& w_nhwc, const Tensor& 
             HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT), "conv2d_fp16_1x1");
     } else {
         const int K_col = Kh * Kw * Cin;
+        const bool use_wmma = wmma::supported() && K_col >= 16;
         const int max_chunk = std::max(1, static_cast<int>(std::min<int64_t>(total_p, kMaxIm2ColBytes / std::max<size_t>(1, size_t(K_col) * sizeof(FP16)))));
         auto* col_ptr = static_cast<FP16*>(gpu_im2col_scratch(size_t(max_chunk) * K_col * sizeof(FP16)));
         for (int64_t p0 = 0; p0 < total_p; p0 += max_chunk) {
             const int cp = static_cast<int>(std::min<int64_t>(max_chunk, total_p - p0));
-            im2col_2d_nhwc_kernel<FP16><<<blocks_for(int64_t(cp) * K_col), kThreads>>>(
-                static_cast<const FP16*>(x.data()), col_ptr,
-                H, W, Cin, Kh, Kw, 1, pad, pad, out_H, out_W, static_cast<int>(p0), cp);
+            if (Cin % 8 == 0) {
+                im2col_2d_nhwc_vec8_kernel<<<blocks_for(int64_t(cp) * (K_col / 8)), kThreads>>>(
+                    reinterpret_cast<const uint4*>(x.data()), reinterpret_cast<uint4*>(col_ptr),
+                    H, W, Cin / 8, Kh, Kw, 1, pad, pad, out_H, out_W, static_cast<int>(p0), cp);
+            } else {
+                im2col_2d_nhwc_kernel<FP16><<<blocks_for(int64_t(cp) * K_col), kThreads>>>(
+                    static_cast<const FP16*>(x.data()), col_ptr,
+                    H, W, Cin, Kh, Kw, 1, pad, pad, out_H, out_W, static_cast<int>(p0), cp);
+            }
             check_launch("im2col_2d_fp16_nhwc");
-            hipblas_check(hipblasGemmEx(
-                hipblas_handle(), HIPBLAS_OP_T, HIPBLAS_OP_N,
-                Cout, cp, K_col,
-                &one, w_nhwc.data(), HIP_R_16F, K_col,
-                col_ptr, HIP_R_16F, K_col,
-                &zero, static_cast<FP16*>(out.data()) + p0 * Cout, HIP_R_16F, Cout,
-                HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT), "conv2d_fp16_nhwc GemmEx");
+            if (use_wmma) {
+                wmma::fp16_gemm_nt(col_ptr, w_nhwc.data(), bias.data(),
+                                   static_cast<FP16*>(out.data()) + p0 * Cout, cp, Cout, K_col, apply_lrelu, slope);
+            } else {
+                hipblas_check(hipblasGemmEx(
+                    hipblas_handle(), HIPBLAS_OP_T, HIPBLAS_OP_N,
+                    Cout, cp, K_col,
+                    &one, w_nhwc.data(), HIP_R_16F, K_col,
+                    col_ptr, HIP_R_16F, K_col,
+                    &zero, static_cast<FP16*>(out.data()) + p0 * Cout, HIP_R_16F, Cout,
+                    HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT), "conv2d_fp16_nhwc GemmEx");
+            }
         }
+        if (use_wmma) return;
     }
     if (bias.defined() || apply_lrelu) {
         bias_lrelu_fp16_kernel<<<blocks_for(out.numel()), kThreads>>>(
