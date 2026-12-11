@@ -11,8 +11,6 @@ import {
 } from "../lib/platform";
 
 export interface LauncherConfig {
-  pythonPath: string;
-  scriptPath: string;
   enginePath: string;
   workDir: string;
   imagePath: string;
@@ -59,8 +57,6 @@ export function SettingsView({
     setError(null);
     try {
       const st = await startBackend({
-        python_path: launcher.pythonPath,
-        script_path: launcher.scriptPath,
         engine_path: launcher.enginePath,
         model_root: modelRoot,
         image_path: launcher.imagePath,
@@ -122,24 +118,6 @@ export function SettingsView({
             {backendState.running && (
               <span className="lc-badge success">PID {backendState.pid}</span>
             )}
-          </div>
-
-          <div className="lc-field">
-            <label className="lc-label">{t(locale, "pythonPath")}</label>
-            <input
-              className="lc-input"
-              value={launcher.pythonPath}
-              onChange={(e) => onChangeLauncher({ ...launcher, pythonPath: e.target.value })}
-            />
-          </div>
-
-          <div className="lc-field">
-            <label className="lc-label">{t(locale, "scriptPath")}</label>
-            <input
-              className="lc-input"
-              value={launcher.scriptPath}
-              onChange={(e) => onChangeLauncher({ ...launcher, scriptPath: e.target.value })}
-            />
           </div>
 
           <div className="lc-field">

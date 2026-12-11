@@ -1,35 +1,44 @@
+mod asr;
+mod llm;
+mod portrait;
+mod sentencepiece;
+mod server;
+mod tts;
+mod vad;
+mod worker;
+
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
+use server::{start_http_server, EnginePaths, NativeEngineState};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use tauri::{Manager, State};
+use tokio::task::JoinHandle;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
-const MAX_LOG_LINES: usize = 500;
-
-struct BackendRuntime {
-    child: Option<Child>,
+struct NativeHost {
+    engine_state: Option<Arc<NativeEngineState>>,
+    server_task: Option<JoinHandle<()>>,
     running: bool,
     endpoint: String,
-    logs: VecDeque<String>,
+    logs: Vec<String>,
 }
 
-impl Default for BackendRuntime {
+impl Default for NativeHost {
     fn default() -> Self {
         Self {
-            child: None,
+            engine_state: None,
+            server_task: None,
             running: false,
             endpoint: "http://127.0.0.1:8894".to_string(),
-            logs: VecDeque::with_capacity(MAX_LOG_LINES),
+            logs: Vec::new(),
         }
     }
 }
 
-type SharedRuntime = Arc<Mutex<BackendRuntime>>;
+type SharedHost = Arc<Mutex<NativeHost>>;
 
 #[derive(Serialize)]
 pub struct PlatformInfo {
@@ -47,14 +56,11 @@ pub struct BackendState {
 }
 
 #[derive(Deserialize)]
-pub struct StartBackendArgs {
-    pub python_path: String,
-    pub script_path: String,
+pub struct StartNativeArgs {
     pub engine_path: String,
     pub model_root: String,
     pub image_path: String,
     pub work_dir: String,
-    pub host: Option<String>,
     pub port: Option<u16>,
 }
 
@@ -66,15 +72,6 @@ pub struct ModelComponentStatus {
     pub rel_path: String,
     pub exists: bool,
     pub size_bytes: u64,
-}
-
-fn push_log(runtime: &SharedRuntime, line: String) {
-    if let Ok(mut guard) = runtime.lock() {
-        if guard.logs.len() >= MAX_LOG_LINES {
-            guard.logs.pop_front();
-        }
-        guard.logs.push_back(line);
-    }
 }
 
 fn dir_size(path: &Path) -> u64 {
@@ -99,7 +96,7 @@ fn probe_gpu_summary() -> (String, String) {
         if let Ok(out) = Command::new("sysctl").args(["-n", "machdep.cpu.brand_string"]).output() {
             let brand = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !brand.is_empty() {
-                return (brand, "Apple Silicon (MLX / Metal)".to_string());
+                return (brand, "Apple Silicon (Metal)".to_string());
             }
         }
         return ("Apple Silicon".to_string(), "Metal".to_string());
@@ -110,7 +107,7 @@ fn probe_gpu_summary() -> (String, String) {
         let mut cmd = Command::new("nvidia-smi");
         cmd.args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"]);
         #[cfg(target_os = "windows")]
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        cmd.creation_flags(0x08000000);
         if let Ok(out) = cmd.output() {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
@@ -128,7 +125,7 @@ fn probe_gpu_summary() -> (String, String) {
                 }
             }
         }
-        ("CPU / Auto".to_string(), "Local".to_string())
+        ("CPU / Auto".to_string(), "Native".to_string())
     }
 }
 
@@ -176,121 +173,91 @@ fn inspect_models(model_root: String) -> Vec<ModelComponentStatus> {
 }
 
 #[tauri::command]
-fn get_backend_state(state: State<'_, SharedRuntime>) -> BackendState {
-    let mut guard = state.lock().expect("runtime lock poisoned");
-    let mut pid = None;
-    if let Some(child) = guard.child.as_mut() {
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                guard.running = false;
-                guard.child = None;
-            }
-            Ok(None) => {
-                guard.running = true;
-                pid = Some(child.id());
-            }
-            Err(_) => {
-                guard.running = false;
-                guard.child = None;
-            }
-        }
-    }
+fn get_backend_state(state: State<'_, SharedHost>) -> BackendState {
+    let guard = state.lock().expect("host lock poisoned");
     BackendState {
         running: guard.running,
         endpoint: guard.endpoint.clone(),
-        pid,
+        pid: if guard.running { Some(std::process::id()) } else { None },
     }
 }
 
 #[tauri::command]
-fn get_backend_logs(state: State<'_, SharedRuntime>) -> Vec<String> {
-    let guard = state.lock().expect("runtime lock poisoned");
-    guard.logs.iter().cloned().collect()
+async fn get_backend_logs(state: State<'_, SharedHost>) -> Result<Vec<String>, String> {
+    let (base_logs, engine_state) = {
+        let guard = state.lock().map_err(|e| e.to_string())?;
+        (guard.logs.clone(), guard.engine_state.clone())
+    };
+    if let Some(es) = engine_state {
+        let mut combined = base_logs;
+        let engine_logs = es.logs.lock().await.clone();
+        combined.extend(engine_logs);
+        return Ok(combined);
+    }
+    Ok(base_logs)
 }
 
 #[tauri::command]
-fn start_backend(state: State<'_, SharedRuntime>, args: StartBackendArgs) -> Result<BackendState, String> {
-    let host = args.host.unwrap_or_else(|| "127.0.0.1".to_string());
+async fn start_backend(state: State<'_, SharedHost>, args: StartNativeArgs) -> Result<BackendState, String> {
     let port = args.port.unwrap_or(8894);
-    let endpoint = format!("http://{}:{}", host, port);
+    let endpoint = format!("http://127.0.0.1:{}", port);
 
     {
         let mut guard = state.lock().map_err(|e| e.to_string())?;
-        if let Some(mut existing) = guard.child.take() {
-            let _ = existing.kill();
-            let _ = existing.wait();
+        if let Some(handle) = guard.server_task.take() {
+            handle.abort();
         }
+        guard.engine_state = None;
+        guard.running = false;
         guard.logs.clear();
-        guard.endpoint = endpoint.clone();
+        guard.logs.push(format!("[native] Starting LocAvatar native server on {}", endpoint));
     }
 
-    let mut cmd = Command::new(&args.python_path);
-    cmd.arg(&args.script_path)
-        .arg("--engine")
-        .arg(&args.engine_path)
-        .arg("--models")
-        .arg(&args.model_root)
-        .arg("--image")
-        .arg(&args.image_path)
-        .arg("--work")
-        .arg(&args.work_dir)
-        .arg("--host")
-        .arg(&host)
-        .arg("--port")
-        .arg(port.to_string())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let paths = EnginePaths {
+        engine_path: PathBuf::from(&args.engine_path),
+        model_root: PathBuf::from(&args.model_root),
+        image_path: PathBuf::from(&args.image_path),
+        work_dir: PathBuf::from(&args.work_dir),
+    };
 
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    let engine_state = NativeEngineState::new(paths);
+    let engine_init = engine_state.clone();
+    let engine_srv = engine_state.clone();
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn backend: {}", e))?;
-
-    let pid = child.id();
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-
-    let runtime_out = state.inner().clone();
-    if let Some(out) = stdout {
-        std::thread::spawn(move || {
-            let reader = BufReader::new(out);
-            for line in reader.lines().map_while(Result::ok) {
-                push_log(&runtime_out, format!("[stdout] {}", line));
+    let server_task = tauri::async_runtime::spawn(async move {
+        let init_handle = tauri::async_runtime::spawn(async move {
+            if let Err(e) = engine_init.initialize().await {
+                *engine_init.phase.write().await = "error".to_string();
+                *engine_init.error.write().await = Some(e.clone());
+                engine_init.log(format!("[error] {}", e)).await;
             }
         });
-    }
-
-    let runtime_err = state.inner().clone();
-    if let Some(err) = stderr {
-        std::thread::spawn(move || {
-            let reader = BufReader::new(err);
-            for line in reader.lines().map_while(Result::ok) {
-                push_log(&runtime_err, format!("[stderr] {}", line));
-            }
-        });
-    }
+        let _ = start_http_server(engine_srv, port).await;
+        init_handle.abort();
+    });
 
     let mut guard = state.lock().map_err(|e| e.to_string())?;
-    guard.child = Some(child);
+    guard.engine_state = Some(engine_state);
+    guard.server_task = Some(server_task);
     guard.running = true;
+    guard.endpoint = endpoint.clone();
 
     Ok(BackendState {
         running: true,
         endpoint,
-        pid: Some(pid),
+        pid: Some(std::process::id()),
     })
 }
 
 #[tauri::command]
-fn stop_backend(state: State<'_, SharedRuntime>) -> Result<(), String> {
+fn stop_backend(state: State<'_, SharedHost>) -> Result<(), String> {
     let mut guard = state.lock().map_err(|e| e.to_string())?;
-    if let Some(mut child) = guard.child.take() {
-        let _ = child.kill();
-        let _ = child.wait();
+    if let Some(handle) = guard.server_task.take() {
+        handle.abort();
     }
+    guard.engine_state = None;
     guard.running = false;
+    guard.logs.push("[native] Stopped native server.".to_string());
     Ok(())
 }
 
@@ -308,12 +275,12 @@ fn open_path_in_explorer(path: String) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let runtime: SharedRuntime = Arc::new(Mutex::new(BackendRuntime::default()));
-    let runtime_on_exit = runtime.clone();
+    let host: SharedHost = Arc::new(Mutex::new(NativeHost::default()));
+    let host_on_exit = host.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(runtime)
+        .manage(host)
         .invoke_handler(tauri::generate_handler![
             get_platform_info,
             inspect_models,
@@ -326,11 +293,11 @@ pub fn run() {
         .on_window_event(move |window, event| {
             if let tauri::WindowEvent::Destroyed = event {
                 if window.label() == "main" {
-                    if let Ok(mut guard) = runtime_on_exit.lock() {
-                        if let Some(mut child) = guard.child.take() {
-                            let _ = child.kill();
-                            let _ = child.wait();
+                    if let Ok(mut guard) = host_on_exit.lock() {
+                        if let Some(handle) = guard.server_task.take() {
+                            handle.abort();
                         }
+                        guard.engine_state = None;
                         guard.running = false;
                     }
                 }

@@ -10,8 +10,6 @@ import { LauncherConfig, SettingsView } from "./views/SettingsView";
 import { VoicesView } from "./views/VoicesView";
 
 const DEFAULT_LAUNCHER: LauncherConfig = {
-  pythonPath: "python3",
-  scriptPath: "apps/web/server/vidu_live.py",
   enginePath: "build-sm75/vidu_generate",
   workDir: ".locavatar-work",
   imagePath: "assets/portrait.png",

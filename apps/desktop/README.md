@@ -4,7 +4,7 @@ Cross-platform desktop GUI for **LocAvatar**, targeting **Linux**, **Windows**, 
 
 - Visual design tokens & layout follow `locraft-app-macos` (`m5pro-dev` branch, `docs/ui-replication/`).
 - Native host architecture follows `locraft-app-windows` (`Tauri 2` + Rust process/model management).
-- Real-time avatar streaming, voice cloning, and LLM dialogue connect to `apps/web/server/vidu_live.py`.
+- **Zero-Python Native Runtime**: All VAD (`Silero`), ASR (`SenseVoice`), TTS & voice cloning (`MOSS-TTS-Nano`), SentencePiece tokenization, portrait resizing/blurring, LLM SSE streaming, and `vidu_generate --live-worker` orchestration run natively inside the Rust Tauri backend (`ort` + `axum` WebSocket), with no Python dependency.
 
 ---
 

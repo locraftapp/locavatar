@@ -14,13 +14,10 @@ export interface BackendState {
 }
 
 export interface StartBackendArgs {
-  python_path: string;
-  script_path: string;
   engine_path: string;
   model_root: string;
   image_path: string;
   work_dir: string;
-  host?: string;
   port?: number;
 }
 

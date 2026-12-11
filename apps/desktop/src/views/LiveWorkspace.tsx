@@ -63,10 +63,16 @@ export function LiveWorkspace({
   const [showLlmModal, setShowLlmModal] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const micProcRef = useRef<ScriptProcessorNode | null>(null);
+  const nextAudioTimeRef = useRef<number>(0);
   const micStreamRef = useRef<MediaStream | null>(null);
   const endpointAtRef = useRef<number>(0);
+  const [nativeStreamActive, setNativeStreamActive] = useState(false);
 
   useEffect(() => {
     if (status) {
@@ -164,6 +170,134 @@ export function LiveWorkspace({
     }
   }
 
+  function renderNativeAvPacket(buf: ArrayBuffer) {
+    const view = new DataView(buf);
+    if (view.byteLength < 17 || view.getUint8(0) !== 0x01) return;
+    const width = view.getUint32(1, true);
+    const height = view.getUint32(5, true);
+    const rgbLen = view.getUint32(9, true);
+    const pcmLen = view.getUint32(13, true);
+
+    const canvas = canvasRef.current;
+    if (canvas && rgbLen === width * height * 3) {
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+      }
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        const imgData = ctx.createImageData(width, height);
+        const rgb = new Uint8Array(buf, 17, rgbLen);
+        const dst = imgData.data;
+        for (let i = 0, j = 0; i < rgbLen; i += 3, j += 4) {
+          dst[j] = rgb[i];
+          dst[j + 1] = rgb[i + 1];
+          dst[j + 2] = rgb[i + 2];
+          dst[j + 3] = 255;
+        }
+        ctx.putImageData(imgData, 0, 0);
+      }
+    }
+
+    const actx = audioCtxRef.current;
+    if (actx && pcmLen >= 4) {
+      const pcmOffset = 17 + rgbLen;
+      const samples = pcmLen / 4; // 48kHz stereo i16
+      const audioBuf = actx.createBuffer(2, samples, 48000);
+      const ch0 = audioBuf.getChannelData(0);
+      const ch1 = audioBuf.getChannelData(1);
+      for (let i = 0; i < samples; i++) {
+        ch0[i] = view.getInt16(pcmOffset + i * 4, true) / 32768.0;
+        ch1[i] = view.getInt16(pcmOffset + i * 4 + 2, true) / 32768.0;
+      }
+      const src = actx.createBufferSource();
+      src.buffer = audioBuf;
+      src.connect(actx.destination);
+      const now = actx.currentTime;
+      const startAt = Math.max(now + 0.02, nextAudioTimeRef.current);
+      src.start(startAt);
+      nextAudioTimeRef.current = startAt + audioBuf.duration;
+    }
+  }
+
+  function startNativeWs(mic: MediaStream): Promise<boolean> {
+    return new Promise((resolve) => {
+      const httpUrl = buildApiUrl(endpoint, "/api/avatar-live/native-ws");
+      const wsUrl = httpUrl.startsWith("http")
+        ? httpUrl.replace(/^http/, "ws")
+        : `${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}${httpUrl}`;
+
+      const ws = new WebSocket(wsUrl);
+      ws.binaryType = "arraybuffer";
+      let settled = false;
+
+      ws.onopen = () => {
+        settled = true;
+        wsRef.current = ws;
+        setNativeStreamActive(true);
+
+        const actx = new AudioContext({ sampleRate: 48000 });
+        audioCtxRef.current = actx;
+        nextAudioTimeRef.current = actx.currentTime;
+
+        const micSrc = actx.createMediaStreamSource(mic);
+        const proc = actx.createScriptProcessor(1024, 1, 1);
+        micProcRef.current = proc;
+        const ratio = actx.sampleRate / 16000;
+        proc.onaudioprocess = (ev) => {
+          if (ws.readyState !== WebSocket.OPEN) return;
+          const input = ev.inputBuffer.getChannelData(0);
+          const outLen = Math.floor(input.length / ratio);
+          const out = new Int16Array(outLen);
+          for (let i = 0; i < outLen; i++) {
+            const s = Math.max(-1, Math.min(1, input[Math.floor(i * ratio)]));
+            out[i] = s < 0 ? s * 32768 : s * 32767;
+          }
+          ws.send(out.buffer);
+        };
+        micSrc.connect(proc);
+        proc.connect(actx.destination);
+
+        const activeLlm = llmModels.find((m) => m.id === selectedLlmId) ?? null;
+        ws.send(
+          JSON.stringify({
+            type: "start",
+            language,
+            llm: activeLlm
+              ? {
+                  endpoint: activeLlm.endpoint,
+                  model: activeLlm.model,
+                  api_key: activeLlm.api_key,
+                }
+              : null,
+          })
+        );
+        resolve(true);
+      };
+
+      ws.onmessage = (ev) => {
+        if (typeof ev.data === "string") {
+          handleDataEvent(ev.data);
+        } else if (ev.data instanceof ArrayBuffer) {
+          renderNativeAvPacket(ev.data);
+        }
+      };
+
+      ws.onerror = () => {
+        if (!settled) {
+          settled = true;
+          resolve(false);
+        }
+      };
+
+      ws.onclose = () => {
+        if (settled) {
+          stopCall();
+        }
+      };
+    });
+  }
+
   async function startCall() {
     if (!online || callState !== "idle") return;
     setErrorMsg(null);
@@ -173,6 +307,15 @@ export function LiveWorkspace({
       const mic = await navigator.mediaDevices.getUserMedia({ audio: true });
       micStreamRef.current = mic;
 
+      // Prefer native zero-Python WebSocket stream when available
+      const okNative = await startNativeWs(mic);
+      if (okNative) {
+        setCallState("connected");
+        setLivePhase("ready");
+        return;
+      }
+
+      // Fallback to WebRTC for remote vidu_live.py bridge
       const pc = new RTCPeerConnection({ iceServers: [] });
       pcRef.current = pc;
 
@@ -230,6 +373,23 @@ export function LiveWorkspace({
   }
 
   function stopCall() {
+    if (wsRef.current) {
+      try {
+        wsRef.current.send(JSON.stringify({ type: "stop" }));
+      } catch {
+        // ignore
+      }
+      wsRef.current.close();
+      wsRef.current = null;
+    }
+    micProcRef.current?.disconnect();
+    micProcRef.current = null;
+    if (audioCtxRef.current) {
+      void audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+    setNativeStreamActive(false);
+
     pcRef.current?.close();
     pcRef.current = null;
     micStreamRef.current?.getTracks().forEach((tr) => tr.stop());
@@ -490,8 +650,14 @@ export function LiveWorkspace({
           <video
             ref={videoRef}
             className="stage-video"
+            style={{ display: nativeStreamActive ? "none" : "block" }}
             playsInline
             poster={posterUrl}
+          />
+          <canvas
+            ref={canvasRef}
+            className="stage-video"
+            style={{ display: nativeStreamActive ? "block" : "none" }}
           />
 
           {!online && (
