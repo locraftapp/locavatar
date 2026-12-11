@@ -54,7 +54,7 @@ class H3BundlePaths:
         return paths
 
 
-def resolve_dit(root: Path, variant: str = "nvfp4-dwd", explicit_dit: Path | None = None) -> Path:
+def resolve_dit(root: Path, variant: str = "nvfp4-base", explicit_dit: Path | None = None) -> Path:
     if explicit_dit is not None:
         return explicit_dit.resolve()
     rel = DIT_VARIANTS.get(variant, variant)
@@ -86,7 +86,7 @@ def resolve_lora(root: Path, lora: str | Path | None) -> Path | None:
 def resolve_bundle(
     root: Path | None = None,
     *,
-    variant: str = "nvfp4-dwd",
+    variant: str = "nvfp4-base",
     explicit_dit: Path | None = None,
     lora: str | Path | None = None,
     vae: str = "fast8",
@@ -149,7 +149,7 @@ def inspect_bundle(root: Path) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Inspect SenseNova-Realita-V1.0 (H3) model bundle.")
     parser.add_argument("--models", type=Path, default=DEFAULT_H3_MODEL_ROOT)
-    parser.add_argument("--variant", default="nvfp4-dwd")
+    parser.add_argument("--variant", default="nvfp4-base")
     parser.add_argument("--lora", default=None)
     parser.add_argument("--vae", choices=("fast8", "full"), default="fast8")
     parser.add_argument("--inspect", action="store_true")

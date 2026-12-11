@@ -198,7 +198,7 @@ def main() -> None:
     ap.add_argument("--mode", choices=("streaming", "offline"), default="streaming")
     ap.add_argument("--models", type=Path, default=DEFAULT_H3_MODEL_ROOT,
                     help=f"H3 ComfyUI model root (default: {DEFAULT_H3_MODEL_ROOT})")
-    ap.add_argument("--variant", default="nvfp4-dwd",
+    ap.add_argument("--variant", default="nvfp4-base",
                     help=f"DiT variant ({', '.join(DIT_VARIANTS)}) or filename under diffusion_models/")
     ap.add_argument("--dit", type=Path, default=None, help="Explicit path to DiT .safetensors (overrides --variant)")
     ap.add_argument("--lora", default=None,
@@ -221,13 +221,13 @@ def main() -> None:
     ap.add_argument("--width", type=int, default=512)
     ap.add_argument("--height", type=int, default=288)
     ap.add_argument("--frames", type=int, default=68, help="17*k (DWD streaming) or 17*k+5 (VAE/offline)")
-    ap.add_argument("--steps", type=int, default=2)
-    ap.add_argument("--schedule", default="piflow", choices=("piflow", "flow", "h3"))
-    ap.add_argument("--sampler", default="euler", choices=("euler", "renoise"))
-    ap.add_argument("--video-shift", type=float, default=12.0)
+    ap.add_argument("--steps", type=int, default=4)
+    ap.add_argument("--schedule", default="euler", choices=("euler", "piflow", "flow", "h3"))
+    ap.add_argument("--sampler", default="renoise", choices=("euler", "renoise"))
+    ap.add_argument("--video-shift", type=float, default=5.0)
     ap.add_argument("--audio-shift", type=float, default=3.0)
     ap.add_argument("--math-mode", default="auto", choices=("auto", "nvfp4", "int8", "fp8", "bf16"))
-    ap.add_argument("--attention-backend", default="flash-bf16", choices=("flash-bf16", "sage-int8"))
+    ap.add_argument("--attention-backend", default="sage-int8", choices=("flash-bf16", "sage-int8"))
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--no-audio", action="store_true")
     ap.add_argument("--dit-weight-cache-mib", type=int, default=20480)
