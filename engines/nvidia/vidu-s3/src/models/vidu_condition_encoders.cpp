@@ -95,11 +95,9 @@ public:
                     tensor = unpack(tensor, sc, key);
                 }
             }
-            if (use_mxfp8) {
-                for (auto it = values_.begin(); it != values_.end(); ) {
-                    if (it->first.ends_with(".weight_scale") || !it->second.defined()) it = values_.erase(it);
-                    else ++it;
-                }
+            for (auto it = values_.begin(); it != values_.end(); ) {
+                if (it->first.ends_with(".weight_scale") || !it->second.defined()) it = values_.erase(it);
+                else ++it;
             }
         }
     }

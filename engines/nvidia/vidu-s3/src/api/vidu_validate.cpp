@@ -51,8 +51,28 @@ void validate(const Forward& forward, const vidu::Tensor& input, const char* out
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string(argv[1]) == "--probe") {
+            int device_count = 0, major = 0, minor = 0;
+            size_t free_mem = 0, total_mem = 0;
+            if (cudaGetDeviceCount(&device_count) == cudaSuccess && device_count > 0) {
+                cudaSetDevice(0);
+                cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
+                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0);
+                cudaMemGetInfo(&free_mem, &total_mem);
+            }
+            std::cout << nlohmann::json{
+                {"device_count", device_count},
+                {"compute_major", major},
+                {"compute_minor", minor},
+                {"total_vram_bytes", total_mem},
+                {"free_vram_bytes", free_mem},
+                {"mxfp8_supported", vidu::mxfp8_supported()}
+            }.dump() << '\n';
+            return 0;
+        }
         if ((argc != 3 && argc != 7) || (argc == 3 && std::string(argv[2]) != "inspect")) {
-            std::cerr << "Usage: vidu_validate MODEL_ROOT inspect\n"
+            std::cerr << "Usage: vidu_validate --probe\n"
+                      << "       vidu_validate MODEL_ROOT inspect\n"
                       << "       vidu_validate MODEL_ROOT {backbone|refiner|upscale|velocity|noise|attention|dac|swiglu|swiglu-unfused} NAME INPUT.safetensors OUTPUT.raw REPEATS\n";
             return 2;
         }

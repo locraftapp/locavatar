@@ -2,8 +2,9 @@ aiohttp>=3.10,<4
 aiortc>=1.14,<2
 numpy>=1.24,<3
 # MOSS-TTS-Nano runs through onnxruntime's CUDA provider; the CPU build is ~0.35x
-# real time, which is too slow to drive the avatar. sentencepiece tokenizes the text and
-# PyYAML reads the model folder's model.yaml.
-onnxruntime-gpu>=1.20,<2
+# real time, which is too slow to drive the avatar. Pin <1.27 because onnxruntime-gpu
+# 1.27+ defaults to CUDA 13 (libcublasLt.so.13), whereas PyTorch cu126/cu128 ships
+# CUDA 12 (libcublasLt.so.12). sentencepiece tokenizes the text and PyYAML reads model.yaml.
+onnxruntime-gpu>=1.20,<1.27
 sentencepiece>=0.2,<1
 PyYAML>=6,<7

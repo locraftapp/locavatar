@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -501,7 +502,8 @@ std::unique_ptr<FusedConvPlan> build_fused_conv_plan(
     int64_t count = 0;
     FUSE_CHK("he_cnt", cudnnBackendGetAttribute(heur.d, CUDNN_ATTR_ENGINEHEUR_RESULTS, CUDNN_TYPE_BACKEND_DESCRIPTOR, 0, &count, nullptr));
     if (count < 1) return out;
-    const int64_t try_count = std::min<int64_t>(count, 8);
+    const bool autotune = std::getenv("VIDU_CUDNN_AUTOTUNE") != nullptr;
+    const int64_t try_count = std::min<int64_t>(count, autotune ? 8 : 4);
     std::vector<BackendDesc> cfgs;
     cfgs.reserve(try_count);
     std::vector<cudnnBackendDescriptor_t> cfg_ptrs(try_count);
@@ -517,8 +519,10 @@ std::unique_ptr<FusedConvPlan> build_fused_conv_plan(
     const int64_t uids[4] = {1, 2, 3, 4};
     void* ptrs[4] = {const_cast<void*>(x_ptr), const_cast<void*>(w_ptr), const_cast<void*>(b_ptr), y_ptr};
     cudaEvent_t ev0{}, ev1{};
-    cudaEventCreate(&ev0);
-    cudaEventCreate(&ev1);
+    if (autotune) {
+        cudaEventCreate(&ev0);
+        cudaEventCreate(&ev1);
+    }
     float best_ms = 1e30f;
     cudnnBackendDescriptor_t best_plan = nullptr;
     int64_t best_ws = 0;
@@ -537,6 +541,13 @@ std::unique_ptr<FusedConvPlan> build_fused_conv_plan(
             ws_size > 128LL * 1024 * 1024) {
             cudnnBackendDestroyDescriptor(plan);
             continue;
+        }
+        if (!autotune) {
+            // CUDNN_HEUR_MODE_A ranks the preferred engine first; picking the first valid plan
+            // avoids JIT-compiling up to 8 candidate engines per conv shape (~20 s on first pass).
+            best_plan = plan;
+            best_ws = ws_size;
+            break;
         }
         Tensor tmp_ws;
         void* ws_ptr = nullptr;
@@ -575,8 +586,10 @@ std::unique_ptr<FusedConvPlan> build_fused_conv_plan(
             cudnnBackendDestroyDescriptor(plan);
         }
     }
-    cudaEventDestroy(ev0);
-    cudaEventDestroy(ev1);
+    if (autotune) {
+        cudaEventDestroy(ev0);
+        cudaEventDestroy(ev1);
+    }
     if (best_plan) {
         out->plan = best_plan;
         out->workspace_size = best_ws;

@@ -10,6 +10,7 @@ import logging
 import math
 import os
 import re
+import subprocess
 import tempfile
 import time
 import uuid
@@ -191,6 +192,64 @@ class SileroVad:
         return self.speech
 
 
+def detect_gpu_profile(engine_path):
+    """Select native worker cache flags and default portrait size for the local GPU."""
+    info = {}
+    validator = Path(engine_path).with_name("vidu_validate")
+    if validator.is_file():
+        try:
+            proc = subprocess.run([str(validator), "--probe"], capture_output=True, text=True, timeout=10)
+            if proc.returncode == 0 and proc.stdout.strip():
+                info = json.loads(proc.stdout.strip())
+        except Exception as error:
+            LOG.debug("vidu_validate --probe failed: %s", error)
+    if not info:
+        try:
+            proc = subprocess.run(
+                ["nvidia-smi", "--query-gpu=compute_cap,memory.total", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                parts = [p.strip() for p in proc.stdout.strip().splitlines()[0].split(",")]
+                major, minor = (int(x) for x in parts[0].split(".")[:2])
+                info = {
+                    "compute_major": major,
+                    "compute_minor": minor,
+                    "total_vram_bytes": int(float(parts[1])) * 1024 * 1024,
+                    "mxfp8_supported": False,
+                }
+        except Exception as error:
+            LOG.debug("nvidia-smi probe failed: %s", error)
+
+    major = int(info.get("compute_major", 0))
+    minor = int(info.get("compute_minor", 0))
+    vram_gib = info.get("total_vram_bytes", 0) / (1024 ** 3)
+    mxfp8 = bool(info.get("mxfp8_supported", False))
+
+    # Never pass --cache-text-bf16 to --live-worker: it encodes two fixed prompts once at
+    # startup and discards T5Gemma, so BF16 text caching only causes a ~17 GiB startup VRAM spike.
+    if mxfp8 and vram_gib >= 28.0:
+        flags = ["--cache-backbone-mxfp8", "--cache-refiner-mxfp8", "--sage-attention", "all"]
+        default_size = portraits.DEFAULT_SIZE
+    elif major >= 8 and vram_gib >= 20.0:
+        flags = ["--cache-backbone-bf16", "--sage-attention", "all"]
+        default_size = "288x2"
+    elif major > 0 and major < 8:
+        flags = ["--fast-math"]
+        default_size = "288x2"
+    else:
+        flags = ["--sage-attention", "all"] if major >= 8 else []
+        default_size = "288x2"
+
+    return {
+        "compute": f"sm_{major}{minor}" if major else "unknown",
+        "vram_gib": round(vram_gib, 1),
+        "mxfp8_supported": mxfp8,
+        "flags": flags,
+        "default_size": default_size,
+    }
+
+
 class NativeWorker:
     def __init__(self, config):
         self.config = config
@@ -219,10 +278,10 @@ class NativeWorker:
         config = self.config
         weights = config.models / "upscale_models/nanovsr_644k_x4.safetensors"
         upscale = ["--nanovsr", str(weights), "--upscale", str(scale)] if scale > 1 else []
+        engine_flags = getattr(config, "engine_flags", ["--cache-backbone-bf16", "--sage-attention", "all"])
         command = [str(config.engine), "--live-worker", "--model-root", str(config.models), "--image", str(portrait),
                    "--avatar-size", str(width), str(height), *upscale, "--output", str(config.work),
-                   "--cache-backbone-mxfp8", "--cache-refiner-mxfp8", "--cache-text-bf16",
-                   "--sage-attention", "all", "--prompt",
+                   *engine_flags, "--prompt",
                    "Locked tripod portrait. Keep the face centered at a constant size and the background still. "
                    "Relaxed posture, with very small head movements, natural blinks and subtle breathing."]
         with (config.work / "native.log").open("ab", buffering=0) as log:
@@ -842,7 +901,7 @@ class Service:
         self.portrait_source = config.work / "portrait-source"
         self.voices_dir = config.work / "voices"
         self.staged_clones = {}
-        self.size_key = portraits.DEFAULT_SIZE
+        self.size_key = getattr(config, "size", None) or portraits.DEFAULT_SIZE
         self.fit = "pad"
         self.avatar_size = (0, 0)
         self.reconfiguring = asyncio.Lock()
@@ -1405,6 +1464,8 @@ def main():
     parser.add_argument("--port", type=int, default=8894)
     parser.add_argument("--allowed-origin", action="append", default=[], help="Allow an external page origin served through a reverse proxy. Repeat for additional origins.")
     parser.add_argument("--language", nargs="+", choices=LANGUAGES, default=["zh", "en"])
+    parser.add_argument("--size", choices=list(portraits.SIZES), default=None,
+                        help="Initial avatar size preset (defaults to 480x2 on >=28 GiB Blackwell, 288x2 otherwise)")
     parser.add_argument("--allowed-llm-origin", action="append", type=lambda value: URL(value).origin(), default=[],
                         help="Allow a trusted private HTTP(S) origin for Chat Completions")
     parser.add_argument("--dist", type=Path, default=Path(__file__).resolve().parents[1] / "dist")
@@ -1419,6 +1480,15 @@ def main():
         config.vad = config.models / "vad" / "silero_vad.onnx"
     config.work.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    profile = detect_gpu_profile(config.engine)
+    config.engine_flags = profile["flags"]
+    if config.size is None:
+        config.size = profile["default_size"]
+    LOG.info(
+        "GPU profile: %s (%.1f GiB VRAM, mxfp8=%s) -> engine flags %s, initial size %s",
+        profile["compute"], profile["vram_gib"], profile["mxfp8_supported"],
+        " ".join(config.engine_flags) or "(default)", config.size,
+    )
     service = Service(config)
     # 96 KiB covers an SDP offer and the LLM form; a portrait upload is the only large body,
     # and 24 MiB is well past any camera JPEG while still refusing a file meant to exhaust memory.

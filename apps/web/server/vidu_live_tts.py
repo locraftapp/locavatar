@@ -74,6 +74,11 @@ class MossTts:
         self.after_reference = templates["user_prompt_after_reference_token_ids"]
         self.assistant_prefix = templates["assistant_prompt_prefix_token_ids"]
 
+        if hasattr(onnxruntime, "preload_dlls"):
+            try:
+                onnxruntime.preload_dlls(cuda=True, cudnn=True)
+            except Exception as error:
+                LOG.debug("onnxruntime.preload_dlls skipped: %s", error)
         self.providers = providers or self.preferred_providers()
         options = onnxruntime.SessionOptions()
         options.log_severity_level = 3
@@ -82,14 +87,24 @@ class MossTts:
         # count it reads. Naming the thread count suppresses the pinning, as the error says.
         options.intra_op_num_threads = min(4, os.cpu_count() or 4)
         options.inter_op_num_threads = 1
-        load = lambda path: onnxruntime.InferenceSession(str(path), sess_options=options, providers=self.providers)
+        load = lambda path, ep=None: onnxruntime.InferenceSession(
+            str(path), sess_options=options, providers=ep or self.providers
+        )
         self.prefill = load(tts_dir / "moss_tts_prefill.onnx")
         self.decode_step = load(tts_dir / "moss_tts_decode_step.onnx")
         self.sampler = load(tts_dir / "moss_tts_local_fixed_sampled_frame.onnx")
         self.codec = load(codec_dir / "moss_audio_tokenizer_decode_full.onnx")
         encoder_path = codec_dir / "moss_audio_tokenizer_encode.onnx"
-        self.codec_encoder = load(encoder_path) if encoder_path.is_file() else None
+        # Voice cloning encoding is infrequent; keep it on CPU so it consumes 0 MiB of GPU VRAM.
+        self.codec_encoder = load(encoder_path, ["CPUExecutionProvider"]) if encoder_path.is_file() else None
         self.active_providers = self.prefill.get_providers()
+        if providers is None and "CUDAExecutionProvider" in onnxruntime.get_available_providers() and \
+                "CUDAExecutionProvider" not in self.active_providers:
+            LOG.warning(
+                "MOSS TTS CUDAExecutionProvider failed to initialize and fell back to CPU. "
+                "Check LD_LIBRARY_PATH (use apps/web/run-demo.sh) and ensure onnxruntime-gpu<1.27 "
+                "is installed for CUDA 12 environments (onnxruntime-gpu>=1.27 requires CUDA 13 / libcublasLt.so.13)."
+            )
 
         self.voice_codes, self.voice_meta = {}, {}
         for entry in self.manifest["builtin_voices"]:
@@ -110,7 +125,8 @@ class MossTts:
     def preferred_providers():
         available = onnxruntime.get_available_providers()
         if "CUDAExecutionProvider" in available:
-            return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            # kSameAsRequested avoids ORT's BFC arena over-reserving GPU VRAM needed by Vidu.
+            return [("CUDAExecutionProvider", {"arena_extend_strategy": "kSameAsRequested"}), "CPUExecutionProvider"]
         LOG.warning("onnxruntime has no CUDA provider; MOSS TTS will run on the CPU")
         return ["CPUExecutionProvider"]
 

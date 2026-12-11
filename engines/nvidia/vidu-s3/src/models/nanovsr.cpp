@@ -193,10 +193,17 @@ struct NanoVsr::Impl {
     void upscale_into(const at::Tensor& frames, int scale, at::Tensor& result) const {
         auto stream = c10::cuda::getCurrentCUDAStream().stream();
         const auto inputs = ((frames.clamp(-1, 1) + 1) * 0.5).to(at::kHalf);
-        auto features = extract.fused_lrelu(inputs.contiguous(at::MemoryFormat::ChannelsLast), 0.1f, stream);
+        const auto inputs_cl = inputs.contiguous(at::MemoryFormat::ChannelsLast);
         const auto length = frames.size(0);
         const auto height = frames.size(2), width = frames.size(3);
-        const int feat_c = static_cast<int>(features.size(1));
+        const int feat_c = static_cast<int>(extract.weight.size(0));
+        // Run feature extraction at N=1 per frame so cuDNN compiles a single plan regardless of window length.
+        auto features = at::empty({length, feat_c, height, width}, inputs_cl.options(), at::MemoryFormat::ChannelsLast);
+        for (int64_t frame = 0; frame < length; ++frame) {
+            auto src = inputs_cl.narrow(0, frame, 1);
+            auto dst = features.narrow(0, frame, 1);
+            extract.fused_lrelu_into(src, dst, 0.1f, stream);
+        }
         const int c1_out = static_cast<int>(first.weight.size(0) / 4);
         const int c2_out = static_cast<int>(second.weight.size(0));
         const bool tiled = (scale == 2 && height >= 320 && height % 4 == 0);

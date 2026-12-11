@@ -1079,6 +1079,7 @@ int live_worker(Options args) {
             const auto transfer_start = Clock::now();
             refining = true;
             backbone_weights.prefetch(cudaCpuDeviceId);
+            h3::release_cuda_tensor_cache();
             c10::cuda::CUDACachingAllocator::emptyCache();
             refiner_weights.prefetch(device);
             const auto transfer_seconds = seconds(transfer_start);
@@ -1109,6 +1110,8 @@ int live_worker(Options args) {
             live_message(result);
             const auto preload_start = Clock::now();
             refiner_weights.prefetch(cudaCpuDeviceId);
+            h3::release_cuda_tensor_cache();
+            c10::cuda::CUDACachingAllocator::emptyCache();
             backbone_weights.prefetch(device);
             trace({{"stage_complete", "preload_next_backbone"}, {"seconds", seconds(preload_start)}});
         } catch (const Cancelled&) {
@@ -1118,10 +1121,12 @@ int live_worker(Options args) {
                 vidu_refiner_reset(refinement.model.get());
                 vidu_video_vae_reset(refinement.decoder.get());
                 refiner_weights.prefetch(cudaCpuDeviceId);
+                h3::release_cuda_tensor_cache();
                 c10::cuda::CUDACachingAllocator::emptyCache();
                 backbone_weights.prefetch(device);
             } else {
                 vidu_backbone_reset(denoiser.get());
+                h3::release_cuda_tensor_cache();
                 c10::cuda::CUDACachingAllocator::emptyCache();
             }
             trace({{"stage_complete", "cancel_restore"}, {"seconds", seconds(restore_start)}, {"refining", refining}});
