@@ -377,6 +377,7 @@ struct PersistentEngine {
         const bool piflow = (schedule == "piflow");
         const bool renoise = (!piflow && sampler == "renoise");
         const bool driving_audio = req.value("driving_audio", false);
+        const bool reuse_last_step_kv = req.value("reuse_last_step_kv", false);
         const auto& models = req.at("models");
         const std::string out_dir = req.at("output_dir").get<std::string>();
         std::filesystem::create_directories(out_dir);
@@ -711,12 +712,16 @@ struct PersistentEngine {
 
             // Denoise this 17-frame chunk
             const auto d_t0 = std::chrono::steady_clock::now();
+            const bool can_persist_roped = (num_chunks <= max_rope_offset + 1) || (c == 0);
             Tensor dev_v = cv.to_cuda(), dev_a = ca.to_cuda();
             for (int s = 0; s < steps; ++s) {
                 dit->capture_dwd_features(use_dwd && s == steps - 1);
+                const bool persist_now = reuse_last_step_kv && (c + 1 < num_chunks) && (s == steps - 1);
                 auto pred = dit->forward_chunk_kv(
                     dev_v, dev_a, 1.0f - sv[s], driving_audio ? 1.0f : (1.0f - sa[s]),
-                    chunk_pos, noisy_prefix_pos, kv_cache, "noisy", noisy_keys, false, false);
+                    chunk_pos, noisy_prefix_pos, kv_cache,
+                    persist_now ? ("chunk_" + std::to_string(c)) : "noisy",
+                    noisy_keys, persist_now, false, persist_now ? can_persist_roped : false);
                 if (renoise) {
                     const uint64_t rseed = uint64_t(seed) ^ 0x9e3779b97f4a7c15ULL;
                     cuda::h3_renoise_inplace_gpu(dev_v, pred.video, sv[s], sv[s + 1],
@@ -733,15 +738,16 @@ struct PersistentEngine {
             cudaDeviceSynchronize();
             const double denoise_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - d_t0).count();
 
-            // Commit clean chunk into KV-cache (skip on last chunk!)
+            // Commit clean chunk into KV-cache (skip on last chunk or when reused from final denoise step!)
             double kv_commit_s = 0.0;
             if (c + 1 < num_chunks) {
                 const auto kv_t0 = std::chrono::steady_clock::now();
-                dit->capture_dwd_features(false);
-                const bool can_persist_roped = (num_chunks <= max_rope_offset + 1) || (c == 0);
-                dit->forward_chunk_kv(dev_v, dev_a, 1.0f, 1.0f, chunk_pos, clean_prefix_pos,
-                                      kv_cache, "chunk_" + std::to_string(c), clean_keys,
-                                      true, true, can_persist_roped);
+                if (!reuse_last_step_kv) {
+                    dit->capture_dwd_features(false);
+                    dit->forward_chunk_kv(dev_v, dev_a, 1.0f, 1.0f, chunk_pos, clean_prefix_pos,
+                                          kv_cache, "chunk_" + std::to_string(c), clean_keys,
+                                          true, true, can_persist_roped);
+                }
                 // Prune expired chunks for c + 1
                 const int nxt = c + 1;
                 std::set<int> keep_full, keep_aud;
