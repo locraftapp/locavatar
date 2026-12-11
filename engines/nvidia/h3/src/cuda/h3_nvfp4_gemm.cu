@@ -701,6 +701,65 @@ __global__ void renoise_inplace_gpu_kernel(
     }
 }
 
+__global__ void vae_gather_tile_kernel(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    int t, int h, int w, int th, int tw, int y0, int x0) {
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = int64_t(t) * th * tw * 24;
+    if (idx >= total) return;
+    const int c = int(idx % 24);
+    const int64_t pix = idx / 24;
+    const int tx = int(pix % tw);
+    const int ty = int((pix / tw) % th);
+    const int ft = int(pix / (int64_t(th) * tw));
+    dst[idx] = src[(((int64_t(ft) * h + (y0 + ty)) * w) + (x0 + tx)) * 24 + c];
+}
+
+__global__ void vae_tile_blend_accumulate_kernel(
+    const float* __restrict__ tile,
+    float* __restrict__ out,
+    float* __restrict__ wsum_2d,
+    int ot, int ph, int pw, int oh, int ow,
+    int oy, int ox, int ov_top, int ov_bot, int ov_left, int ov_right) {
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = int64_t(ot) * ph * pw * 3;
+    if (idx >= total) return;
+    const int c = int(idx % 3);
+    const int64_t p = idx / 3;
+    const int x = int(p % pw);
+    const int y = int((p / pw) % ph);
+    const int f = int(p / (int64_t(ph) * pw));
+
+    float wy = 1.0f;
+    if (ov_top > 0 && y < ov_top) wy *= (float(y) + 0.5f) / float(ov_top);
+    if (ov_bot > 0 && y >= ph - ov_bot) wy *= (float(ph - y) - 0.5f) / float(ov_bot);
+    float wx = 1.0f;
+    if (ov_left > 0 && x < ov_left) wx *= (float(x) + 0.5f) / float(ov_left);
+    if (ov_right > 0 && x >= pw - ov_right) wx *= (float(pw - x) - 0.5f) / float(ov_right);
+    const float w = wy * wx;
+
+    const int gy = oy + y;
+    const int gx = ox + x;
+    out[((int64_t(f) * oh + gy) * ow + gx) * 3 + c] += w * tile[idx];
+    if (wsum_2d && f == 0 && c == 0) {
+        wsum_2d[int64_t(gy) * ow + gx] += w;
+    }
+}
+
+__global__ void vae_normalize_wsum_kernel(
+    float* __restrict__ out,
+    const float* __restrict__ wsum_2d,
+    int ot, int oh, int ow) {
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = int64_t(ot) * oh * ow * 3;
+    if (idx >= total) return;
+    const int64_t p = idx / 3;
+    const int64_t sp = p % (int64_t(oh) * ow);
+    const float ws = wsum_2d[sp];
+    if (ws > 1e-6f) out[idx] /= ws;
+}
+
 } // namespace
 
 bool nvfp4_int8_tc_available() {
@@ -836,6 +895,7 @@ const int32_t* h3_nvfp4_gemm_int8_raw(const Tensor& x_i8, int m,
 
 Tensor h3_vae_stream_blend_rgb24(const Tensor& decoded_28_gpu, Tensor& overlap_gpu,
                                  bool is_last, int max_frames) {
+    const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
     const int oh = static_cast<int>(decoded_28_gpu.size(1));
     const int ow = static_cast<int>(decoded_28_gpu.size(2));
     const int64_t frame_elems = int64_t(oh) * ow * 3;
@@ -844,7 +904,7 @@ Tensor h3_vae_stream_blend_rgb24(const Tensor& decoded_28_gpu, Tensor& overlap_g
     const int emit_frames = take + tail;
     Tensor rgb_gpu({emit_frames, oh, ow, 3}, DataType::UINT8, Backend::CUDA);
     const int64_t total = int64_t(emit_frames) * frame_elems;
-    vae_stream_blend_rgb24_kernel<<<(total + 255) / 256, 256>>>(
+    vae_stream_blend_rgb24_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
         static_cast<const float*>(decoded_28_gpu.data()),
         overlap_gpu.data() ? static_cast<const float*>(overlap_gpu.data()) : nullptr,
         static_cast<uint8_t*>(rgb_gpu.data()),
@@ -855,8 +915,55 @@ Tensor h3_vae_stream_blend_rgb24(const Tensor& decoded_28_gpu, Tensor& overlap_g
     }
     cuda_check(cudaMemcpyAsync(overlap_gpu.data(),
                                static_cast<const float*>(decoded_28_gpu.data()) + 23 * frame_elems,
-                               5 * frame_elems * sizeof(float), cudaMemcpyDeviceToDevice, nullptr));
+                               5 * frame_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream));
     return rgb_gpu;
+}
+
+void h3_vae_gather_tile_gpu(const Tensor& latents_gpu, Tensor& tile_gpu, int y0, int x0) {
+    const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
+    const int t = static_cast<int>(latents_gpu.size(0));
+    const int h = static_cast<int>(latents_gpu.size(1));
+    const int w = static_cast<int>(latents_gpu.size(2));
+    const int th = static_cast<int>(tile_gpu.size(1));
+    const int tw = static_cast<int>(tile_gpu.size(2));
+    const int64_t total = int64_t(t) * th * tw * 24;
+    vae_gather_tile_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+        static_cast<const float*>(latents_gpu.data()),
+        static_cast<float*>(tile_gpu.data()),
+        t, h, w, th, tw, y0, x0);
+    cuda_check(cudaGetLastError());
+}
+
+void h3_vae_tile_blend_accumulate_gpu(const Tensor& tile_px_gpu, Tensor& out_px_gpu,
+                                      Tensor* wsum_2d_gpu,
+                                      int oy, int ox,
+                                      int ov_top, int ov_bot, int ov_left, int ov_right) {
+    const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
+    const int ot = static_cast<int>(tile_px_gpu.size(0));
+    const int ph = static_cast<int>(tile_px_gpu.size(1));
+    const int pw = static_cast<int>(tile_px_gpu.size(2));
+    const int oh = static_cast<int>(out_px_gpu.size(1));
+    const int ow = static_cast<int>(out_px_gpu.size(2));
+    const int64_t total = int64_t(ot) * ph * pw * 3;
+    vae_tile_blend_accumulate_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+        static_cast<const float*>(tile_px_gpu.data()),
+        static_cast<float*>(out_px_gpu.data()),
+        wsum_2d_gpu && wsum_2d_gpu->data() ? static_cast<float*>(wsum_2d_gpu->data()) : nullptr,
+        ot, ph, pw, oh, ow, oy, ox, ov_top, ov_bot, ov_left, ov_right);
+    cuda_check(cudaGetLastError());
+}
+
+void h3_vae_normalize_wsum_gpu(Tensor& out_px_gpu, const Tensor& wsum_2d_gpu) {
+    const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
+    const int ot = static_cast<int>(out_px_gpu.size(0));
+    const int oh = static_cast<int>(out_px_gpu.size(1));
+    const int ow = static_cast<int>(out_px_gpu.size(2));
+    const int64_t total = int64_t(ot) * oh * ow * 3;
+    vae_normalize_wsum_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+        static_cast<float*>(out_px_gpu.data()),
+        static_cast<const float*>(wsum_2d_gpu.data()),
+        ot, oh, ow);
+    cuda_check(cudaGetLastError());
 }
 
 void h3_dequant_i32_to_fp32(const int32_t* src_i32, const Tensor& x_row_scale,

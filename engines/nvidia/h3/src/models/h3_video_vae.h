@@ -14,6 +14,11 @@ public:
     Tensor decode_chunk(const Tensor& latents, const Progress& progress = {}, bool finalize = true);
     // CPU raw decoder values, before ImageNet de-normalization and clipping.
     Tensor decode_tiled_chunk(const Tensor& latents);
+    // GPU-native tiled decode returning raw CUDA FP32 [4T,16H,16W,3] before denorm/clip.
+    Tensor decode_tiled_chunk_gpu(const Tensor& latents_gpu);
+    // Pre-upload decoder weights (and optional tile RoPE tables) onto GPU on the
+    // current stream so subsequent worker-stream decodes perform zero weight uploads.
+    void warmup_decoder_weights(int latent_t = 7, int tile_h = 0, int tile_w = 0);
     // Decoder-only spatial tile size in latent pixels. 16 is conservative;
     // larger values reduce repeated transformer work when VRAM allows.
     void set_decode_tile_size(int latent_pixels);
@@ -59,6 +64,10 @@ private:
     std::unordered_map<std::string,Tensor> device_weights_;
     std::unordered_map<std::string,Tensor> host_weights_;
     std::unordered_set<std::string> mapped_host_weights_;
+    Tensor rope_inv_gpu_;
+    std::unordered_map<uint64_t, Tensor> rope_pos_cache_;
+    const Tensor& get_rope_inv_gpu();
+    const Tensor& get_rope_positions_gpu(int t, int h, int w);
     bool host_preload_mapped_ = false;
     size_t host_preload_mapped_page_bytes_ = 0;
     size_t host_preload_bytes_ = 0, host_preload_remaining_bytes_ = 0, host_preload_hits_ = 0;

@@ -93,13 +93,14 @@ Tensor flash_attention_bf16_core(const Tensor&q,const Tensor&k,const Tensor&v) {
  p.scale_softmax=1.f/std::sqrt(float(d));p.scale_softmax_log2=p.scale_softmax*1.4426950408889634f;
  p.p_dropout=1.f;p.p_dropout_in_uint8_t=255;p.rp_dropout=1.f;p.scale_softmax_rp_dropout=p.scale_softmax;
  p.is_bf16=true;p.is_causal=false;p.window_size_left=p.window_size_right=-1;p.is_seqlens_k_cumulative=true;p.num_splits=1;
- if(d==128)run_mha_fwd_<cutlass::bfloat16_t,128,false>(p,nullptr);
- else run_mha_fwd_<cutlass::bfloat16_t,64,false>(p,nullptr);
+ const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
+ if(d==128)run_mha_fwd_<cutlass::bfloat16_t,128,false>(p,stream);
+ else run_mha_fwd_<cutlass::bfloat16_t,64,false>(p,stream);
  check(cudaGetLastError());++calls;
  if (!flash_scratch.output.data() || flash_scratch.output.shape() != std::vector<int64_t>{t, int64_t(h) * d})
   flash_scratch.output = Tensor({t, int64_t(h) * d},DataType::FP32,Backend::CUDA);
  Tensor& output = flash_scratch.output;
- merge_output<<<(output.numel()+255)/256,256>>>((const __nv_bfloat16*)ob.data(),(float*)output.data(),output.numel(),t,d,h);
+ merge_output<<<(output.numel()+255)/256,256,0,stream>>>((const __nv_bfloat16*)ob.data(),(float*)output.data(),output.numel(),t,d,h);
  check(cudaGetLastError());return output;
 }
 
@@ -161,7 +162,8 @@ Tensor flash_attention_heads(const Tensor&q,const Tensor&k,const Tensor&v) {
  Tensor& qb = flash_scratch.qb;
  Tensor& kb = flash_scratch.kb;
  Tensor& vb = flash_scratch.vb;
- cast_qkv<<<(q.numel()+255)/256,256>>>(static_cast<const float*>(q.data()),static_cast<const float*>(k.data()),static_cast<const float*>(v.data()),static_cast<__nv_bfloat16*>(qb.data()),static_cast<__nv_bfloat16*>(kb.data()),static_cast<__nv_bfloat16*>(vb.data()),q.numel());
+ const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
+ cast_qkv<<<(q.numel()+255)/256,256,0,stream>>>(static_cast<const float*>(q.data()),static_cast<const float*>(k.data()),static_cast<const float*>(v.data()),static_cast<__nv_bfloat16*>(qb.data()),static_cast<__nv_bfloat16*>(kb.data()),static_cast<__nv_bfloat16*>(vb.data()),q.numel());
  check(cudaGetLastError());
  return flash_attention_bf16_core(qb,kb,vb);
 }

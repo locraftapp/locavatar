@@ -54,8 +54,9 @@ void layer_norm_cuda(
 ) {
     int block_size = 256;
     int num_blocks = (batch_size + block_size - 1) / block_size;
+    const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
 
-    layer_norm_kernel<<<num_blocks, block_size>>>(
+    layer_norm_kernel<<<num_blocks, block_size, 0, stream>>>(
         input, weight, bias, output,
         batch_size, hidden_size, eps
     );

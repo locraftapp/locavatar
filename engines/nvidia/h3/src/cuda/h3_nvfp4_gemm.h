@@ -40,6 +40,14 @@ void h3_nvfp4_unpack_to_int8(const Tensor& packed_weight, const Tensor& block_sc
 Tensor h3_vae_stream_blend_rgb24(const Tensor& decoded_28_gpu, Tensor& overlap_gpu,
                                  bool is_last, int max_frames);
 
+// GPU-native VAE spatial tiling helpers (eliminates per-tile D2H + CPU FP32 blending).
+void h3_vae_gather_tile_gpu(const Tensor& latents_gpu, Tensor& tile_gpu, int y0, int x0);
+void h3_vae_tile_blend_accumulate_gpu(const Tensor& tile_px_gpu, Tensor& out_px_gpu,
+                                      Tensor* wsum_2d_gpu,
+                                      int oy, int ox,
+                                      int ov_top, int ov_bot, int ov_left, int ov_right);
+void h3_vae_normalize_wsum_gpu(Tensor& out_px_gpu, const Tensor& wsum_2d_gpu);
+
 // Fused epilogue 1: INT32 GEMM output -> FP32 [M, N] (with optional bias).
 void h3_dequant_i32_to_fp32(const int32_t* src_i32, const Tensor& x_row_scale,
                             const Tensor& w_row_scale, const Tensor& bias,
