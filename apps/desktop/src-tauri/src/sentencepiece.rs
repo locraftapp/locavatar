@@ -157,3 +157,38 @@ impl SentencePieceTokenizer {
         ids
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    #[ignore]
+    fn test_tokenizer_vs_manifest() {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("models")
+            .join("avatar-mini-int4")
+            .join("tts")
+            .join("moss-tts-nano-onnx")
+            .join("MOSS-TTS-Nano-100M-ONNX")
+            .join("tokenizer.model");
+        if !p.exists() {
+            return;
+        }
+        let bytes = std::fs::read(&p).unwrap();
+        let proto = ModelProto::decode(bytes.as_slice()).unwrap();
+        println!("pieces={} trainer_spec={:?}", proto.pieces.len(), proto.trainer_spec);
+        for i in 0..10 {
+            println!("  piece[{}] = {:?}", i, proto.pieces[i]);
+        }
+        let tok = SentencePieceTokenizer::load(&p).unwrap();
+        let zh = tok.encode("欢迎关注模思智能、上海创智学院与复旦大学自然语言处理实验室。");
+        let en = tok.encode("OpenMOSS Team is jointly established by Shanghai Innovation Institution");
+        println!("RUST ZH: {:?}", zh);
+        println!("RUST EN: {:?}", en);
+    }
+}

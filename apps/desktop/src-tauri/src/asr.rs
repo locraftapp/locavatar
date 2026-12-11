@@ -129,6 +129,13 @@ impl SenseVoiceAsr {
             }
         }
 
+        let lang_auto = parse_meta_i32("lang_auto", 0);
+        let lang_zh = parse_meta_i32("lang_zh", 3);
+        let lang_en = parse_meta_i32("lang_en", 4);
+        let with_itn = parse_meta_i32("with_itn", 14);
+        let _ = parse_meta_i32;
+        drop(meta);
+
         Ok(Self {
             session,
             tokens,
@@ -136,10 +143,10 @@ impl SenseVoiceAsr {
             inv_stddev,
             povey_window: build_povey_window(),
             mel_fb: build_kaldi_mel_fb(),
-            lang_auto: parse_meta_i32("lang_auto", 0),
-            lang_zh: parse_meta_i32("lang_zh", 3),
-            lang_en: parse_meta_i32("lang_en", 4),
-            with_itn: parse_meta_i32("with_itn", 14),
+            lang_auto,
+            lang_zh,
+            lang_en,
+            with_itn,
         })
     }
 

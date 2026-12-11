@@ -1,54 +1,92 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  Activity,
-  Bot,
-  Image as ImageIcon,
+  ChevronRight,
+  Gauge,
+  MessageSquare,
   Mic,
   MicOff,
-  Phone,
-  PhoneOff,
-  RefreshCw,
-  Sparkles,
-  Volume2,
+  Play,
+  Plus,
+  Square,
+  Upload,
+  UserRound,
 } from "lucide-react";
 import { CloneVoiceModal } from "../components/CloneVoiceModal";
-import { LlmModelsModal } from "../components/LlmModelsModal";
 import {
   buildApiUrl,
   LiveMetrics,
   LlmModelConfig,
   ServerStatus,
-  switchVoice,
   updatePortrait,
   VoiceEntry,
 } from "../lib/api";
+import { formatVoiceDisplayName, inferLanguageFromVoice } from "../lib/audio";
 import { Locale, t } from "../lib/i18n";
+import { getDefaultPosterBlob, isTauriEnv, mossPreviewVoice } from "../lib/platform";
 
 interface LiveWorkspaceProps {
   endpoint: string;
+  modelRoot: string;
+  workDir: string;
+  defaultImagePath: string;
   locale: Locale;
   status: ServerStatus | null;
   online: boolean;
+  voices: VoiceEntry[];
+  activeVoice: string;
+  mossReady: boolean;
   llmModels: LlmModelConfig[];
-  onChangeLlmModels: (models: LlmModelConfig[]) => void;
+  selectedLlmId: string;
+  onSelectLlmId: (id: string) => void;
+  onSelectVoice: (voiceId: string) => Promise<void> | void;
+  onRefreshVoices: () => void;
   onRefreshStatus: () => void;
+}
+
+function formatSizePresetLabel(preset: string, locale: Locale): string {
+  const m = preset.match(/^(\d+)x(\d+)$/i);
+  if (m) {
+    return locale === "zh" ? `短边 ${m[1]} ×${m[2]} 超分` : `Short ${m[1]} ×${m[2]} SR`;
+  }
+  return locale === "zh" ? `短边 ${preset} 原生` : `Short ${preset} native`;
+}
+
+function estimateOutputDims(preset: string, status: ServerStatus | null): string {
+  if (status?.output_width && status?.output_height) {
+    return `${status.output_width} × ${status.output_height}`;
+  }
+  const m = preset.match(/^(\d+)(?:x(\d+))?$/i);
+  if (!m) return "—";
+  const short = Number(m[1]);
+  const scale = m[2] ? Number(m[2]) : 1;
+  const outW = short * scale;
+  const outH = Math.round((short * 16) / 9 / 32) * 32 * scale;
+  return `${outW} × ${outH}`;
 }
 
 export function LiveWorkspace({
   endpoint,
+  modelRoot,
+  workDir,
+  defaultImagePath,
   locale,
   status,
   online,
+  voices,
+  activeVoice,
+  mossReady,
   llmModels,
-  onChangeLlmModels,
+  selectedLlmId,
+  onSelectLlmId,
+  onSelectVoice,
+  onRefreshVoices,
   onRefreshStatus,
 }: LiveWorkspaceProps) {
-  const [size, setSize] = useState("288x2");
+  const [size, setSize] = useState("480x2");
   const [fit, setFit] = useState<"pad" | "crop">("pad");
-  const [language, setLanguage] = useState("zh");
-  const [selectedLlmId, setSelectedLlmId] = useState("");
   const [pendingFile, setPendingFile] = useState<File | null>(null);
   const [previewThumb, setPreviewThumb] = useState<string | null>(null);
+  const [defaultPosterUrl, setDefaultPosterUrl] = useState<string | null>(null);
   const [applyingPortrait, setApplyingPortrait] = useState(false);
 
   const [callState, setCallState] = useState<"idle" | "connecting" | "connected">("idle");
@@ -60,7 +98,8 @@ export function LiveWorkspace({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [showCloneModal, setShowCloneModal] = useState(false);
-  const [showLlmModal, setShowLlmModal] = useState(false);
+  const [auditioning, setAuditioning] = useState(false);
+  const auditionAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -74,13 +113,28 @@ export function LiveWorkspace({
   const endpointAtRef = useRef<number>(0);
   const [nativeStreamActive, setNativeStreamActive] = useState(false);
 
+  const activeVoiceObj = voices.find((v) => v.id === activeVoice) ?? null;
+  const inferredLanguage = inferLanguageFromVoice(activeVoiceObj);
+
+  // Load default demo portrait from local repo assets so the stage looks alive even before connecting
+  useEffect(() => {
+    let active = true;
+    let objUrl: string | null = null;
+    void getDefaultPosterBlob(defaultImagePath).then((blob) => {
+      if (!active || !blob) return;
+      objUrl = URL.createObjectURL(blob);
+      setDefaultPosterUrl(objUrl);
+    });
+    return () => {
+      active = false;
+      if (objUrl) URL.revokeObjectURL(objUrl);
+    };
+  }, [defaultImagePath]);
+
   useEffect(() => {
     if (status) {
       if (status.size) setSize(status.size);
       if (status.fit) setFit(status.fit);
-      if (status.languages?.length && !status.languages.includes(language)) {
-        setLanguage(status.languages[0]);
-      }
     }
   }, [status?.size, status?.fit]);
 
@@ -94,7 +148,12 @@ export function LiveWorkspace({
     ? previewThumb
     : online
       ? `${buildApiUrl(endpoint, "/api/avatar-live/poster")}?v=${status?.avatar_width ?? 0}x${status?.avatar_height ?? 0}`
-      : undefined;
+      : defaultPosterUrl ?? undefined;
+
+  const hasPendingPortrait =
+    Boolean(pendingFile) ||
+    (status?.size !== undefined && size !== status.size) ||
+    (status?.fit !== undefined && fit !== status.fit);
 
   async function handleApplyPortrait() {
     setApplyingPortrait(true);
@@ -116,23 +175,47 @@ export function LiveWorkspace({
 
   async function handleVoiceSelect(nextVoice: string) {
     try {
-      await switchVoice(endpoint, nextVoice);
-      onRefreshStatus();
+      await onSelectVoice(nextVoice);
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function handleQuickAudition() {
+    if (!isTauriEnv() || !mossReady || !activeVoice || auditioning) return;
+    setAuditioning(true);
+    setErrorMsg(null);
+    try {
+      const sampleText =
+        inferredLanguage === "en"
+          ? "Hello! I am LocAvatar, ready to talk with you locally."
+          : "你好，我是本地实时交互数字人，很高兴见到你。";
+      const wav = await mossPreviewVoice(modelRoot, workDir, activeVoice, sampleText);
+      const url = URL.createObjectURL(wav);
+      if (auditionAudioRef.current) {
+        auditionAudioRef.current.pause();
+      }
+      const audio = new Audio(url);
+      auditionAudioRef.current = audio;
+      audio.onended = () => URL.revokeObjectURL(url);
+      await audio.play();
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setAuditioning(false);
     }
   }
 
   function handleDataEvent(raw: string) {
     try {
       const ev = JSON.parse(raw) as Record<string, unknown>;
-      const type = String(ev.type || ev.event || "");
+      const type = String(ev.type || ev.event || ev.stage || "");
       if (type) setLivePhase(type);
 
       if (type === "partial" || type === "transcript") {
-        setUserTranscript(String(ev.text || ""));
-      } else if (type === "reply_text") {
-        setAvatarReply(String(ev.text || ""));
+        setUserTranscript(String(ev.text || ev.transcript || ""));
+      } else if (type === "reply_text" || ev.reply) {
+        setAvatarReply(String(ev.text || ev.reply || ""));
       } else if (type === "endpoint") {
         endpointAtRef.current = performance.now();
         setMetrics((prev) => ({
@@ -202,7 +285,7 @@ export function LiveWorkspace({
     const actx = audioCtxRef.current;
     if (actx && pcmLen >= 4) {
       const pcmOffset = 17 + rgbLen;
-      const samples = pcmLen / 4; // 48kHz stereo i16
+      const samples = pcmLen / 4;
       const audioBuf = actx.createBuffer(2, samples, 48000);
       const ch0 = audioBuf.getChannelData(0);
       const ch1 = audioBuf.getChannelData(1);
@@ -262,7 +345,7 @@ export function LiveWorkspace({
         ws.send(
           JSON.stringify({
             type: "start",
-            language,
+            language: inferredLanguage,
             llm: activeLlm
               ? {
                   endpoint: activeLlm.endpoint,
@@ -307,7 +390,6 @@ export function LiveWorkspace({
       const mic = await navigator.mediaDevices.getUserMedia({ audio: true });
       micStreamRef.current = mic;
 
-      // Prefer native zero-Python WebSocket stream when available
       const okNative = await startNativeWs(mic);
       if (okNative) {
         setCallState("connected");
@@ -315,7 +397,6 @@ export function LiveWorkspace({
         return;
       }
 
-      // Fallback to WebRTC for remote vidu_live.py bridge
       const pc = new RTCPeerConnection({ iceServers: [] });
       pcRef.current = pc;
 
@@ -348,7 +429,7 @@ export function LiveWorkspace({
         body: JSON.stringify({
           sdp: offer.sdp,
           type: offer.type,
-          language,
+          language: inferredLanguage,
           llm: activeLlm
             ? {
                 endpoint: activeLlm.endpoint,
@@ -410,386 +491,415 @@ export function LiveWorkspace({
     setMuted(next);
   }
 
-  const phaseText = callState === "connected" ? livePhase : status?.phase ?? "offline";
+  const stageLabel = (() => {
+    if (!online) return locale === "zh" ? "等待本地服务" : "Engine Offline";
+    const key = callState === "connected" ? livePhase : status?.phase ?? "ready";
+    const zhMap: Record<string, string> = {
+      loading: "正在加载模型",
+      generating_idle: "正在生成待机动作",
+      generating_intro: "正在生成自我介绍",
+      ready: "等待开始对话",
+      connecting: "正在连接",
+      idle: "等你开口",
+      listening: "正在听",
+      endpoint: "正在生成回复",
+      reacting: "洛洛正在想",
+      speaking: "洛洛正在说",
+      error: "连接或生成失败",
+    };
+    const enMap: Record<string, string> = {
+      loading: "Loading model",
+      generating_idle: "Generating idle loop",
+      generating_intro: "Generating intro",
+      ready: "Ready",
+      connecting: "Connecting",
+      idle: "Listening",
+      listening: "Hearing you",
+      endpoint: "Replying",
+      reacting: "Thinking",
+      speaking: "Speaking",
+      error: "Error",
+    };
+    return (locale === "zh" ? zhMap[key] : enMap[key]) || key;
+  })();
+
+  const outputText = estimateOutputDims(size, status);
+  const avatarDimsHint =
+    status?.avatar_width && status?.avatar_height
+      ? `${status.avatar_width} × ${status.avatar_height}`
+      : "";
+  const headline =
+    metrics.endToSpeakMs !== undefined ? `${(metrics.endToSpeakMs / 1000).toFixed(2)} s` : "—";
+
+  const micHint =
+    callState !== "connected"
+      ? locale === "zh"
+        ? "尚未连接麦克风"
+        : "Microphone not connected"
+      : muted
+        ? locale === "zh"
+          ? "麦克风已静音"
+          : "Microphone muted"
+        : locale === "zh"
+          ? "可以开口说话"
+          : "Speak anytime";
+
+  const replyHint =
+    callState !== "connected"
+      ? locale === "zh"
+        ? "说一句开始对话"
+        : "Say something to start"
+      : livePhase === "endpoint" || livePhase === "reacting"
+        ? locale === "zh"
+          ? "正在生成回复"
+          : "Generating reply"
+        : locale === "zh"
+          ? "等你说完"
+          : "Listening…";
 
   return (
-    <div className="workspace-split">
-      {/* Middle Controls Column (460px) */}
-      <section className="workspace-controls lc-scroll">
-        <div className="page-header">
-          <div>
-            <h1 className="page-title">{t(locale, "liveTitle")}</h1>
-            <p className="page-subtitle">{t(locale, "liveSubtitle")}</p>
-          </div>
-        </div>
-
-        {/* Portrait Card */}
-        <div className="lc-card">
-          <div className="lc-card-header">
-            <h2 className="lc-card-title">
-              <ImageIcon size={16} />
-              <span>{t(locale, "portraitCard")}</span>
+    <div className="live-page-scroll lc-scroll">
+      <div className="live-layout">
+        {/* Left column: two refined cards matching Web Demo */}
+        <div className="live-column">
+          {/* Card 1: Avatar Portrait */}
+          <section className="demo-card">
+            <h2>
+              <UserRound size={15} />
+              <span>{locale === "zh" ? "数字人形象" : "Avatar Portrait"}</span>
+              {avatarDimsHint && <span className="hint">{avatarDimsHint}</span>}
             </h2>
-            {status && (
-              <span className="lc-badge neutral">
-                {status.output_width}×{status.output_height}
-              </span>
-            )}
-          </div>
 
-          <div className="portrait-row">
-            <div
-              className="portrait-thumb"
-              onClick={() => fileInputRef.current?.click()}
-              title={t(locale, "changePortrait")}
-            >
-              {posterUrl ? <img src={posterUrl} alt="Portrait" /> : <ImageIcon size={22} />}
-            </div>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/*"
-              hidden
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) {
-                  setPendingFile(f);
-                  if (previewThumb) URL.revokeObjectURL(previewThumb);
-                  setPreviewThumb(URL.createObjectURL(f));
-                }
-              }}
-            />
-
-            <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: 8 }}>
-              <button
-                type="button"
-                className="lc-btn-secondary"
+            <div className="demo-portrait-row">
+              <div
+                className="demo-portrait-thumb"
                 onClick={() => fileInputRef.current?.click()}
+                title={t(locale, "changePortrait")}
               >
-                {t(locale, "changePortrait")}
-              </button>
-              <div className="lc-field">
-                <select
-                  className="lc-select"
-                  value={size}
-                  onChange={(e) => setSize(e.target.value)}
-                >
-                  {(status?.sizes ?? ["288x2", "384x2", "480x2", "512", "640", "768"]).map(
-                    (s) => (
-                      <option key={s} value={s}>
-                        {t(locale, "sizeLabel")}: {s}
-                      </option>
-                    )
-                  )}
-                </select>
+                {posterUrl ? <img src={posterUrl} alt="Portrait" /> : <UserRound size={20} />}
+              </div>
+
+              <div className="demo-portrait-actions">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*"
+                  hidden
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) {
+                      setPendingFile(f);
+                      if (previewThumb) URL.revokeObjectURL(previewThumb);
+                      setPreviewThumb(URL.createObjectURL(f));
+                    }
+                    e.target.value = "";
+                  }}
+                />
+                <div className="demo-row">
+                  <button
+                    type="button"
+                    className="demo-btn demo-btn-quiet"
+                    disabled={applyingPortrait}
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    <Upload size={14} />
+                    <span>
+                      {pendingFile
+                        ? locale === "zh"
+                          ? "重新选择"
+                          : "Change"
+                        : locale === "zh"
+                          ? "上传图片"
+                          : "Upload"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="demo-btn demo-btn-primary"
+                    disabled={!online || !hasPendingPortrait || applyingPortrait || callState !== "idle"}
+                    onClick={() => void handleApplyPortrait()}
+                  >
+                    <span>
+                      {applyingPortrait
+                        ? locale === "zh"
+                          ? "正在应用"
+                          : "Applying"
+                        : locale === "zh"
+                          ? "应用并重新生成"
+                          : "Apply & Regenerate"}
+                    </span>
+                  </button>
+                </div>
+                <p className="demo-note">
+                  {pendingFile
+                    ? pendingFile.name
+                    : locale === "zh"
+                      ? "默认形象，建议竖向人像。"
+                      : "Default portrait. Vertical works best."}
+                </p>
               </div>
             </div>
-          </div>
 
-          <div className="lc-field">
-            <span className="lc-label">{t(locale, "fitLabel")}</span>
-            <div className="lc-segmented">
-              <button
-                type="button"
-                className={`lc-segmented-btn ${fit === "pad" ? "active" : ""}`}
-                onClick={() => setFit("pad")}
-              >
-                {t(locale, "fitPad")}
-              </button>
-              <button
-                type="button"
-                className={`lc-segmented-btn ${fit === "crop" ? "active" : ""}`}
-                onClick={() => setFit("crop")}
-              >
-                {t(locale, "fitCrop")}
-              </button>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            className="lc-btn-secondary"
-            disabled={!online || applyingPortrait || callState !== "idle"}
-            onClick={() => void handleApplyPortrait()}
-          >
-            <RefreshCw size={14} />
-            <span>
-              {applyingPortrait ? t(locale, "applyingPortrait") : t(locale, "applyPortrait")}
-            </span>
-          </button>
-        </div>
-
-        {/* Voice & Dialogue Card */}
-        <div className="lc-card">
-          <div className="lc-card-header">
-            <h2 className="lc-card-title">
-              <Volume2 size={16} />
-              <span>{t(locale, "dialogueCard")}</span>
-            </h2>
-          </div>
-
-          <div className="lc-field">
-            <label className="lc-label">{t(locale, "languageLabel")}</label>
-            <div className="lc-segmented">
-              {(status?.languages ?? ["zh", "en"]).map((lang) => (
-                <button
-                  key={lang}
-                  type="button"
-                  className={`lc-segmented-btn ${language === lang ? "active" : ""}`}
-                  disabled={callState !== "idle"}
-                  onClick={() => setLanguage(lang)}
+            <div className="demo-field-row" style={{ marginTop: 10 }}>
+              <label className="demo-field">
+                <span>{locale === "zh" ? "分辨率（短边）" : "Size (short side)"}</span>
+                <select
+                  value={size}
+                  disabled={applyingPortrait}
+                  onChange={(e) => setSize(e.target.value)}
                 >
-                  {lang === "zh" ? "普通话" : "English"}
+                  {(status?.sizes ?? ["288x2", "384x2", "480x2", "512", "640", "768"]).map((s) => (
+                    <option key={s} value={s}>
+                      {formatSizePresetLabel(s, locale)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <div className="demo-field">
+                <span>{locale === "zh" ? "长边处理" : "Long side fit"}</span>
+                <div className="demo-segmented">
+                  <button
+                    type="button"
+                    aria-pressed={fit === "pad"}
+                    disabled={applyingPortrait}
+                    onClick={() => setFit("pad")}
+                  >
+                    {locale === "zh" ? "镜像模糊" : "Mirror blur"}
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={fit === "crop"}
+                    disabled={applyingPortrait}
+                    onClick={() => setFit("crop")}
+                  >
+                    {locale === "zh" ? "居中裁剪" : "Center crop"}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <p className="demo-note" style={{ marginTop: 8 }}>
+              {locale === "zh"
+                ? `等比缩放并 32 对齐，输出 ${outputText}。`
+                : `Scaled & 32-aligned, output ${outputText}.`}
+            </p>
+          </section>
+
+          {/* Card 2: Dialogue */}
+          <section className="demo-card">
+            <h2>
+              <MessageSquare size={15} />
+              <span>{locale === "zh" ? "对话" : "Dialogue"}</span>
+            </h2>
+
+            <label className="demo-field">
+              <span>{t(locale, "voiceLabel")}</span>
+              <div className="demo-voice-row">
+                <select
+                  value={activeVoice}
+                  disabled={voices.length === 0 || callState !== "idle"}
+                  onChange={(e) => void handleVoiceSelect(e.target.value)}
+                >
+                  {voices.length > 0 ? (
+                    voices.map((v: VoiceEntry) => (
+                      <option key={v.id} value={v.id}>
+                        {formatVoiceDisplayName(v, locale)}
+                      </option>
+                    ))
+                  ) : (
+                    <option value="">{t(locale, "noVoicesHint")}</option>
+                  )}
+                </select>
+                {isTauriEnv() && (
+                  <button
+                    type="button"
+                    className="demo-btn demo-btn-quiet demo-btn-icon"
+                    disabled={!mossReady || !activeVoice || auditioning}
+                    title={locale === "zh" ? "试听当前音色" : "Preview voice"}
+                    onClick={() => void handleQuickAudition()}
+                  >
+                    <Play size={13} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="demo-btn demo-btn-quiet"
+                  disabled={(!mossReady && !online) || callState !== "idle"}
+                  onClick={() => setShowCloneModal(true)}
+                >
+                  <Plus size={14} />
+                  <span>{locale === "zh" ? "克隆声音" : "Clone"}</span>
                 </button>
-              ))}
-            </div>
-          </div>
+              </div>
+            </label>
 
-          <div className="lc-field">
-            <label className="lc-label">{t(locale, "voiceLabel")}</label>
-            <div style={{ display: "flex", gap: 8 }}>
+            <label className="demo-field" style={{ marginTop: 10 }}>
+              <span>{locale === "zh" ? "对话模型" : "LLM Model"}</span>
               <select
-                className="lc-select"
-                value={status?.voice ?? ""}
-                disabled={!online || callState !== "idle"}
-                onChange={(e) => void handleVoiceSelect(e.target.value)}
-              >
-                {(status?.voices ?? []).map((v: VoiceEntry) => (
-                  <option key={v.id} value={v.id}>
-                    {v.label} {v.cloned ? "(Cloned)" : ""}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                className="lc-btn-secondary"
-                disabled={!online || callState !== "idle"}
-                onClick={() => setShowCloneModal(true)}
-              >
-                <Sparkles size={14} />
-                <span>{t(locale, "cloneVoice")}</span>
-              </button>
-            </div>
-          </div>
-
-          <div className="lc-field">
-            <label className="lc-label">{t(locale, "llmLabel")}</label>
-            <div style={{ display: "flex", gap: 8 }}>
-              <select
-                className="lc-select"
                 value={selectedLlmId}
                 disabled={callState !== "idle"}
-                onChange={(e) => setSelectedLlmId(e.target.value)}
+                onChange={(e) => onSelectLlmId(e.target.value)}
               >
-                <option value="">{t(locale, "noLlm")}</option>
+                <option value="">
+                  {locale === "zh" ? "不使用模型（内置回复）" : "No model (built-in replies)"}
+                </option>
                 {llmModels.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.name} ({m.model})
                   </option>
                 ))}
               </select>
-              <button
-                type="button"
-                className="lc-btn-secondary"
-                onClick={() => setShowLlmModal(true)}
-              >
-                <Bot size={14} />
-                <span>{t(locale, "manageModels")}</span>
-              </button>
+            </label>
+
+            <div className="demo-row" style={{ marginTop: 12 }}>
+              {callState === "idle" ? (
+                <button
+                  type="button"
+                  className="demo-btn demo-btn-primary demo-btn-wide"
+                  disabled={!online || status?.phase !== "ready"}
+                  onClick={() => void startCall()}
+                >
+                  <Mic size={15} />
+                  <span>{t(locale, "startCall")}</span>
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="demo-btn demo-btn-primary"
+                    style={{ flex: 1 }}
+                    disabled={callState !== "connected"}
+                    onClick={toggleMute}
+                  >
+                    {muted ? <MicOff size={15} /> : <Mic size={15} />}
+                    <span>{muted ? t(locale, "unmuteMic") : t(locale, "muteMic")}</span>
+                  </button>
+                  <button type="button" className="demo-btn demo-btn-quiet" onClick={stopCall}>
+                    <Square size={13} />
+                    <span>{locale === "zh" ? "结束" : "Stop"}</span>
+                  </button>
+                </>
+              )}
             </div>
-          </div>
+
+            {errorMsg && <p className="demo-note demo-error">{errorMsg}</p>}
+
+            <div className="demo-dialog" aria-live="polite" style={{ marginTop: 10 }}>
+              <div>
+                <span>{locale === "zh" ? "你" : "You"}</span>
+                <p className={userTranscript ? undefined : "placeholder"}>
+                  {userTranscript || micHint}
+                </p>
+              </div>
+              <div>
+                <span>{locale === "zh" ? "洛洛" : "Luo"}</span>
+                <p className={avatarReply ? undefined : "placeholder"}>
+                  {avatarReply || replyHint}
+                </p>
+              </div>
+            </div>
+          </section>
         </div>
 
-        {/* Call CTA Bar */}
-        <div className="lc-card">
-          {callState === "idle" ? (
-            <button
-              type="button"
-              className="lc-btn-primary"
-              disabled={!online || status?.phase !== "ready"}
-              onClick={() => void startCall()}
-            >
-              <Phone size={16} />
-              <span>{t(locale, "startCall")}</span>
-            </button>
-          ) : (
-            <div style={{ display: "flex", gap: 8 }}>
-              <button
-                type="button"
-                className="lc-btn-secondary"
-                style={{ flex: 1 }}
-                disabled={callState !== "connected"}
-                onClick={toggleMute}
-              >
-                {muted ? <MicOff size={15} /> : <Mic size={15} />}
-                <span>{muted ? t(locale, "unmuteMic") : t(locale, "muteMic")}</span>
-              </button>
-              <button
-                type="button"
-                className="lc-btn-danger"
-                style={{ flex: 1 }}
-                onClick={stopCall}
-              >
-                <PhoneOff size={15} />
-                <span>{t(locale, "stopCall")}</span>
-              </button>
-            </div>
-          )}
-
-          {errorMsg && (
-            <div className="lc-badge danger" style={{ borderRadius: 8, padding: "8px 10px" }}>
-              {errorMsg}
-            </div>
-          )}
-        </div>
-      </section>
-
-      {/* Right Showcase Column */}
-      <section className="workspace-showcase">
-        <div className="stage-frame">
-          <video
-            ref={videoRef}
-            className="stage-video"
-            style={{ display: nativeStreamActive ? "none" : "block" }}
-            playsInline
-            poster={posterUrl}
-          />
-          <canvas
-            ref={canvasRef}
-            className="stage-video"
-            style={{ display: nativeStreamActive ? "block" : "none" }}
-          />
-
-          {!online && (
-            <div
-              style={{
-                position: "absolute",
-                inset: 0,
-                display: "flex",
-                flexDirection: "column",
-                alignItems: "center",
-                justifyContent: "center",
-                color: "#d4d4dc",
-                gap: 6,
-                background: "rgba(19, 19, 22, 0.72)",
-              }}
-            >
-              <div style={{ fontWeight: 600, fontSize: 15 }}>{t(locale, "stageWaiting")}</div>
-              <div style={{ fontSize: 12, opacity: 0.75 }}>{t(locale, "stageHint")}</div>
-            </div>
-          )}
-
-          <div className="stage-overlay-top">
-            <span className="stage-pill">
-              <span className={`status-dot ${online ? "success" : "warning"}`} />
-              <span>{phaseText}</span>
-            </span>
-            {status && (
-              <span className="stage-pill">
-                {status.output_width}×{status.output_height} · 24 fps
-              </span>
+        {/* Right column: Hero 9:16 vertical stage + collapsible latency bar */}
+        <div className="live-preview">
+          <section className="demo-stage" aria-label={locale === "zh" ? "数字人画面" : "Avatar preview"}>
+            {callState === "connected" ? (
+              <>
+                <video
+                  ref={videoRef}
+                  style={{ display: nativeStreamActive ? "none" : "block" }}
+                  playsInline
+                  autoPlay
+                  poster={posterUrl}
+                />
+                <canvas
+                  ref={canvasRef}
+                  style={{ display: nativeStreamActive ? "block" : "none" }}
+                />
+              </>
+            ) : posterUrl ? (
+              <img className="demo-stage-poster" src={posterUrl} alt="Avatar" />
+            ) : (
+              <div className="demo-stage-empty">
+                <UserRound size={36} />
+              </div>
             )}
-          </div>
 
-          {(userTranscript || avatarReply) && (
-            <div className="stage-subtitles">
-              {userTranscript && (
-                <div className="subtitle-bubble">
-                  <strong>{t(locale, "youLabel")}: </strong>
-                  {userTranscript}
-                </div>
-              )}
-              {avatarReply && (
-                <div className="subtitle-bubble avatar">
-                  <strong>{t(locale, "avatarLabel")}: </strong>
-                  {avatarReply}
-                </div>
-              )}
+            <div className="demo-badge top">
+              <span className={`dot ${callState === "connected" ? "active" : online ? "ready" : ""}`} />
+              <span>{stageLabel}</span>
             </div>
-          )}
+
+            <div className="demo-badge bottom">
+              <span>{outputText}</span>
+              <em>24 fps</em>
+            </div>
+          </section>
+
+          <details className="demo-log">
+            <summary>
+              <ChevronRight className="caret" size={14} />
+              <Gauge size={15} />
+              <span>{locale === "zh" ? "时延明细" : "Latency"}</span>
+              <span className="headline">
+                {locale === "zh" ? "说完 → 回复" : "End → Reply"} {headline}
+              </span>
+            </summary>
+            <dl className="demo-metrics">
+              <div>
+                <dt>{t(locale, "metricEndToSpeak")}</dt>
+                <dd>{metrics.endToSpeakMs !== undefined ? `${metrics.endToSpeakMs} ms` : "—"}</dd>
+              </div>
+              <div>
+                <dt>{t(locale, "metricReact")}</dt>
+                <dd>{metrics.firstReactionMs !== undefined ? `${metrics.firstReactionMs} ms` : "—"}</dd>
+              </div>
+              <div>
+                <dt>{t(locale, "metricLlm")}</dt>
+                <dd>{metrics.llmMs !== undefined ? `${metrics.llmMs} ms` : "—"}</dd>
+              </div>
+              <div>
+                <dt>{t(locale, "metricTts")}</dt>
+                <dd>{metrics.ttsMs !== undefined ? `${metrics.ttsMs} ms` : "—"}</dd>
+              </div>
+              <div>
+                <dt>{t(locale, "metricViduFirst")}</dt>
+                <dd>{metrics.viduFirstMs !== undefined ? `${metrics.viduFirstMs} ms` : "—"}</dd>
+              </div>
+              <div>
+                <dt>{t(locale, "metricViduTotal")}</dt>
+                <dd>{metrics.viduTotalMs !== undefined ? `${metrics.viduTotalMs} ms` : "—"}</dd>
+              </div>
+              <div>
+                <dt>{t(locale, "metricBuffer")}</dt>
+                <dd>
+                  {metrics.bufferedFrames !== undefined
+                    ? `${metrics.bufferedFrames} / ${metrics.totalFrames ?? "?"}`
+                    : "—"}
+                </dd>
+              </div>
+              <div>
+                <dt>{t(locale, "metricUnderrun")}</dt>
+                <dd>{metrics.underrunFrames !== undefined ? `${metrics.underrunFrames} f` : "—"}</dd>
+              </div>
+            </dl>
+          </details>
         </div>
-
-        {/* Lower Telemetry Card */}
-        <div className="showcase-bottom">
-          <div className="lc-card-header">
-            <h3 className="lc-card-title">
-              <Activity size={15} />
-              <span>{t(locale, "telemetryTitle")}</span>
-            </h3>
-            {metrics.speculative && <span className="lc-badge accent">Speculative</span>}
-          </div>
-
-          <div className="telemetry-grid">
-            <div className="telemetry-item">
-              <span className="telemetry-k">{t(locale, "metricEndToSpeak")}</span>
-              <span className="telemetry-v">
-                {metrics.endToSpeakMs !== undefined ? `${metrics.endToSpeakMs} ms` : "—"}
-              </span>
-            </div>
-            <div className="telemetry-item">
-              <span className="telemetry-k">{t(locale, "metricReact")}</span>
-              <span className="telemetry-v">
-                {metrics.firstReactionMs !== undefined ? `${metrics.firstReactionMs} ms` : "—"}
-              </span>
-            </div>
-            <div className="telemetry-item">
-              <span className="telemetry-k">{t(locale, "metricLlm")}</span>
-              <span className="telemetry-v">
-                {metrics.llmMs !== undefined ? `${metrics.llmMs} ms` : "—"}
-              </span>
-            </div>
-            <div className="telemetry-item">
-              <span className="telemetry-k">{t(locale, "metricTts")}</span>
-              <span className="telemetry-v">
-                {metrics.ttsMs !== undefined ? `${metrics.ttsMs} ms` : "—"}
-              </span>
-            </div>
-            <div className="telemetry-item">
-              <span className="telemetry-k">{t(locale, "metricViduFirst")}</span>
-              <span className="telemetry-v">
-                {metrics.viduFirstMs !== undefined ? `${metrics.viduFirstMs} ms` : "—"}
-              </span>
-            </div>
-            <div className="telemetry-item">
-              <span className="telemetry-k">{t(locale, "metricViduTotal")}</span>
-              <span className="telemetry-v">
-                {metrics.viduTotalMs !== undefined ? `${metrics.viduTotalMs} ms` : "—"}
-              </span>
-            </div>
-            <div className="telemetry-item">
-              <span className="telemetry-k">{t(locale, "metricBuffer")}</span>
-              <span className="telemetry-v">
-                {metrics.bufferedFrames !== undefined
-                  ? `${metrics.bufferedFrames} / ${metrics.totalFrames ?? "?"}`
-                  : "—"}
-              </span>
-            </div>
-            <div className="telemetry-item">
-              <span className="telemetry-k">{t(locale, "metricUnderrun")}</span>
-              <span className="telemetry-v">
-                {metrics.underrunFrames !== undefined ? `${metrics.underrunFrames} f` : "—"}
-              </span>
-            </div>
-          </div>
-        </div>
-      </section>
+      </div>
 
       {showCloneModal && (
         <CloneVoiceModal
           endpoint={endpoint}
+          modelRoot={modelRoot}
+          workDir={workDir}
           locale={locale}
           onClose={() => setShowCloneModal(false)}
-          onSaved={() => onRefreshStatus()}
-        />
-      )}
-
-      {showLlmModal && (
-        <LlmModelsModal
-          endpoint={endpoint}
-          locale={locale}
-          models={llmModels}
-          onChange={onChangeLlmModels}
-          onClose={() => setShowLlmModal(false)}
+          onSaved={(voice) => {
+            onRefreshVoices();
+            void onSelectVoice(voice);
+          }}
         />
       )}
     </div>

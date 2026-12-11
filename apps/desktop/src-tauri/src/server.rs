@@ -410,47 +410,7 @@ async fn handle_voice(
 }
 
 fn decode_audio_to_stereo_48k(bytes: &[u8]) -> Result<Vec<f32>, String> {
-    if let Ok(mut reader) = hound::WavReader::new(std::io::Cursor::new(bytes)) {
-        let spec = reader.spec();
-        let ch = spec.channels as usize;
-        let samples: Vec<f32> = match spec.sample_format {
-            hound::SampleFormat::Int => {
-                let max = (1i64 << (spec.bits_per_sample - 1)) as f32;
-                reader
-                    .samples::<i32>()
-                    .filter_map(Result::ok)
-                    .map(|s| s as f32 / max)
-                    .collect()
-            }
-            hound::SampleFormat::Float => reader.samples::<f32>().filter_map(Result::ok).collect(),
-        };
-        let frames = samples.len() / ch.max(1);
-        let mut stereo = Vec::with_capacity(frames * 2);
-        for f in 0..frames {
-            let l = samples[f * ch];
-            let r = if ch > 1 { samples[f * ch + 1] } else { l };
-            stereo.push(l);
-            stereo.push(r);
-        }
-        if spec.sample_rate == TTS_SAMPLE_RATE {
-            return Ok(stereo);
-        }
-        // Linear resample to 48kHz
-        let out_frames = ((frames as f64) * (TTS_SAMPLE_RATE as f64) / (spec.sample_rate as f64)).round() as usize;
-        let mut resampled = Vec::with_capacity(out_frames * 2);
-        for i in 0..out_frames {
-            let src_pos = (i as f64) * (spec.sample_rate as f64) / (TTS_SAMPLE_RATE as f64);
-            let idx = (src_pos.floor() as usize).min(frames.saturating_sub(1));
-            let frac = (src_pos - idx as f64) as f32;
-            let next = (idx + 1).min(frames.saturating_sub(1));
-            let l = stereo[idx * 2] * (1.0 - frac) + stereo[next * 2] * frac;
-            let r = stereo[idx * 2 + 1] * (1.0 - frac) + stereo[next * 2 + 1] * frac;
-            resampled.push(l);
-            resampled.push(r);
-        }
-        return Ok(resampled);
-    }
-    Err("Please provide a WAV audio file for native voice cloning.".to_string())
+    crate::tts::decode_audio_to_stereo_48k(bytes)
 }
 
 async fn handle_voice_clone(

@@ -14,10 +14,10 @@
       {
         "label": "main",
         "title": "LocAvatar",
-        "width": 1480,
-        "height": 960,
-        "minWidth": 1180,
-        "minHeight": 760,
+        "width": 1240,
+        "height": 860,
+        "minWidth": 960,
+        "minHeight": 720,
         "decorations": false,
         "center": true
       }
@@ -28,6 +28,12 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all"
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ]
   }
 }

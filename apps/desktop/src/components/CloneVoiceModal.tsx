@@ -1,23 +1,43 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Mic, Play, Square, Upload, X } from "lucide-react";
 import { cloneVoiceDraft, previewClonedVoice, saveClonedVoice, VoiceEntry } from "../lib/api";
+import { blobToWav48kBytes } from "../lib/audio";
 import { Locale, t } from "../lib/i18n";
+import {
+  isTauriEnv,
+  mossCloneDraft,
+  mossPreviewClone,
+  mossSaveClone,
+} from "../lib/platform";
 
 interface CloneVoiceModalProps {
   endpoint: string;
+  modelRoot: string;
+  workDir: string;
   locale: Locale;
   onClose: () => void;
   onSaved: (voice: string, voices: VoiceEntry[]) => void;
 }
 
-export function CloneVoiceModal({ endpoint, locale, onClose, onSaved }: CloneVoiceModalProps) {
+export function CloneVoiceModal({
+  endpoint,
+  modelRoot,
+  workDir,
+  locale,
+  onClose,
+  onSaved,
+}: CloneVoiceModalProps) {
   const [cloneId, setCloneId] = useState<string | null>(null);
   const [durationS, setDurationS] = useState<number | null>(null);
+  const [frames, setFrames] = useState<number | null>(null);
   const [recording, setRecording] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [recordSec, setRecordSec] = useState(0);
+  const [busyMode, setBusyMode] = useState<"idle" | "encoding" | "previewing" | "saving">("idle");
   const [error, setError] = useState<string | null>(null);
   const [previewText, setPreviewText] = useState(
-    locale === "zh" ? "你好，这是我克隆的新声音。" : "Hello, this is my newly cloned voice."
+    locale === "zh"
+      ? "你好，这是我刚刚克隆的新声音，请多指教。"
+      : "Hello! This is my newly cloned voice for the live avatar."
   );
   const [voiceName, setVoiceName] = useState("");
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
@@ -25,18 +45,36 @@ export function CloneVoiceModal({ endpoint, locale, onClose, onSaved }: CloneVoi
   const fileInputRef = useRef<HTMLInputElement>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) window.clearInterval(timerRef.current);
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+    };
+  }, [previewUrl]);
+
+  const busy = busyMode !== "idle";
 
   async function processAudioBlob(blob: Blob, filename: string) {
-    setBusy(true);
+    setBusyMode("encoding");
     setError(null);
     try {
-      const res = await cloneVoiceDraft(endpoint, blob, filename);
+      const wavBytes = await blobToWav48kBytes(blob);
+      const res = isTauriEnv()
+        ? await mossCloneDraft(modelRoot, workDir, wavBytes)
+        : await cloneVoiceDraft(
+            endpoint,
+            new Blob([wavBytes as unknown as BlobPart], { type: "audio/wav" }),
+            filename.replace(/\.[^.]+$/, "") + ".wav"
+          );
       setCloneId(res.clone_id);
       setDurationS(res.duration_s);
+      setFrames(res.frames);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
+      setBusyMode("idle");
     }
   }
 
@@ -44,6 +82,10 @@ export function CloneVoiceModal({ endpoint, locale, onClose, onSaved }: CloneVoi
     if (recording) {
       recorderRef.current?.stop();
       setRecording(false);
+      if (timerRef.current !== null) {
+        window.clearInterval(timerRef.current);
+        timerRef.current = null;
+      }
       return;
     }
     setError(null);
@@ -62,6 +104,21 @@ export function CloneVoiceModal({ endpoint, locale, onClose, onSaved }: CloneVoi
       recorderRef.current = mr;
       mr.start();
       setRecording(true);
+      setRecordSec(0);
+      timerRef.current = window.setInterval(() => {
+        setRecordSec((s) => {
+          if (s + 1 >= 15) {
+            mr.stop();
+            setRecording(false);
+            if (timerRef.current !== null) {
+              window.clearInterval(timerRef.current);
+              timerRef.current = null;
+            }
+            return 15;
+          }
+          return s + 1;
+        });
+      }, 1000);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
@@ -69,31 +126,35 @@ export function CloneVoiceModal({ endpoint, locale, onClose, onSaved }: CloneVoi
 
   async function handlePreview() {
     if (!cloneId || !previewText.trim()) return;
-    setBusy(true);
+    setBusyMode("previewing");
     setError(null);
     try {
-      const wavBlob = await previewClonedVoice(endpoint, cloneId, previewText.trim());
+      const wavBlob = isTauriEnv()
+        ? await mossPreviewClone(modelRoot, workDir, cloneId, previewText.trim())
+        : await previewClonedVoice(endpoint, cloneId, previewText.trim());
       if (previewUrl) URL.revokeObjectURL(previewUrl);
       setPreviewUrl(URL.createObjectURL(wavBlob));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
+      setBusyMode("idle");
     }
   }
 
   async function handleSave() {
     if (!cloneId || !voiceName.trim()) return;
-    setBusy(true);
+    setBusyMode("saving");
     setError(null);
     try {
-      const res = await saveClonedVoice(endpoint, cloneId, voiceName.trim());
+      const res = isTauriEnv()
+        ? await mossSaveClone(modelRoot, workDir, cloneId, voiceName.trim())
+        : await saveClonedVoice(endpoint, cloneId, voiceName.trim());
       onSaved(res.voice, res.voices);
       onClose();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
+      setBusyMode("idle");
     }
   }
 
@@ -107,6 +168,10 @@ export function CloneVoiceModal({ endpoint, locale, onClose, onSaved }: CloneVoi
           </button>
         </div>
 
+        <p className="page-subtitle" style={{ marginTop: -4 }}>
+          {t(locale, "cloneHint")}
+        </p>
+
         <div style={{ display: "flex", gap: 8 }}>
           <input
             ref={fileInputRef}
@@ -116,6 +181,7 @@ export function CloneVoiceModal({ endpoint, locale, onClose, onSaved }: CloneVoi
             onChange={(e) => {
               const f = e.target.files?.[0];
               if (f) void processAudioBlob(f, f.name);
+              e.target.value = "";
             }}
           />
           <button
@@ -126,7 +192,7 @@ export function CloneVoiceModal({ endpoint, locale, onClose, onSaved }: CloneVoi
             onClick={() => fileInputRef.current?.click()}
           >
             <Upload size={15} />
-            <span>{t(locale, "cloneUpload")}</span>
+            <span>{busyMode === "encoding" ? t(locale, "cloneEncoding") : t(locale, "cloneUpload")}</span>
           </button>
 
           <button
@@ -137,13 +203,15 @@ export function CloneVoiceModal({ endpoint, locale, onClose, onSaved }: CloneVoi
             onClick={() => void handleToggleRecord()}
           >
             {recording ? <Square size={14} /> : <Mic size={15} />}
-            <span>{recording ? t(locale, "cloneStopRecord") : t(locale, "cloneRecord")}</span>
+            <span>
+              {recording ? `${t(locale, "cloneStopRecord")} (${recordSec}s)` : t(locale, "cloneRecord")}
+            </span>
           </button>
         </div>
 
         {cloneId && (
           <div className="lc-badge success" style={{ alignSelf: "flex-start" }}>
-            RVQ Encoded · {durationS?.toFixed(1)}s
+            RVQ Encoded · {durationS?.toFixed(1)}s{frames ? ` · ${frames} frames` : ""}
           </div>
         )}
 
@@ -162,18 +230,20 @@ export function CloneVoiceModal({ endpoint, locale, onClose, onSaved }: CloneVoi
               onClick={() => void handlePreview()}
             >
               <Play size={14} />
-              <span>{t(locale, "clonePreviewBtn")}</span>
+              <span>
+                {busyMode === "previewing" ? t(locale, "clonePreviewing") : t(locale, "clonePreviewBtn")}
+              </span>
             </button>
           </div>
         </div>
 
-        {previewUrl && <audio controls src={previewUrl} style={{ width: "100%" }} />}
+        {previewUrl && <audio controls autoPlay src={previewUrl} style={{ width: "100%" }} />}
 
         <div className="lc-field">
           <label className="lc-label">{t(locale, "cloneNameLabel")}</label>
           <input
             className="lc-input"
-            placeholder="e.g. Studio Speaker"
+            placeholder={t(locale, "cloneNamePlaceholder")}
             value={voiceName}
             onChange={(e) => setVoiceName(e.target.value)}
           />

@@ -1,7 +1,9 @@
 export interface VoiceEntry {
   id: string;
   label: string;
+  group?: string;
   gender?: string;
+  language?: string;
   cloned?: boolean;
 }
 
