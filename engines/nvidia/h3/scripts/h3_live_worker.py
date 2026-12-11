@@ -369,7 +369,7 @@ def main() -> None:
         "qwen_weight_loading": "mmap",
         "video_vae_tile_size": 32 if max(width // 16, height // 16) <= 32 else 16,
         "dit_weight_cache_mib": 12288,
-        "dit_weight_cache_reserve_mib": 5632,
+        "dit_weight_cache_reserve_mib": 7680,
         "mlp_chunk_rows": 1024,
         "force_vae": use_vae,
         "driving_audio": True,
