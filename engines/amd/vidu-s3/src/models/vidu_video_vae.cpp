@@ -2,6 +2,7 @@
 #include "models/model_loader.h"
 #include "models/vidu_avatar.h"
 #include "core/hip_runtime_ctx.h"
+#include "hip/gfx1151_wmma.h"
 #include "hip/hip_ops.h"
 
 #include <hip/hip_runtime.h>
@@ -9,9 +10,13 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace vidu {
@@ -51,6 +56,7 @@ Tensor make_bf16_vec(const std::array<float, kChannels>& vals, bool invert) {
 
 struct VideoVae::Impl {
     std::unordered_map<std::string, Tensor> weights, history;
+    std::unordered_set<std::string> packed_weights;
     Tensor center_bf16, std_bf16, inv_std_bf16;
     std::string prefix;
     bool decoder = false, ema = false, first = true;
@@ -80,9 +86,35 @@ struct VideoVae::Impl {
             else if (t.dtype() != DataType::BF16)
                 throw std::runtime_error("Unsupported Vidu video VAE weight dtype: " + key);
             // Convert conv weights to channels-last once at load time (OHWI for 4D, OTHWI for 5D).
+            // For 3x3 / 3x3x3 convs with Cin % 32 == 0, pre-pack into [Kt*9, Cin/32, Cout, 32]
+            // for 100% coalesced 4 KB weight bursts in direct_conv3d_chunk32_kernel.
             if (!key.ends_with("gamma")) {
-                if (t.ndim() == 5) t = h3::hip::transpose_weight_oithw_to_othwi(t);
-                else if (t.ndim() == 4) t = h3::hip::transpose_weight_oihw_to_ohwi(t);
+                if (t.ndim() == 5) {
+                    t = h3::hip::transpose_weight_oithw_to_othwi(t);
+                    const int Cout = static_cast<int>(t.size(0));
+                    const int Kt = static_cast<int>(t.size(1));
+                    const int Kh = static_cast<int>(t.size(2));
+                    const int Kw = static_cast<int>(t.size(3));
+                    const int Cin = static_cast<int>(t.size(4));
+                    if (h3::hip::wmma::supported() && (Kt == 1 || Kt == 3) && Kh == 3 && Kw == 3 &&
+                        Cin >= 32 && (Cin % 32 == 0)) {
+                        h3::hip::wmma::pack_conv3d_bf16_ck32_inplace(t.data(), Cout, Kt, Cin);
+                        packed_weights.insert(key);
+                    }
+                } else if (t.ndim() == 4) {
+                    t = h3::hip::transpose_weight_oihw_to_ohwi(t);
+                    // Only pack 4D 3x3 convs on decoder (resample.1, stride=1 pad=1).
+                    // Encoder 4D 3x3 convs use stride=2 (im2col path).
+                    const int Cout = static_cast<int>(t.size(0));
+                    const int Kh = static_cast<int>(t.size(1));
+                    const int Kw = static_cast<int>(t.size(2));
+                    const int Cin = static_cast<int>(t.size(3));
+                    if (decoder && h3::hip::wmma::supported() && Kh == 3 && Kw == 3 &&
+                        Cin >= 32 && (Cin % 32 == 0)) {
+                        h3::hip::wmma::pack_conv3d_bf16_ck32_inplace(t.data(), Cout, 1, Cin);
+                        packed_weights.insert(key);
+                    }
+                }
             } else {
                 t = t.reshape({t.numel()});
             }
@@ -116,13 +148,32 @@ struct VideoVae::Impl {
     // x: [N, H, W, Cin] -> [N, out_H, out_W, Cout]
     Tensor conv2(const Tensor& x, const std::string& name, int stride,
                  int pad_t, int pad_b, int pad_l, int pad_r) const {
+        const bool packed = packed_weights.contains(checkpoint_key(name + ".weight"));
         return h3::hip::conv2d_bf16_nhwc(x, weight(name + ".weight"), weight(name + ".bias"),
-                                         stride, pad_t, pad_b, pad_l, pad_r);
+                                         stride, pad_t, pad_b, pad_l, pad_r, packed);
     }
 
     // x: [1, T, H, W, Cin] -> [1, out_T, H, W, Cout]
     Tensor conv3(const Tensor& x, const std::string& name, bool cache = false) {
         const auto& kernel = weight(name + ".weight"); // [Cout, Kt, Kh, Kw, Cin]
+        const bool packed = packed_weights.contains(checkpoint_key(name + ".weight"));
+        // Fast exact path for single-frame uncached causal Conv3D (VideoVae::encode!):
+        // When pad_front == Kt - 1 and cur_t == 1, frames 0..Kt-2 are identically zero,
+        // so only the last temporal slice (kt = Kt - 1) contributes — 3x fewer FLOPs & weight reads!
+        if (!cache && x.size(1) == 1 && kernel.size(1) > 1 && packed) {
+            const int Cout = static_cast<int>(kernel.size(0));
+            const int Kt = static_cast<int>(kernel.size(1));
+            const int H = static_cast<int>(x.size(2));
+            const int W = static_cast<int>(x.size(3));
+            const int Cin = static_cast<int>(x.size(4));
+            const size_t slice_elems = size_t(9) * Cin * Cout;
+            const auto* w_last_kt = static_cast<const uint16_t*>(kernel.data()) + size_t(Kt - 1) * slice_elems;
+            Tensor out({1, 1, H, W, Cout}, DataType::BF16, Backend::HIP);
+            h3::hip::wmma::direct_conv3d_bf16_ndhwc(
+                x.data(), w_last_kt, weight(name + ".bias").data(), out.data(),
+                1, 1, H, W, Cin, Cout, 1, true, 0);
+            return out;
+        }
         int64_t front = kernel.size(1) - 1;
         Tensor previous;
         if (cache) {
@@ -167,7 +218,7 @@ struct VideoVae::Impl {
         }
         const int py = static_cast<int>(kernel.size(2) / 2);
         const int px = static_cast<int>(kernel.size(3) / 2);
-        return h3::hip::conv3d_bf16_ndhwc(hidden, kernel, weight(name + ".bias"), 0, py, px);
+        return h3::hip::conv3d_bf16_ndhwc(hidden, kernel, weight(name + ".bias"), 0, py, px, packed);
     }
 
     Tensor temporal_up(const Tensor& x, const std::string& name) {
@@ -251,19 +302,30 @@ struct VideoVae::Impl {
 
         std::vector<Tensor> decoded;
         decoded.reserve(static_cast<size_t>(total_lat_t));
+        const bool prof = std::getenv("LOCAVATAR_PROFILE") != nullptr;
+        double t_conv1 = 0, t_mid = 0, t_lvl[4] = {0, 0, 0, 0}, t_head = 0;
+        auto now = [] { return std::chrono::steady_clock::now(); };
+        auto ms_since = [](auto t0) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
         for (int64_t index = 0; index < total_lat_t; ++index) {
+            if (prof) h3::gpu_sync();
+            auto t0 = now();
             Tensor single_t({1, 1, pH, pW, pC}, DataType::BF16, Backend::HIP);
             h3::hip_check(hipMemcpyAsync(single_t.data(),
                                          static_cast<const char*>(projected.data()) + index * proj_frame_bytes,
                                          proj_frame_bytes, hipMemcpyDeviceToDevice, nullptr), "vae slice frame");
             auto hidden = conv3(single_t, "decoder.conv1", true);
+            if (prof) { h3::gpu_sync(); t_conv1 += ms_since(t0); t0 = now(); }
             hidden = middle(hidden, "decoder.middle.");
+            if (prof) { h3::gpu_sync(); t_mid += ms_since(t0); t0 = now(); }
             for (int level = 0; level < 4; ++level) {
                 const auto group = "decoder.upsamples." + std::to_string(level) + ".upsamples.";
                 const auto input = hidden;
                 for (int block = 0; block < 3; ++block)
                     hidden = residual(hidden, group + std::to_string(block));
-                if (level == 3) break;
+                if (level == 3) {
+                    if (prof) { h3::gpu_sync(); t_lvl[level] += ms_since(t0); t0 = now(); }
+                    break;
+                }
                 const int temporal = level < 2 ? 2 : 1;
                 if (temporal == 2) hidden = temporal_up(hidden, group + "3.time_conv");
                 const int64_t frames = hidden.size(1), H = hidden.size(2), W = hidden.size(3), C = hidden.size(4);
@@ -276,9 +338,15 @@ struct VideoVae::Impl {
                     static_cast<int>(input.size(4)), static_cast<int>(hidden.size(4)),
                     static_cast<int>(input.size(1)), static_cast<int>(hidden.size(1)),
                     skip_t, temporal, static_cast<int>(H), static_cast<int>(W));
+                if (prof) { h3::gpu_sync(); t_lvl[level] += ms_since(t0); t0 = now(); }
             }
             decoded.push_back(conv3(norm_cl(hidden, "decoder.head.0", true), "decoder.head.2", true));
+            if (prof) { h3::gpu_sync(); t_head += ms_since(t0); }
             first = false;
+        }
+        if (prof) {
+            std::fprintf(stderr, "[vae-prof] T=%lld | conv1=%.1fms mid=%.1fms L0=%.1fms L1=%.1fms L2=%.1fms L3=%.1fms head=%.1fms\n",
+                         (long long)total_lat_t, t_conv1, t_mid, t_lvl[0], t_lvl[1], t_lvl[2], t_lvl[3], t_head);
         }
 
         int64_t total_frames = 0;

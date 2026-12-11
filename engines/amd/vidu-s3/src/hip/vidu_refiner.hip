@@ -99,13 +99,20 @@ __global__ void rms_kernel(const BF16* __restrict__ input, const void* __restric
     const int lane = threadIdx.x;
     const int64_t base = int64_t(blockIdx.x) * hidden;
     if (hidden == 4096) {
-        float cached[16];
+        const auto* in_u4 = reinterpret_cast<const uint4*>(input + base);
+        auto* out_u4 = reinterpret_cast<uint4*>(output + base);
+        const auto* res_u4 = residual ? reinterpret_cast<const uint4*>(residual + base) : nullptr;
+        uint4 v0 = in_u4[lane];
+        uint4 v1 = in_u4[lane + 256];
+        const BF16* p0 = reinterpret_cast<const BF16*>(&v0);
+        const BF16* p1 = reinterpret_cast<const BF16*>(&v1);
+        float c0[8], c1[8];
         float sum = 0.f;
         #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            const float value = __bfloat162float(input[base + i * threads + lane]);
-            cached[i] = value;
-            sum += value * value;
+        for (int i = 0; i < 8; ++i) {
+            c0[i] = __bfloat162float(p0[i]);
+            c1[i] = __bfloat162float(p1[i]);
+            sum += c0[i] * c0[i] + c1[i] * c1[i];
         }
         sum = warp_sum(sum);
         if ((lane & 31) == 0) sums[lane >> 5] = sum;
@@ -119,16 +126,23 @@ __global__ void rms_kernel(const BF16* __restrict__ input, const void* __restric
         const int row = (Scaled && prefix && int(blockIdx.x) + start >= prefix) ? 1 : 0;
         const float* fscale = Scaled ? static_cast<const float*>(scale) + row * 4096 : nullptr;
         const BF16* bscale = Scaled ? nullptr : static_cast<const BF16*>(scale);
+        uint4 r0{}, r1{};
+        if (res_u4) { r0 = res_u4[lane]; r1 = res_u4[lane + 256]; }
+        const BF16* rp0 = reinterpret_cast<const BF16*>(&r0);
+        const BF16* rp1 = reinterpret_cast<const BF16*>(&r1);
+        BF16 o0[8], o1[8];
+        const int ch0 = lane * 8, ch1 = (lane + 256) * 8;
         #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            const int channel = i * threads + lane;
-            float value = cached[i] * inv;
-            if constexpr (Scaled) value *= fscale[channel];
-            else value *= __bfloat162float(bscale[channel]);
-            auto rounded = __float2bfloat16(value);
-            if (residual) rounded = bf16_add(residual[base + channel], rounded);
-            output[base + channel] = rounded;
+        for (int i = 0; i < 8; ++i) {
+            float sc0 = Scaled ? fscale[ch0 + i] : __bfloat162float(bscale[ch0 + i]);
+            float sc1 = Scaled ? fscale[ch1 + i] : __bfloat162float(bscale[ch1 + i]);
+            BF16 b0 = __float2bfloat16(c0[i] * inv * sc0);
+            BF16 b1 = __float2bfloat16(c1[i] * inv * sc1);
+            o0[i] = res_u4 ? bf16_add(rp0[i], b0) : b0;
+            o1[i] = res_u4 ? bf16_add(rp1[i], b1) : b1;
         }
+        out_u4[lane]       = *reinterpret_cast<const uint4*>(o0);
+        out_u4[lane + 256] = *reinterpret_cast<const uint4*>(o1);
         return;
     }
     float sum = 0.f;
@@ -199,10 +213,13 @@ __global__ void rope_phases(float* cosine, float* sine, int tokens, int height, 
     sine[index] = sinf(angle);
 }
 
-__global__ void project_heads(const BF16* input, const BF16* qnorm, const BF16* knorm, const float* cosine,
-                              const float* sine, BF16* q, BF16* k, BF16* v, int tokens, int heads, int total,
+__global__ void project_heads(const BF16* __restrict__ input, const BF16* __restrict__ qnorm,
+                              const BF16* __restrict__ knorm, const float* __restrict__ cosine,
+                              const float* __restrict__ sine, BF16* __restrict__ q, BF16* __restrict__ k,
+                              BF16* __restrict__ v, int tokens, int heads, int total,
                               int offset, bool video) {
-    const int64_t index = int64_t(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
+    const int warp_in_block = threadIdx.x >> 5;
+    const int64_t index = int64_t(blockIdx.x) * (blockDim.x >> 5) + warp_in_block;
     if (index >= int64_t(tokens) * heads) return;
     const int head = static_cast<int>(index % heads);
     const int token = static_cast<int>(index / heads);
@@ -210,24 +227,41 @@ __global__ void project_heads(const BF16* input, const BF16* qnorm, const BF16* 
     const int table = video ? 64 : 16;
     const auto* source = input + index * 384;
     const int64_t base = (int64_t(head) * total + offset + token) * 128;
+    __shared__ float sq[threads / 32][128];
+    __shared__ float sk[threads / 32][128];
     float qsum = 0.f, ksum = 0.f;
-    for (int channel = lane; channel < 128; channel += 32) {
-        const float first = __bfloat162float(source[channel]), second = __bfloat162float(source[channel + 128]);
-        qsum += first * first;
-        ksum += second * second;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int c = i * 32 + lane;
+        const float fq = __bfloat162float(source[c]);
+        const float fk = __bfloat162float(source[c + 128]);
+        sq[warp_in_block][c] = fq;
+        sk[warp_in_block][c] = fk;
+        qsum += fq * fq;
+        ksum += fk * fk;
+        v[base + c] = source[c + 256];
     }
     const float qi = rsqrtf(warp_sum(qsum) * (1.f / 128.f) + 1e-6f);
     const float ki = rsqrtf(warp_sum(ksum) * (1.f / 128.f) + 1e-6f);
-    for (int channel = lane; channel < 128; channel += 32) {
-        float qvalue = (__bfloat162float(source[channel]) * qi) * __bfloat162float(qnorm[channel]);
-        float kvalue = (__bfloat162float(source[channel + 128]) * ki) * __bfloat162float(knorm[channel]);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int c = i * 32 + lane;
+        sq[warp_in_block][c] = (sq[warp_in_block][c] * qi) * __bfloat162float(qnorm[c]);
+        sk[warp_in_block][c] = (sk[warp_in_block][c] * ki) * __bfloat162float(knorm[c]);
+    }
+    __builtin_amdgcn_wave_barrier();
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int channel = i * 32 + lane;
+        float qvalue = sq[warp_in_block][channel];
+        float kvalue = sk[warp_in_block][channel];
         if (video || channel < 32) {
             const int start = !video || channel < 32 ? 0 : channel < 80 ? 32 : 80;
             const int half_width = start ? 24 : 16, local = channel - start;
             const bool first = local < half_width;
             const int partner = first ? channel + half_width : channel - half_width;
-            const float qpartner = (__bfloat162float(source[partner]) * qi) * __bfloat162float(qnorm[partner]);
-            const float kpartner = (__bfloat162float(source[partner + 128]) * ki) * __bfloat162float(knorm[partner]);
+            const float qpartner = sq[warp_in_block][partner];
+            const float kpartner = sk[warp_in_block][partner];
             const int phase = token * table + start / 2 + local % half_width;
             const float c = cosine[phase], s = first ? -sine[phase] : sine[phase];
             qvalue = qvalue * c + qpartner * s;
@@ -235,7 +269,6 @@ __global__ void project_heads(const BF16* input, const BF16* qnorm, const BF16* 
         }
         q[base + channel] = __float2bfloat16(qvalue);
         k[base + channel] = __float2bfloat16(kvalue);
-        v[base + channel] = source[channel + 256];
     }
 }
 } // namespace

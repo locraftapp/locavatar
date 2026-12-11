@@ -716,7 +716,8 @@ Tensor conv3d_fp32_ncdhw(const Tensor& x, const Tensor& w, const Tensor& bias, i
 }
 
 Tensor conv2d_bf16_nhwc(const Tensor& x, const Tensor& w_nhwc, const Tensor& bias,
-                        int stride, int pad_top, int pad_bottom, int pad_left, int pad_right) {
+                        int stride, int pad_top, int pad_bottom, int pad_left, int pad_right,
+                        bool packed_w) {
     // x: [N, H, W, Cin], w_nhwc: [Cout, Kh, Kw, Cin]
     const int N = static_cast<int>(x.size(0));
     const int H = static_cast<int>(x.size(1));
@@ -734,6 +735,14 @@ Tensor conv2d_bf16_nhwc(const Tensor& x, const Tensor& w_nhwc, const Tensor& bia
     if (Kh == 1 && Kw == 1 && stride == 1 && pad_top == 0 && pad_bottom == 0 && pad_left == 0 && pad_right == 0) {
         bf16_linear_raw(x.data(), w_nhwc.data(), bias.data(), out.data(), static_cast<int>(total_p), Cout, Cin);
         return out;
+    }
+    // Fast path for 3x3 stride-1 pad=1 conv: zero-im2col direct BF16 WMMA!
+    if (Kh == 3 && Kw == 3 && stride == 1 && pad_top == 1 && pad_bottom == 1 && pad_left == 1 && pad_right == 1 &&
+        wmma::supported() && Cin >= 32 && (Cin % 32 == 0)) {
+        if (wmma::direct_conv3d_bf16_ndhwc(x.data(), w_nhwc.data(), bias.data(), out.data(),
+                                           N, 1, H, W, Cin, Cout, 1, packed_w, 0)) {
+            return out;
+        }
     }
 
     const int K_col = Kh * Kw * Cin;
@@ -776,7 +785,7 @@ Tensor conv2d_bf16_nhwc(const Tensor& x, const Tensor& w_nhwc, const Tensor& bia
 }
 
 Tensor conv3d_bf16_ndhwc(const Tensor& x, const Tensor& w_ndhwc, const Tensor& bias,
-                         int pad_t, int pad_h, int pad_w) {
+                         int pad_t, int pad_h, int pad_w, bool packed_w) {
     // x: [N, T, H, W, Cin], w_ndhwc: [Cout, Kt, Kh, Kw, Cin]
     const int N = static_cast<int>(x.size(0));
     const int T = static_cast<int>(x.size(1));
@@ -798,6 +807,13 @@ Tensor conv3d_bf16_ndhwc(const Tensor& x, const Tensor& w_ndhwc, const Tensor& b
     if (Kt == 1 && Kh == 1 && Kw == 1 && pad_t == 0 && pad_h == 0 && pad_w == 0) {
         bf16_linear_raw(x.data(), w_ndhwc.data(), bias.data(), out.data(), static_cast<int>(total_v), Cout, Cin);
         return out;
+    }
+    if ((Kt == 1 || Kt == 3) && Kh == 3 && Kw == 3 && (pad_t == 0 || (Kt == 3 && pad_t == 1)) &&
+        pad_h == 1 && pad_w == 1 && wmma::supported() && Cin >= 32 && (Cin % 32 == 0)) {
+        if (wmma::direct_conv3d_bf16_ndhwc(x.data(), w_ndhwc.data(), bias.data(), out.data(),
+                                           N, T, H, W, Cin, Cout, Kt, packed_w, pad_t)) {
+            return out;
+        }
     }
 
     const int K_col = Kt * Kh * Kw * Cin;
@@ -842,7 +858,7 @@ Tensor conv3d_bf16_ndhwc(const Tensor& x, const Tensor& w_ndhwc, const Tensor& b
 }
 
 void conv2d_fp16_nhwc_into(const Tensor& x, const Tensor& w_nhwc, const Tensor& bias,
-                           Tensor& out, int pad, bool apply_lrelu, float slope) {
+                           Tensor& out, int pad, bool apply_lrelu, float slope, bool packed_w) {
     const int N = static_cast<int>(x.size(0));
     const int H = static_cast<int>(x.size(1));
     const int W = static_cast<int>(x.size(2));
@@ -856,9 +872,9 @@ void conv2d_fp16_nhwc_into(const Tensor& x, const Tensor& w_nhwc, const Tensor& 
     const float one = 1.f, zero = 0.f;
 
     if (Kh == 3 && Kw == 3 && pad == 1 && wmma::supported() &&
-        (Cin == 16 || Cin == 32 || Cin == 48 || Cin == 64)) {
+        ((Cin == 3 && Cout == 48) || Cin == 16 || Cin == 48 || (Cin >= 32 && Cin % 32 == 0))) {
         if (wmma::direct_conv3x3_fp16_nhwc(x.data(), w_nhwc.data(), bias.data(), out.data(),
-                                           N, H, W, Cin, Cout, apply_lrelu, slope)) {
+                                           N, H, W, Cin, Cout, apply_lrelu, slope, packed_w)) {
             return;
         }
     }
@@ -918,11 +934,11 @@ void conv2d_fp16_nhwc_into(const Tensor& x, const Tensor& w_nhwc, const Tensor& 
 }
 
 Tensor conv2d_fp16_nhwc(const Tensor& x, const Tensor& w_nhwc, const Tensor& bias,
-                        int pad, bool apply_lrelu, float slope) {
+                        int pad, bool apply_lrelu, float slope, bool packed_w) {
     const int out_H = static_cast<int>(x.size(1)) + 2 * pad - static_cast<int>(w_nhwc.size(1)) + 1;
     const int out_W = static_cast<int>(x.size(2)) + 2 * pad - static_cast<int>(w_nhwc.size(2)) + 1;
     Tensor out({x.size(0), out_H, out_W, w_nhwc.size(0)}, DataType::FP16, Backend::HIP);
-    conv2d_fp16_nhwc_into(x, w_nhwc, bias, out, pad, apply_lrelu, slope);
+    conv2d_fp16_nhwc_into(x, w_nhwc, bias, out, pad, apply_lrelu, slope, packed_w);
     return out;
 }
 

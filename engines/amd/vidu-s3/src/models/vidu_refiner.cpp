@@ -119,8 +119,7 @@ struct RefinerBranch {
           qnorm(weight(checkpoint, prefix + ".self_attention." + (modality == "a" ? "a_" : "") + "q_layernorm.weight", {128})),
           knorm(weight(checkpoint, prefix + ".self_attention." + (modality == "a" ? "a_" : "") + "k_layernorm.weight", {128})),
           modulation(adaln(checkpoint, prefix + "." + modality + "_adamod.modulate_proj", embedding, hidden)) {
-        if (qkv.is_int4() || project.is_int4() || fc1.is_int4() || fc2.is_int4() ||
-            qkv.input_width() != hidden || qkv.output_width() != hidden * 3 || project.input_width() != hidden ||
+        if (qkv.input_width() != hidden || qkv.output_width() != hidden * 3 || project.input_width() != hidden ||
             project.output_width() != hidden || fc1.input_width() != hidden || fc1.output_width() != ffn * 2 ||
             fc2.input_width() != ffn || fc2.output_width() != hidden)
             throw std::runtime_error("Invalid packed projection dimensions: " + prefix);
@@ -130,7 +129,7 @@ struct RefinerBranch {
         constexpr int64_t tile_rows = 4096;
         auto updated = kernels::rms(project.forward(attention), modulation[1], prefix, residual);
         const auto apply_mlp = [&](const Tensor& rows, int start) {
-            const auto expanded = fc1.forward(kernels::rms(rows, modulation[2], prefix, {}, start));
+            const auto expanded = fc1.forward_rms(rows, modulation[2], prefix, start);
             return kernels::rms(fc2.forward_swiglu(expanded), modulation[3], prefix, rows, start);
         };
         if (updated.size(0) <= tile_rows) return apply_mlp(updated, 0);
@@ -157,7 +156,7 @@ struct RefinerBlock {
                  const std::pair<Tensor, Tensor>& audio_rope, bool update_audio) const {
         const int tokens = static_cast<int>(visual.size(0));
         {
-            auto input = video.qkv.forward(kernels::rms(visual, video.modulation[0], prefix));
+            auto input = video.qkv.forward_rms(visual, video.modulation[0], prefix);
             kernels::refiner_qkv(input, video.qnorm, video.knorm, query, key, value, 0, video_rope);
         }
         {
@@ -256,7 +255,7 @@ Tensor AvatarRefiner::velocity(const Tensor& state, const Tensor& audio) const {
             const int tokens = static_cast<int>(visual.size(0));
             const int prefix = height * width;
             h3::gpu_sync(); auto t0 = now();
-            { auto inp = blk.video.qkv.forward(kernels::rms(visual, blk.video.modulation[0], prefix));
+            { auto inp = blk.video.qkv.forward_rms(visual, blk.video.modulation[0], prefix);
               kernels::refiner_qkv(inp, blk.video.qnorm, blk.video.knorm, query, key, value, 0, video_rope); }
             h3::gpu_sync(); t_vqkv += ms_since(t0); t0 = now();
             { auto inp = blk.audio.qkv.forward(kernels::rms(sound, blk.audio.modulation[0]));

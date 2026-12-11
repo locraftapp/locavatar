@@ -2,13 +2,17 @@
 #include "models/model_loader.h"
 #include "models/vidu_avatar.h"
 #include "core/hip_runtime_ctx.h"
+#include "hip/gfx1151_wmma.h"
 #include "hip/hip_ops.h"
 
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <unordered_map>
@@ -34,16 +38,17 @@ CpuWeights load_cpu_weights(const std::filesystem::path& path) {
 }
 
 struct Conv {
-    Tensor weight_ohwi; // HIP FP16 [Cout, Kh, Kw, Cin]
+    Tensor weight_ohwi; // HIP FP16 [Cout, Kh, Kw, Cin] (or packed [9, 3, 48, 16] when packed_48)
     Tensor bias;        // HIP FP16 [Cout]
     int pad = 0;
+    bool packed_48 = false;
 
     void fused_lrelu_into(const Tensor& in, Tensor& out, float slope) const {
-        h3::hip::conv2d_fp16_nhwc_into(in, weight_ohwi, bias, out, pad, true, slope);
+        h3::hip::conv2d_fp16_nhwc_into(in, weight_ohwi, bias, out, pad, true, slope, packed_48);
     }
 
     Tensor operator()(const Tensor& in) const {
-        return h3::hip::conv2d_fp16_nhwc(in, weight_ohwi, bias, pad, false, 0.f);
+        return h3::hip::conv2d_fp16_nhwc(in, weight_ohwi, bias, pad, false, 0.f, packed_48);
     }
 };
 
@@ -51,7 +56,14 @@ Conv upload_conv(const Tensor& w_f32_oihw, const Tensor& b_f32) {
     const int pad = static_cast<int>(w_f32_oihw.size(2) / 2);
     auto w_gpu = h3::hip::cast_fp32_to_fp16(w_f32_oihw.to_hip());
     auto b_gpu = h3::hip::cast_fp32_to_fp16(b_f32.to_hip());
-    return {h3::hip::transpose_weight_oihw_to_ohwi(w_gpu), std::move(b_gpu), pad};
+    auto w_ohwi = h3::hip::transpose_weight_oihw_to_ohwi(w_gpu);
+    bool packed_48 = false;
+    if (h3::hip::wmma::supported() && pad == 1 &&
+        w_ohwi.size(0) == 48 && w_ohwi.size(1) == 3 && w_ohwi.size(2) == 3 && w_ohwi.size(3) == 48) {
+        h3::hip::wmma::pack_conv3x3_fp16_48to48_inplace(w_ohwi.data());
+        packed_48 = true;
+    }
+    return {std::move(w_ohwi), std::move(b_gpu), pad, packed_48};
 }
 
 // Fold RepVGG (3x3 dense + 1x1 + optional identity BN) on CPU in FP32
@@ -209,6 +221,11 @@ struct NanoVsr::Impl {
     }
 
     void upscale_into(const Tensor& frames, int scale, Tensor& result) const {
+        const bool prof = std::getenv("LOCAVATAR_PROFILE") != nullptr;
+        auto now = [] { return std::chrono::steady_clock::now(); };
+        auto ms_since = [](auto t0) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
+        if (prof) h3::gpu_sync();
+        auto t0 = now();
         Tensor inputs_nchw, inputs_nhwc;
         h3::hip::nanovsr_prep_input(frames, inputs_nchw, inputs_nhwc);
         const int64_t length = frames.size(0), height = frames.size(2), width = frames.size(3);
@@ -218,6 +235,8 @@ struct NanoVsr::Impl {
 
         Tensor features({length, height, width, feat_c}, DataType::FP16, Backend::HIP);
         extract.fused_lrelu_into(inputs_nhwc, features, 0.1f);
+        double t_ext = 0, t_rec = 0, t_up = 0;
+        if (prof) { h3::gpu_sync(); t_ext = ms_since(t0); t0 = now(); }
 
         Tensor buf_a({1, height, width, feat_c}, DataType::FP16, Backend::HIP);
         Tensor buf_b({1, height, width, feat_c}, DataType::FP16, Backend::HIP);
@@ -249,6 +268,7 @@ struct NanoVsr::Impl {
                 prev_out = dst_ctx;
             }
         }
+        if (prof) { h3::gpu_sync(); t_rec = ms_since(t0); t0 = now(); }
 
         Tensor merged = merge_is_1x1 ? Tensor({1, height, width, feat_c}, DataType::FP16, Backend::HIP) : Tensor{};
         Tensor joined = merge_is_1x1 ? Tensor{} : Tensor({1, height, width, feat_c * 2}, DataType::FP16, Backend::HIP);
@@ -291,11 +311,21 @@ struct NanoVsr::Impl {
                                             (height * 2) * (width * 2), c2_out,
                                             static_cast<int>(second_slope_per_phase.numel()));
                 }
-                auto img_out = image_2x(sec_full);
-                nanovsr_finalize_2x_fp16_to_fp32_nchw(
-                    img_out.data(), inputs_nchw.slice_first_dim(f, 1).data(),
-                    static_cast<float*>(result.slice_first_dim(f, 1).data()),
-                    static_cast<int>(height), static_cast<int>(width));
+                if (h3::hip::wmma::supported() && c2_out == 128 &&
+                    image_2x.weight_ohwi.size(0) == 3 && image_2x.weight_ohwi.size(1) == 3 &&
+                    image_2x.weight_ohwi.size(2) == 3 && image_2x.pad == 1) {
+                    h3::hip::wmma::direct_conv3x3_fp16_128to3_finalize_2x(
+                        sec_full.data(), image_2x.weight_ohwi.data(), image_2x.bias.data(),
+                        inputs_nchw.slice_first_dim(f, 1).data(),
+                        static_cast<float*>(result.slice_first_dim(f, 1).data()),
+                        static_cast<int>(height), static_cast<int>(width));
+                } else {
+                    auto img_out = image_2x(sec_full);
+                    nanovsr_finalize_2x_fp16_to_fp32_nchw(
+                        img_out.data(), inputs_nchw.slice_first_dim(f, 1).data(),
+                        static_cast<float*>(result.slice_first_dim(f, 1).data()),
+                        static_cast<int>(height), static_cast<int>(width));
+                }
             } else {
                 // scale == 4
                 h3::hip::conv2d_fp16_nhwc_into(shuf_full, second.weight_ohwi, second.bias, sec_full, second.pad);
@@ -308,6 +338,12 @@ struct NanoVsr::Impl {
                 auto dst_frame = result.slice_first_dim(f, 1);
                 h3::hip::nanovsr_finalize_4x_fp16_to_fp32_nchw(img_out, inputs_nchw.slice_first_dim(f, 1), dst_frame);
             }
+        }
+        if (prof) {
+            h3::gpu_sync();
+            t_up = ms_since(t0);
+            std::fprintf(stderr, "[vsr-prof] L=%lld %lldx%lld | extract=%.1fms recurrent=%.1fms upsample+img2x=%.1fms\n",
+                         (long long)length, (long long)height, (long long)width, t_ext, t_rec, t_up);
         }
     }
 };

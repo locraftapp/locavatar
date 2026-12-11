@@ -46,18 +46,21 @@ Tensor conv3d_fp32_ncdhw(const Tensor& x, const Tensor& w, const Tensor& bias, i
 
 // BF16 NHWC Conv2D (Wan2.2 / LightVAE): x [N, H, W, Cin], w_nhwc [Cout, Kh, Kw, Cin], optional bias [Cout]
 Tensor conv2d_bf16_nhwc(const Tensor& x, const Tensor& w_nhwc, const Tensor& bias,
-                        int stride, int pad_top, int pad_bottom, int pad_left, int pad_right);
+                        int stride, int pad_top, int pad_bottom, int pad_left, int pad_right,
+                        bool packed_w = false);
 
-// BF16 NDHWC Conv3D (Wan2.2 / LightVAE): x [N, T, H, W, Cin], w_ndhwc [Cout, Kt, Kh, Kw, Cin], optional bias [Cout]
+// BF16 NDHWC Conv3D (Wan2.2 / LightVAE / LatentUpscaler): x [N, T, H, W, Cin], w_ndhwc [Cout, Kt, Kh, Kw, Cin], optional bias [Cout]
 Tensor conv3d_bf16_ndhwc(const Tensor& x, const Tensor& w_ndhwc, const Tensor& bias,
-                         int pad_t, int pad_h, int pad_w);
+                         int pad_t, int pad_h, int pad_w, bool packed_w = false);
 
 // FP16 NHWC Conv2D with optional fused LeakyReLU (NanoVSR):
 // x [N, H, W, Cin], w_nhwc [Cout, Kh, Kw, Cin], bias [Cout], out [N, H, W, Cout]
 void conv2d_fp16_nhwc_into(const Tensor& x, const Tensor& w_nhwc, const Tensor& bias,
-                           Tensor& out, int pad, bool apply_lrelu = false, float slope = 0.1f);
+                           Tensor& out, int pad, bool apply_lrelu = false, float slope = 0.1f,
+                           bool packed_w = false);
 Tensor conv2d_fp16_nhwc(const Tensor& x, const Tensor& w_nhwc, const Tensor& bias,
-                        int pad, bool apply_lrelu = false, float slope = 0.1f);
+                        int pad, bool apply_lrelu = false, float slope = 0.1f,
+                        bool packed_w = false);
 
 // ---- Norms, Activations & Elementwise ----
 Tensor add_fp32(const Tensor& a, const Tensor& b);

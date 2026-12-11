@@ -38,13 +38,20 @@ __global__ void scale_norm(const BF16* __restrict__ input, const BF16* __restric
     const int64_t base = int64_t(blockIdx.x) * width;
     __shared__ float sums[threads / 32], factor;
     if (width == 4096) {
-        float cached[16];
+        const auto* in_u4 = reinterpret_cast<const uint4*>(input + base);
+        auto* out_u4 = reinterpret_cast<uint4*>(output + base);
+        const auto* res_u4 = residual ? reinterpret_cast<const uint4*>(residual + base) : nullptr;
+        const auto* sc_u4 = reinterpret_cast<const uint4*>(scale);
+        uint4 v0 = in_u4[lane], v1 = in_u4[lane + 256];
+        const BF16* p0 = reinterpret_cast<const BF16*>(&v0);
+        const BF16* p1 = reinterpret_cast<const BF16*>(&v1);
+        float c0[8], c1[8];
         float sum = 0.f;
         #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            const float value = __bfloat162float(input[base + i * threads + lane]);
-            cached[i] = value;
-            sum += value * value;
+        for (int i = 0; i < 8; ++i) {
+            c0[i] = __bfloat162float(p0[i]);
+            c1[i] = __bfloat162float(p1[i]);
+            sum += c0[i] * c0[i] + c1[i] * c1[i];
         }
         sum = warp_sum(sum);
         if ((lane & 31) == 0) sums[lane >> 5] = sum;
@@ -55,13 +62,23 @@ __global__ void scale_norm(const BF16* __restrict__ input, const BF16* __restric
         }
         __syncthreads();
         const float f = factor;
+        uint4 s0 = sc_u4[lane], s1 = sc_u4[lane + 256];
+        const BF16* sp0 = reinterpret_cast<const BF16*>(&s0);
+        const BF16* sp1 = reinterpret_cast<const BF16*>(&s1);
+        uint4 r0{}, r1{};
+        if (res_u4) { r0 = res_u4[lane]; r1 = res_u4[lane + 256]; }
+        const BF16* rp0 = reinterpret_cast<const BF16*>(&r0);
+        const BF16* rp1 = reinterpret_cast<const BF16*>(&r1);
+        BF16 o0[8], o1[8];
         #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            const int channel = i * threads + lane;
-            auto value = bf16_mul(__float2bfloat16(cached[i] * f), scale[channel]);
-            if (residual) value = bf16_add(residual[base + channel], value);
-            output[base + channel] = value;
+        for (int i = 0; i < 8; ++i) {
+            auto b0 = bf16_mul(__float2bfloat16(c0[i] * f), sp0[i]);
+            auto b1 = bf16_mul(__float2bfloat16(c1[i] * f), sp1[i]);
+            o0[i] = res_u4 ? bf16_add(rp0[i], b0) : b0;
+            o1[i] = res_u4 ? bf16_add(rp1[i], b1) : b1;
         }
+        out_u4[lane]       = *reinterpret_cast<const uint4*>(o0);
+        out_u4[lane + 256] = *reinterpret_cast<const uint4*>(o1);
         return;
     }
     float sum = 0.f;
@@ -221,6 +238,16 @@ __global__ void unpack_rotate_into_kernel(const BF16* __restrict__ input, const 
     }
 }
 
+__global__ void copy_heads_2d_vec8_kernel(uint4* __restrict__ dst, int dst_stride_vec, int dst_off_vec,
+                                          const uint4* __restrict__ src, int src_vec, int heads) {
+    const int64_t total = int64_t(heads) * src_vec;
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int h = static_cast<int>(idx / src_vec);
+    const int v = static_cast<int>(idx % src_vec);
+    dst[int64_t(h) * dst_stride_vec + dst_off_vec + v] = src[idx];
+}
+
 __global__ void update(float* state, const BF16* velocity, int64_t count, float delta) {
     const int64_t index = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index >= count) return;
@@ -319,19 +346,30 @@ Tensor rotate(const Tensor& input, const Rope& rope, const Tensor& identity) {
     return output;
 }
 
+void copy_heads_2d_bf16(void* dst, int dst_stride_tokens, int dst_offset_tokens,
+                        const void* src, int src_tokens, int heads) {
+    // head_dim == 128 BF16 == 16 uint4 vectors per token
+    constexpr int vec_per_tok = head_dim / 8;
+    const int src_vec = src_tokens * vec_per_tok;
+    const int64_t total = int64_t(heads) * src_vec;
+    if (total <= 0) return;
+    copy_heads_2d_vec8_kernel<<<blocks_for(total), threads>>>(
+        static_cast<uint4*>(dst), dst_stride_tokens * vec_per_tok, dst_offset_tokens * vec_per_tok,
+        static_cast<const uint4*>(src), src_vec, heads);
+    check(hipGetLastError());
+}
+
 Tensor join_heads(const std::vector<const Tensor*>& parts) {
     if (parts.size() == 1) return *parts.front();
     int64_t length = 0;
     for (const auto* part : parts) length += part->size(1);
-    const auto heads = parts.front()->size(0);
+    const int heads = static_cast<int>(parts.front()->size(0));
     Tensor output({heads, length, head_dim}, DataType::BF16, Backend::HIP);
-    size_t offset = 0;
-    const size_t pitch = static_cast<size_t>(length) * head_dim * sizeof(BF16);
+    int offset = 0;
     for (const auto* part : parts) {
-        const size_t bytes = static_cast<size_t>(part->size(1)) * head_dim * sizeof(BF16);
-        check(hipMemcpy2DAsync(static_cast<char*>(output.data()) + offset, pitch, part->data(), bytes,
-                               bytes, static_cast<size_t>(heads), hipMemcpyDeviceToDevice, nullptr));
-        offset += bytes;
+        const int tok = static_cast<int>(part->size(1));
+        copy_heads_2d_bf16(output.data(), static_cast<int>(length), offset, part->data(), tok, heads);
+        offset += tok;
     }
     return output;
 }

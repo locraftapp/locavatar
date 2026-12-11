@@ -12,11 +12,28 @@ namespace h3 {
 namespace {
 
 constexpr size_t kAlignBytes = 256;
-constexpr size_t kMaxCacheBytes = size_t{1} << 30; // 1 GiB bounded free-block cache
+constexpr size_t kMaxCacheBytes = size_t{3} << 30; // 3 GiB bounded size-class activation cache
 
 size_t align_up(size_t n) {
     if (n == 0) return kAlignBytes;
     return (n + kAlignBytes - 1) & ~(kAlignBytes - 1);
+}
+
+// Round transient activation allocations into ~40 deterministic size classes (1/4-power-of-two
+// buckets above 64 KiB) so varying chunk/window sizes reuse cached GPU blocks with ZERO
+// Windows WDDM hipMalloc/hipFree stalls.
+size_t size_class(size_t n) {
+    if (n == 0) return 0;
+    if (n <= 4096) return 4096;
+    if (n <= 65536) {
+        size_t p = 4096;
+        while (p < n) p <<= 1;
+        return p;
+    }
+    size_t p = 65536;
+    while ((p << 1) < n) p <<= 1;
+    const size_t step = p >> 2; // 4 buckets per doubling -> <= 25% internal overhead
+    return ((n + step - 1) / step) * step;
 }
 
 size_t compute_wddm_limit() {
@@ -131,35 +148,34 @@ hipblasHandle_t hipblas_handle() {
 
 void* gpu_alloc(size_t bytes) {
     if (bytes == 0) return nullptr;
-    const size_t aligned = align_up(bytes);
+    const size_t bucket = size_class(bytes);
     auto& s = state();
     std::lock_guard<std::mutex> lock(s.mu);
-    // Exact-size reuse from free_blocks (safe and zero fragmentation).
-    auto it = s.free_blocks.find(aligned);
+    auto it = s.free_blocks.find(bucket);
     if (it != s.free_blocks.end()) {
         void* ptr = it->second;
         s.free_blocks.erase(it);
-        s.cached_bytes -= aligned;
-        s.live_bytes += aligned;
+        s.cached_bytes -= bucket;
+        s.live_bytes += bucket;
         if (s.live_bytes > s.peak_bytes) s.peak_bytes = s.live_bytes;
         return ptr;
     }
-    return s.alloc_raw_locked(aligned);
+    return s.alloc_raw_locked(bucket);
 }
 
 void gpu_free(void* ptr, size_t bytes) {
     if (!ptr) return;
-    const size_t aligned = align_up(bytes);
+    const size_t bucket = size_class(bytes);
     auto& s = state();
     std::lock_guard<std::mutex> lock(s.mu);
-    if (s.live_bytes >= aligned) s.live_bytes -= aligned;
+    if (s.live_bytes >= bucket) s.live_bytes -= bucket;
     else s.live_bytes = 0;
 
-    // Cache small/medium transient activation buffers (<= 128 MiB) up to kMaxCacheBytes.
-    if (aligned <= (size_t{128} << 20) && s.cached_bytes + aligned <= kMaxCacheBytes &&
-        s.live_bytes + s.cached_bytes + s.slab_cached_bytes + aligned <= s.limit_bytes) {
-        s.free_blocks.emplace(aligned, ptr);
-        s.cached_bytes += aligned;
+    // Cache transient activation buffers (<= 256 MiB) up to kMaxCacheBytes to avoid WDDM hipFree syncs.
+    if (bucket <= (size_t{256} << 20) && s.cached_bytes + bucket <= kMaxCacheBytes &&
+        s.live_bytes + s.cached_bytes + s.slab_cached_bytes + bucket <= s.limit_bytes) {
+        s.free_blocks.emplace(bucket, ptr);
+        s.cached_bytes += bucket;
     } else {
         (void)hipFree(ptr);
     }

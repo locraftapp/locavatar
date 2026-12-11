@@ -137,8 +137,7 @@ struct ProjectionBranch {
     Tensor update(const Tensor& input, const Tensor& attended, int step = 0) const {
         auto residual = backbone::scaled_rms(project->forward(attended), params.slice_first_dim(step * 4 + 1, 1), input);
         auto expanded = fc1->forward(backbone::scaled_rms(residual, params.slice_first_dim(step * 4 + 2, 1)));
-        auto activated = kernels::swiglu(expanded);
-        auto projected = fc2->forward(activated);
+        auto projected = fc2->forward_swiglu(expanded);
         return backbone::scaled_rms(projected, params.slice_first_dim(step * 4 + 3, 1), residual);
     }
 };
@@ -228,15 +227,14 @@ struct Layer {
             const int64_t total_len = static_len + cur_tokens;
             Tensor buf_k({heads, total_len, head_dim}, DataType::BF16, Backend::HIP);
             Tensor buf_v({heads, total_len, head_dim}, DataType::BF16, Backend::HIP);
-            const size_t pitch = size_t(total_len) * head_dim * 2;
-            size_t off = 0;
+            int off_tok = 0;
             for (size_t i = 0; i < sk.size(); ++i) {
-                const size_t bytes = size_t(sk[i]->size(1)) * head_dim * 2;
-                check(hipMemcpy2DAsync(static_cast<char*>(buf_k.data()) + off, pitch, sk[i]->data(), bytes,
-                                       bytes, heads, hipMemcpyDeviceToDevice, nullptr));
-                check(hipMemcpy2DAsync(static_cast<char*>(buf_v.data()) + off, pitch, sv[i]->data(), bytes,
-                                       bytes, heads, hipMemcpyDeviceToDevice, nullptr));
-                off += bytes;
+                const int part_tok = static_cast<int>(sk[i]->size(1));
+                backbone::copy_heads_2d_bf16(buf_k.data(), static_cast<int>(total_len), off_tok,
+                                             sk[i]->data(), part_tok, heads);
+                backbone::copy_heads_2d_bf16(buf_v.data(), static_cast<int>(total_len), off_tok,
+                                             sv[i]->data(), part_tok, heads);
+                off_tok += part_tok;
             }
             conditions.static_kv = {std::move(buf_k), std::move(buf_v)};
             conditions.static_len = static_cast<int>(static_len);

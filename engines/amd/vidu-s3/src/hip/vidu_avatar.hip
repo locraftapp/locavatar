@@ -76,6 +76,211 @@ __global__ void bilinear_skip(const float* input, const float* skip, float* outp
     output[index] = input[index] + ((1.f - vertical) * upper + vertical * lower);
 }
 
+__global__ void ncthw_fp32_to_ndhwc_bf16_kernel(const float* __restrict__ in, BF16* __restrict__ out,
+                                                int64_t total, int C, int64_t vol) {
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int c = static_cast<int>(idx % C);
+    const int64_t nv = idx / C;
+    const int64_t n = nv / vol;
+    const int64_t v = nv - n * vol;
+    out[idx] = __float2bfloat16(in[(n * C + c) * vol + v]);
+}
+
+__global__ void volume_groupnorm_silu_bf16_ndhwc_kernel(
+    const BF16* __restrict__ input, const float* __restrict__ weight, const float* __restrict__ bias,
+    const BF16* __restrict__ residual, BF16* __restrict__ output, int channels, int volume) {
+    __shared__ double reduce[256];
+    const int lane = threadIdx.x;
+    const int batch = blockIdx.x / 32;
+    const int grp = blockIdx.x % 32;
+    const int gc = channels / 32;
+    const int c0 = grp * gc;
+    const int count = gc * volume;
+    const BF16* in_b = input + int64_t(batch) * volume * channels;
+    const BF16* res_b = residual ? (residual + int64_t(batch) * volume * channels) : nullptr;
+    BF16* out_b = output + int64_t(batch) * volume * channels;
+
+    double sum = 0.0;
+    for (int index = lane; index < count; index += 256) {
+        const int v = index / gc;
+        const int c = c0 + (index - v * gc);
+        sum += double(__bfloat162float(in_b[int64_t(v) * channels + c]));
+    }
+    reduce[lane] = sum;
+    __syncthreads();
+    for (int off = 128; off; off >>= 1) {
+        if (lane < off) reduce[lane] += reduce[lane + off];
+        __syncthreads();
+    }
+    const double mean = reduce[0] / double(count);
+    sum = 0.0;
+    for (int index = lane; index < count; index += 256) {
+        const int v = index / gc;
+        const int c = c0 + (index - v * gc);
+        const double d = double(__bfloat162float(in_b[int64_t(v) * channels + c])) - mean;
+        sum += d * d;
+    }
+    reduce[lane] = sum;
+    __syncthreads();
+    for (int off = 128; off; off >>= 1) {
+        if (lane < off) reduce[lane] += reduce[lane + off];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(float(reduce[0] / double(count)) + 1e-5f);
+    const float mean_f = float(mean);
+    for (int index = lane; index < count; index += 256) {
+        const int v = index / gc;
+        const int c = c0 + (index - v * gc);
+        const int64_t at = int64_t(v) * channels + c;
+        const float sw = inv * weight[c];
+        float norm = fmaf(__bfloat162float(in_b[at]), sw, fmaf(-mean_f, sw, bias[c]));
+        if (res_b) norm += __bfloat162float(res_b[at]);
+        out_b[at] = __float2bfloat16(norm / (1.f + expf(-norm)));
+    }
+}
+
+__global__ void spatial_shuffle_2x_bf16_ndhwc_kernel(const BF16* __restrict__ in, BF16* __restrict__ out,
+                                                     int64_t total, int out_c, int in_h, int in_w) {
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int c = static_cast<int>(idx % out_c);
+    int64_t p = idx / out_c;
+    const int out_w = in_w * 2, out_h = in_h * 2;
+    const int ox = static_cast<int>(p % out_w);
+    p /= out_w;
+    const int oy = static_cast<int>(p % out_h);
+    const int nt = static_cast<int>(p / out_h);
+    const int iy = oy >> 1, ix = ox >> 1;
+    const int phase = ((oy & 1) << 1) | (ox & 1);
+    const int ic = 4 * c + phase;
+    out[idx] = in[((int64_t(nt) * in_h + iy) * in_w + ix) * (4 * out_c) + ic];
+}
+
+__global__ void add_bilinear_2x_bf16_ndhwc_to_fp32_ncthw_kernel(
+    const BF16* __restrict__ in_ndhwc, const float* __restrict__ skip_ncthw, float* __restrict__ out_ncthw,
+    int64_t total, int C, int T, int H, int W) {
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int out_w = 2 * W, out_h = 2 * H;
+    const int ox = static_cast<int>(idx % out_w);
+    int64_t rem = idx / out_w;
+    const int oy = static_cast<int>(rem % out_h);
+    rem /= out_h;
+    const int t = static_cast<int>(rem % T);
+    rem /= T;
+    const int c = static_cast<int>(rem % C);
+    const int n = static_cast<int>(rem / C);
+
+    const float xpos = fmaxf(0.f, ox * 0.5f - 0.25f);
+    const float ypos = fmaxf(0.f, oy * 0.5f - 0.25f);
+    const int left = int(xpos), top = int(ypos);
+    const int right = min(left + 1, W - 1), bottom = min(top + 1, H - 1);
+    const float horizontal = xpos - left, vertical = ypos - top;
+    const float* plane = skip_ncthw + ((int64_t(n) * C + c) * T + t) * (H * W);
+    const float upper = (1.f - horizontal) * plane[top * W + left] + horizontal * plane[top * W + right];
+    const float lower = (1.f - horizontal) * plane[bottom * W + left] + horizontal * plane[bottom * W + right];
+    const float bil = (1.f - vertical) * upper + vertical * lower;
+    const float v = __bfloat162float(in_ndhwc[(((int64_t(n) * T + t) * out_h + oy) * out_w + ox) * C + c]);
+    out_ncthw[idx] = v + bil;
+}
+
+template <int SubWarp>
+__global__ void vae_rms_norm_bf16_cl_vec8_kernel(const uint4* __restrict__ input, const uint4* __restrict__ gamma,
+                                                 uint4* __restrict__ output, int64_t pixels, int channels,
+                                                 bool apply_silu) {
+    const int lane = threadIdx.x & (SubWarp - 1);
+    const int64_t p = int64_t(blockIdx.x) * (blockDim.x / SubWarp) + (threadIdx.x / SubWarp);
+    if (p >= pixels) return;
+    const int c8 = channels >> 3;
+    const uint4* src = input + p * c8;
+    uint4* dst = output + p * c8;
+    if (c8 <= SubWarp * 2) {
+        uint4 x0 = (lane < c8) ? src[lane] : uint4{};
+        uint4 x1 = (lane + SubWarp < c8) ? src[lane + SubWarp] : uint4{};
+        float f0[8], f1[8];
+        float sum = 0.f;
+        if (lane < c8) {
+            const uint32_t w[4] = {x0.x, x0.y, x0.z, x0.w};
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                uint32_t u0 = (w[k] & 0xffffu) << 16, u1 = w[k] & 0xffff0000u;
+                f0[2 * k]     = __uint_as_float(u0);
+                f0[2 * k + 1] = __uint_as_float(u1);
+                sum += f0[2 * k] * f0[2 * k] + f0[2 * k + 1] * f0[2 * k + 1];
+            }
+        }
+        if (lane + SubWarp < c8) {
+            const uint32_t w[4] = {x1.x, x1.y, x1.z, x1.w};
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                uint32_t u0 = (w[k] & 0xffffu) << 16, u1 = w[k] & 0xffff0000u;
+                f1[2 * k]     = __uint_as_float(u0);
+                f1[2 * k + 1] = __uint_as_float(u1);
+                sum += f1[2 * k] * f1[2 * k] + f1[2 * k + 1] * f1[2 * k + 1];
+            }
+        }
+        #pragma unroll
+        for (int off = SubWarp >> 1; off; off >>= 1) sum += __shfl_xor(sum, off, 32);
+        const float inv = sqrtf(float(channels)) / fmaxf(sqrtf(sum), 1e-12f);
+        auto pack8 = [&](const float* fv, uint4 gv) -> uint4 {
+            const uint32_t gw[4] = {gv.x, gv.y, gv.z, gv.w};
+            uint32_t ow[4];
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float g0 = __uint_as_float((gw[k] & 0xffffu) << 16);
+                float g1 = __uint_as_float(gw[k] & 0xffff0000u);
+                float v0 = fv[2 * k] * inv * g0;
+                float v1 = fv[2 * k + 1] * inv * g1;
+                if (apply_silu) {
+                    v0 = v0 / (1.f + expf(-v0));
+                    v1 = v1 / (1.f + expf(-v1));
+                }
+                uint32_t b0 = __float_as_uint(v0); b0 = (b0 + 0x7fffu + ((b0 >> 16) & 1u)) >> 16;
+                uint32_t b1 = __float_as_uint(v1); b1 = (b1 + 0x7fffu + ((b1 >> 16) & 1u)) >> 16;
+                ow[k] = (b0 & 0xffffu) | (b1 << 16);
+            }
+            return make_uint4(ow[0], ow[1], ow[2], ow[3]);
+        };
+        if (lane < c8) dst[lane] = pack8(f0, gamma[lane]);
+        if (lane + SubWarp < c8) dst[lane + SubWarp] = pack8(f1, gamma[lane + SubWarp]);
+        return;
+    }
+    float sum = 0.f;
+    for (int i = lane; i < c8; i += SubWarp) {
+        const uint4 x = src[i];
+        const uint32_t w[4] = {x.x, x.y, x.z, x.w};
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float v0 = __uint_as_float((w[k] & 0xffffu) << 16);
+            float v1 = __uint_as_float(w[k] & 0xffff0000u);
+            sum += v0 * v0 + v1 * v1;
+        }
+    }
+    #pragma unroll
+    for (int off = SubWarp >> 1; off; off >>= 1) sum += __shfl_xor(sum, off, 32);
+    const float inv = sqrtf(float(channels)) / fmaxf(sqrtf(sum), 1e-12f);
+    for (int i = lane; i < c8; i += SubWarp) {
+        const uint4 x = src[i], g = gamma[i];
+        const uint32_t xw[4] = {x.x, x.y, x.z, x.w};
+        const uint32_t gw[4] = {g.x, g.y, g.z, g.w};
+        uint32_t ow[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float v0 = __uint_as_float((xw[k] & 0xffffu) << 16) * inv * __uint_as_float((gw[k] & 0xffffu) << 16);
+            float v1 = __uint_as_float(xw[k] & 0xffff0000u) * inv * __uint_as_float(gw[k] & 0xffff0000u);
+            if (apply_silu) {
+                v0 = v0 / (1.f + expf(-v0));
+                v1 = v1 / (1.f + expf(-v1));
+            }
+            uint32_t b0 = __float_as_uint(v0); b0 = (b0 + 0x7fffu + ((b0 >> 16) & 1u)) >> 16;
+            uint32_t b1 = __float_as_uint(v1); b1 = (b1 + 0x7fffu + ((b1 >> 16) & 1u)) >> 16;
+            ow[k] = (b0 & 0xffffu) | (b1 << 16);
+        }
+        dst[i] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+    }
+}
+
 __global__ void vae_rms_norm_bf16_cl_kernel(const BF16* __restrict__ input, const BF16* __restrict__ gamma,
                                             BF16* __restrict__ output, int64_t pixels, int channels, bool apply_silu) {
     const int64_t p = int64_t(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -308,6 +513,56 @@ Tensor w8a16_swiglu(const Tensor& input, const Tensor& weight, const Tensor& sca
     return w8a16(activated, weight, scale, bias);
 }
 
+Tensor w4a8_packed(const Tensor& input, const Tensor& weight, const Tensor& scale, const Tensor& bias) {
+    const int M = static_cast<int>(input.size(0));
+    const int K = static_cast<int>(input.size(1));
+    const int N = static_cast<int>(weight.size(0));
+    Tensor out({M, N}, DataType::BF16, Backend::HIP);
+    h3::hip::wmma::w4a8_packed_gemm(input.data(), weight.data(), scale.data(), bias.data(), out.data(), M, N, K);
+    return out;
+}
+
+Tensor w4a8_packed_swiglu(const Tensor& input, const Tensor& weight, const Tensor& scale, const Tensor& bias) {
+    const int M = static_cast<int>(input.size(0));
+    const int K = static_cast<int>(input.size(1) / 2);
+    const int N = static_cast<int>(weight.size(0));
+    Tensor out({M, N}, DataType::BF16, Backend::HIP);
+    h3::hip::wmma::w4a8_packed_swiglu_gemm(input.data(), weight.data(), scale.data(), bias.data(), out.data(), M, N, K);
+    return out;
+}
+
+Tensor w8a8_packed(const Tensor& input, const Tensor& weight, const Tensor& scale, const Tensor& bias) {
+    const int M = static_cast<int>(input.size(0));
+    const int K = static_cast<int>(input.size(1));
+    const int N = static_cast<int>(weight.size(0));
+    const int group_size = static_cast<int>(weight.size(1) / scale.size(1));
+    Tensor out({M, N}, DataType::BF16, Backend::HIP);
+    h3::hip::wmma::w8a8_packed_gemm(input.data(), weight.data(), scale.data(), bias.data(), out.data(), M, N, K, group_size);
+    return out;
+}
+
+Tensor w8a8_packed_rms(const Tensor& input, const Tensor& rms_scale, int prefix, int start,
+                       const Tensor& weight, const Tensor& scale, const Tensor& bias) {
+    const int M = static_cast<int>(input.size(0));
+    const int K = static_cast<int>(input.size(1));
+    const int N = static_cast<int>(weight.size(0));
+    const int group_size = static_cast<int>(weight.size(1) / scale.size(1));
+    Tensor out({M, N}, DataType::BF16, Backend::HIP);
+    h3::hip::wmma::w8a8_packed_rms_gemm(input.data(), rms_scale.data(), prefix, start,
+                                       weight.data(), scale.data(), bias.data(), out.data(), M, N, K, group_size);
+    return out;
+}
+
+Tensor w8a8_packed_swiglu(const Tensor& input, const Tensor& weight, const Tensor& scale, const Tensor& bias) {
+    const int M = static_cast<int>(input.size(0));
+    const int K = static_cast<int>(input.size(1) / 2);
+    const int N = static_cast<int>(weight.size(0));
+    const int group_size = static_cast<int>(weight.size(1) / scale.size(1));
+    Tensor out({M, N}, DataType::BF16, Backend::HIP);
+    h3::hip::wmma::w8a8_packed_swiglu_gemm(input.data(), weight.data(), scale.data(), bias.data(), out.data(), M, N, K, group_size);
+    return out;
+}
+
 Tensor frames_to_batch(const Tensor& input) {
     Tensor output({input.size(0) * input.size(2), input.size(1), input.size(3), input.size(4)},
                   DataType::FP32, Backend::HIP);
@@ -340,8 +595,80 @@ Tensor add_bilinear_2x(const Tensor& input, const Tensor& skip) {
     return output;
 }
 
+Tensor ncthw_fp32_to_ndhwc_bf16(const Tensor& input) {
+    // input: [N, C, T, H, W] FP32 -> [N, T, H, W, C] BF16
+    const int64_t N = input.size(0), C = input.size(1), T = input.size(2), H = input.size(3), W = input.size(4);
+    Tensor out({N, T, H, W, C}, DataType::BF16, Backend::HIP);
+    ncthw_fp32_to_ndhwc_bf16_kernel<<<blocks_for(out.numel()), threads>>>(
+        static_cast<const float*>(input.data()), static_cast<BF16*>(out.data()),
+        out.numel(), static_cast<int>(C), T * H * W);
+    check_hip(hipGetLastError());
+    return out;
+}
+
+Tensor volume_groupnorm_silu_bf16_ndhwc(const Tensor& input, const Tensor& weight, const Tensor& bias,
+                                        const Tensor& residual) {
+    // input: [N, T, H, W, C] BF16
+    Tensor out(input.shape(), DataType::BF16, Backend::HIP);
+    const int N = static_cast<int>(input.size(0));
+    const int vol = static_cast<int>(input.size(1) * input.size(2) * input.size(3));
+    const int C = static_cast<int>(input.size(4));
+    volume_groupnorm_silu_bf16_ndhwc_kernel<<<N * 32, 256>>>(
+        static_cast<const BF16*>(input.data()), static_cast<const float*>(weight.data()),
+        static_cast<const float*>(bias.data()),
+        residual.defined() ? static_cast<const BF16*>(residual.data()) : nullptr,
+        static_cast<BF16*>(out.data()), C, vol);
+    check_hip(hipGetLastError());
+    return out;
+}
+
+Tensor spatial_shuffle_2x_bf16_ndhwc(const Tensor& input) {
+    // input: [N, T, H, W, 4*C] BF16 -> [N, T, 2*H, 2*W, C] BF16
+    const int64_t N = input.size(0), T = input.size(1), H = input.size(2), W = input.size(3);
+    const int64_t C = input.size(4) / 4;
+    Tensor out({N, T, H * 2, W * 2, C}, DataType::BF16, Backend::HIP);
+    spatial_shuffle_2x_bf16_ndhwc_kernel<<<blocks_for(out.numel()), threads>>>(
+        static_cast<const BF16*>(input.data()), static_cast<BF16*>(out.data()),
+        out.numel(), static_cast<int>(C), static_cast<int>(H), static_cast<int>(W));
+    check_hip(hipGetLastError());
+    return out;
+}
+
+Tensor add_bilinear_2x_bf16_ndhwc_to_fp32_ncthw(const Tensor& input_ndhwc_bf16, const Tensor& skip_ncthw_fp32) {
+    // input_ndhwc_bf16: [N, T, 2*H, 2*W, C] BF16, skip_ncthw_fp32: [N, C, T, H, W] FP32
+    const int64_t N = skip_ncthw_fp32.size(0), C = skip_ncthw_fp32.size(1), T = skip_ncthw_fp32.size(2);
+    const int64_t H = skip_ncthw_fp32.size(3), W = skip_ncthw_fp32.size(4);
+    Tensor out({N, C, T, H * 2, W * 2}, DataType::FP32, Backend::HIP);
+    add_bilinear_2x_bf16_ndhwc_to_fp32_ncthw_kernel<<<blocks_for(out.numel()), threads>>>(
+        static_cast<const BF16*>(input_ndhwc_bf16.data()), static_cast<const float*>(skip_ncthw_fp32.data()),
+        static_cast<float*>(out.data()), out.numel(),
+        static_cast<int>(C), static_cast<int>(T), static_cast<int>(H), static_cast<int>(W));
+    check_hip(hipGetLastError());
+    return out;
+}
+
 void vae_rms_norm_bf16_cl(const void* input, const void* gamma, void* output,
                           int64_t pixels, int channels, bool apply_silu) {
+    if ((channels & 7) == 0) {
+        const auto* ip = static_cast<const uint4*>(input);
+        const auto* gp = static_cast<const uint4*>(gamma);
+        auto* op = static_cast<uint4*>(output);
+        if (channels <= 64) {
+            const int64_t blocks = (pixels + (threads / 8) - 1) / (threads / 8);
+            vae_rms_norm_bf16_cl_vec8_kernel<8><<<static_cast<int>(blocks), threads>>>(
+                ip, gp, op, pixels, channels, apply_silu);
+        } else if (channels <= 128) {
+            const int64_t blocks = (pixels + (threads / 16) - 1) / (threads / 16);
+            vae_rms_norm_bf16_cl_vec8_kernel<16><<<static_cast<int>(blocks), threads>>>(
+                ip, gp, op, pixels, channels, apply_silu);
+        } else {
+            const int64_t blocks = (pixels + (threads / 32) - 1) / (threads / 32);
+            vae_rms_norm_bf16_cl_vec8_kernel<32><<<static_cast<int>(blocks), threads>>>(
+                ip, gp, op, pixels, channels, apply_silu);
+        }
+        check_hip(hipGetLastError());
+        return;
+    }
     const int warps_per_block = threads / 32;
     const int64_t blocks = (pixels + warps_per_block - 1) / warps_per_block;
     vae_rms_norm_bf16_cl_kernel<<<static_cast<int>(blocks), threads>>>(
