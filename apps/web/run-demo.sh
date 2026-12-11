@@ -31,7 +31,7 @@ exec "$venv/bin/python" apps/web/server/vidu_live.py \
   --s3-engine "$s3_engine" \
   --models "$models" \
   --h3-models "$h3_models" \
-  --h3-variant "${H3_VARIANT:-nvfp4-dwd}" \
+  --h3-variant "${H3_VARIANT:-nvfp4-base}" \
   --h3-attention "${H3_ATTENTION:-sage-int8}" \
   --asr "${ASR:-$models/asr/sensevoice-small-int8}" \
   --moss "${MOSS:-$models/tts/moss-tts-nano-onnx}" \

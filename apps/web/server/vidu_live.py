@@ -290,7 +290,7 @@ class NativeWorker:
                 "--avatar-size", str(width), str(height),
                 "--upscale", str(scale),
                 "--output", str(config.work),
-                "--h3-variant", getattr(config, "h3_variant", "nvfp4-dwd"),
+                "--h3-variant", getattr(config, "h3_variant", "nvfp4-base"),
                 "--h3-attention", getattr(config, "h3_attention", "sage-int8"),
             ]
             if getattr(config, "h3_lora", None):
@@ -1534,8 +1534,8 @@ def main():
     parser.add_argument("--h3-models", type=lambda value: Path(value).resolve(),
                         default=Path("/mnt/WujieAITeam/private/zgp/locraft/locavatar/SenseNova-Realita-V1.0-Comfyui"),
                         help="SenseNova-Realita-V1.0 (H3) ComfyUI model root when --engine-type h3")
-    parser.add_argument("--h3-variant", default="nvfp4-dwd",
-                        help="H3 DiT variant (nvfp4-dwd, nvfp4-base, int8) when --engine-type h3")
+    parser.add_argument("--h3-variant", default="nvfp4-base",
+                        help="H3 DiT variant (nvfp4-base [default: 4-step Renoise + FAST8], nvfp4-dwd [2-step], int8)")
     parser.add_argument("--h3-lora", default=None,
                         help="Optional H3 LoRA preset or filename under loras/ when --engine-type h3")
     parser.add_argument("--h3-attention", default="sage-int8", choices=("sage-int8", "flash-bf16"),
