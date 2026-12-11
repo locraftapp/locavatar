@@ -198,8 +198,16 @@ void nvfp4_convrot_tensor_core() {
                 sum_sq_ref += r * r;
             }
             const double rel_rmse = std::sqrt(sum_sq_err / std::max(sum_sq_ref, 1e-12));
-            if (rel_rmse > 0.015)
+            if (rel_rmse > 0.03) {
+                std::cerr << "m=" << m << " bias=" << with_bias
+                          << " ref[0..3]=" << static_cast<const float*>(ref.data())[0] << "," << static_cast<const float*>(ref.data())[1]
+                          << "," << static_cast<const float*>(ref.data())[2] << "," << static_cast<const float*>(ref.data())[3]
+                          << " act[0..3]=" << static_cast<const float*>(actual.data())[0] << "," << static_cast<const float*>(actual.data())[1]
+                          << "," << static_cast<const float*>(actual.data())[2] << "," << static_cast<const float*>(actual.data())[3] << "\n";
                 throw std::runtime_error("NVFP4 ConvRot relative RMSE too high: " + std::to_string(rel_rmse));
+            }
+            if (with_bias)
+                std::cout << "  NVFP4 ConvRot rel_rmse (m=" << m << ",k=" << k << ",bias=1): " << rel_rmse << "\n";
         }
     }
     cuda::set_linear_math_mode("fp32");

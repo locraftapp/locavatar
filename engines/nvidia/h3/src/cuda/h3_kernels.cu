@@ -741,6 +741,108 @@ __global__ void convrot_input_bf16_kernel(const float* input, __nv_bfloat16* out
     output[group * 256 + tid] = __float2bfloat16_rn(values[tid] * 0.0625f);
 }
 
+// Vectorized NVFP4 -> FP8 E4M3 unpack: 1 thread per 16-element block (8 packed bytes -> 16 FP8 bytes).
+// Since block_scales_fp8 <= 448.0 and |e2m1| <= 6.0, (e2m1 * block_scale) / 6.0 always fits
+// inside FP8 E4M3 [-448, +448] without clipping, using exact tensor weight scale (6.0 * global_scale).
+__device__ __forceinline__ uint8_t fp8_e4m3_bits(float v) {
+    __nv_fp8_e4m3 f8(fmaxf(-448.0f, fminf(448.0f, v)));
+    return f8.__x;
+}
+
+__global__ void nvfp4_unpack_fp8_vec16_kernel(const uint8_t* __restrict__ packed,
+                                              const uint8_t* __restrict__ block_scales_fp8,
+                                              uint8_t* __restrict__ out_fp8,
+                                              int n, int num_groups) {
+    const int group = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = blockIdx.y;
+    if (row >= n || group >= num_groups) return;
+    const int64_t gidx = int64_t(row) * num_groups + group;
+    __nv_fp8_e4m3 s8;
+    s8.__x = block_scales_fp8[gidx];
+    const float eff_scale = static_cast<float>(s8) * (1.0f / 6.0f);
+
+    const uint2 p8 = reinterpret_cast<const uint2*>(packed)[gidx];
+    auto unpack_u32 = [eff_scale](uint32_t word, uint32_t& lo_out, uint32_t& hi_out) {
+        const uint8_t b0 = word & 0xFFu;
+        const uint8_t b1 = (word >> 8) & 0xFFu;
+        const uint8_t b2 = (word >> 16) & 0xFFu;
+        const uint8_t b3 = (word >> 24) & 0xFFu;
+        lo_out = uint32_t(fp8_e4m3_bits(e2m1_nibble_to_float(b0 & 0xFu) * eff_scale))
+               | (uint32_t(fp8_e4m3_bits(e2m1_nibble_to_float((b0 >> 4) & 0xFu) * eff_scale)) << 8)
+               | (uint32_t(fp8_e4m3_bits(e2m1_nibble_to_float(b1 & 0xFu) * eff_scale)) << 16)
+               | (uint32_t(fp8_e4m3_bits(e2m1_nibble_to_float((b1 >> 4) & 0xFu) * eff_scale)) << 24);
+        hi_out = uint32_t(fp8_e4m3_bits(e2m1_nibble_to_float(b2 & 0xFu) * eff_scale))
+               | (uint32_t(fp8_e4m3_bits(e2m1_nibble_to_float((b2 >> 4) & 0xFu) * eff_scale)) << 8)
+               | (uint32_t(fp8_e4m3_bits(e2m1_nibble_to_float(b3 & 0xFu) * eff_scale)) << 16)
+               | (uint32_t(fp8_e4m3_bits(e2m1_nibble_to_float((b3 >> 4) & 0xFu) * eff_scale)) << 24);
+    };
+    uint4 out16;
+    unpack_u32(p8.x, out16.x, out16.y);
+    unpack_u32(p8.y, out16.z, out16.w);
+    reinterpret_cast<uint4*>(out_fp8)[gidx] = out16;
+}
+
+// ConvRot-256 input rotation + tensor-wide absmax reduction in a single kernel (zero host sync).
+__global__ void convrot_input_tensor_amax_kernel(const float* __restrict__ input,
+                                                 float* __restrict__ rotated,
+                                                 unsigned int* __restrict__ max_bits) {
+    __shared__ float values[256];
+    __shared__ unsigned int smax[256];
+    const int64_t group = blockIdx.x;
+    const int tid = threadIdx.x;
+    values[tid] = input[group * 256 + tid];
+    __syncthreads();
+    for (int stride = 1; stride < 256; stride *= 4) {
+        const int part = (tid / stride) % 4, base = tid - part * stride;
+        const float a = values[base], b = values[base + stride], c = values[base + 2 * stride], d = values[base + 3 * stride];
+        float value = ((part == 3 ? -a : a) + (part == 2 ? -b : b)) + (part == 1 ? -c : c);
+        value += part == 0 ? -d : d;
+        __syncthreads();
+        values[tid] = value;
+        __syncthreads();
+    }
+    const float r = values[tid] * 0.0625f;
+    rotated[group * 256 + tid] = r;
+    smax[tid] = __float_as_uint(fabsf(r));
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) smax[tid] = max(smax[tid], smax[tid + stride]);
+        __syncthreads();
+    }
+    if (tid == 0) atomicMax(max_bits, smax[0]);
+}
+
+// Vectorized FP32 -> FP8 E4M3 activation quantizer reading device-resident absmax (zero host sync).
+// Also initializes a_scale (= 6.0 * global_scale) and b_scale (= act_scale) on device.
+__global__ void quantize_rotated_fp8_vec4_kernel(const float* __restrict__ rotated,
+                                                 const unsigned int* __restrict__ max_bits,
+                                                 float global_scale,
+                                                 float* __restrict__ a_scale_out,
+                                                 float* __restrict__ b_scale_out,
+                                                 uint8_t* __restrict__ dst_fp8,
+                                                 int64_t num_vec4,
+                                                 int64_t pad_vec4) {
+    const float max_abs = __uint_as_float(max_bits[0]);
+    const float act_scale = fmaxf(max_abs * (1.0f / 448.0f), 1e-8f);
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx == 0) {
+        a_scale_out[0] = 6.0f * global_scale;
+        b_scale_out[0] = act_scale;
+    }
+    if (idx >= pad_vec4) return;
+    if (idx >= num_vec4) {
+        reinterpret_cast<uint32_t*>(dst_fp8)[idx] = 0u;
+        return;
+    }
+    const float inv = 1.0f / act_scale;
+    const float4 v = reinterpret_cast<const float4*>(rotated)[idx];
+    const uint32_t packed = uint32_t(fp8_e4m3_bits(v.x * inv))
+                          | (uint32_t(fp8_e4m3_bits(v.y * inv)) << 8)
+                          | (uint32_t(fp8_e4m3_bits(v.z * inv)) << 16)
+                          | (uint32_t(fp8_e4m3_bits(v.w * inv)) << 24);
+    reinterpret_cast<uint32_t*>(dst_fp8)[idx] = packed;
+}
+
 __global__ void nvfp4_unpack_bf16_kernel(const uint8_t* packed, const uint8_t* block_scales_fp8,
                                          float global_scale, __nv_bfloat16* out,
                                          int64_t num_bytes, int k_half, int num_groups) {
@@ -780,9 +882,98 @@ __global__ void add_bias_row_kernel(float* out, const float* bias, int64_t count
     if (i < count) out[i] += bias[i % n];
 }
 
-// Reusable per-thread BF16 weight unpack buffer (avoids per-layer cudaMalloc).
+// Reusable per-thread scratch buffers for NVFP4 (avoids per-layer cudaMalloc).
 thread_local Tensor nvfp4_bf16_scratch;
 thread_local int64_t nvfp4_bf16_scratch_elems = 0;
+
+struct Nvfp4Fp8Workspace {
+    Tensor w_fp8;
+    int64_t w_fp8_elems = 0;
+    Tensor x_rot;
+    int64_t x_rot_elems = 0;
+    Tensor x_fp8;
+    int64_t x_fp8_elems = 0;
+    Tensor out_pad;
+    int64_t out_pad_elems = 0;
+    Tensor max_bits;
+    Tensor a_scale;
+    Tensor b_scale;
+    Tensor lt_ws;
+};
+thread_local Nvfp4Fp8Workspace nvfp4_fp8_ws;
+
+struct Nvfp4Fp8LtPlan {
+    int m_pad = 0, k = 0, n = 0;
+    bool supported = false;
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
+    cublasLtMatmulPreference_t pref = nullptr;
+    cublasLtMatmulHeuristicResult_t algo{};
+    Nvfp4Fp8LtPlan() = default;
+    ~Nvfp4Fp8LtPlan() {
+        if (pref) cublasLtMatmulPreferenceDestroy(pref);
+        if (lc) cublasLtMatrixLayoutDestroy(lc);
+        if (lb) cublasLtMatrixLayoutDestroy(lb);
+        if (la) cublasLtMatrixLayoutDestroy(la);
+        if (op) cublasLtMatmulDescDestroy(op);
+    }
+    Nvfp4Fp8LtPlan(const Nvfp4Fp8LtPlan&) = delete;
+    Nvfp4Fp8LtPlan& operator=(const Nvfp4Fp8LtPlan&) = delete;
+};
+thread_local std::vector<std::unique_ptr<Nvfp4Fp8LtPlan>> nvfp4_fp8_plans;
+
+bool runtime_sm89_available() {
+    static int sm = -1;
+    if (sm < 0) {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess)
+            sm = prop.major * 10 + prop.minor;
+        else
+            sm = 0;
+    }
+    return sm >= 89;
+}
+
+Nvfp4Fp8LtPlan& get_nvfp4_fp8_plan(int m_pad, int k, int n) {
+    for (const auto& cached : nvfp4_fp8_plans) {
+        if (cached->m_pad == m_pad && cached->k == k && cached->n == n)
+            return *cached;
+    }
+    auto plan = std::make_unique<Nvfp4Fp8LtPlan>();
+    plan->m_pad = m_pad;
+    plan->k = k;
+    plan->n = n;
+    constexpr size_t ws_bytes = size_t(32) << 20;
+    if (!nvfp4_fp8_ws.a_scale.data()) nvfp4_fp8_ws.a_scale = Tensor({1}, DataType::FP32, Backend::CUDA);
+    if (!nvfp4_fp8_ws.b_scale.data()) nvfp4_fp8_ws.b_scale = Tensor({1}, DataType::FP32, Backend::CUDA);
+    if (!nvfp4_fp8_ws.lt_ws.data()) nvfp4_fp8_ws.lt_ws = Tensor({int64_t(ws_bytes)}, DataType::UINT8, Backend::CUDA);
+
+    cublasOperation_t trans_a = CUBLAS_OP_T, trans_b = CUBLAS_OP_N;
+    const int8_t fast_accum = 1;
+    const void* a_scale_ptr = nvfp4_fp8_ws.a_scale.data();
+    const void* b_scale_ptr = nvfp4_fp8_ws.b_scale.data();
+    bool ok =
+        cublasLtMatmulDescCreate(&plan->op, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(plan->op, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(plan->op, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(plan->op, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(plan->op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_scale_ptr, sizeof(a_scale_ptr)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(plan->op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_scale_ptr, sizeof(b_scale_ptr)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&plan->la, CUDA_R_8F_E4M3, k, n, k) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&plan->lb, CUDA_R_8F_E4M3, k, m_pad, k) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&plan->lc, CUDA_R_32F, n, m_pad, n) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulPreferenceCreate(&plan->pref) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulPreferenceSetAttribute(plan->pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes)) == CUBLAS_STATUS_SUCCESS;
+    int count = 0;
+    if (ok) {
+        ok = cublasLtMatmulAlgoGetHeuristic(convrot_lt.value, plan->op, plan->la, plan->lb,
+                                            plan->lc, plan->lc, plan->pref, 1, &plan->algo, &count) == CUBLAS_STATUS_SUCCESS && count > 0;
+    }
+    plan->supported = ok;
+    nvfp4_fp8_plans.emplace_back(std::move(plan));
+    return *nvfp4_fp8_plans.back();
+}
 
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && defined(CUDA_R_4F_E2M1)
 bool runtime_sm120_available() {
@@ -843,7 +1034,8 @@ const char* nvfp4_execution_backend() {
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && defined(CUDA_R_4F_E2M1)
     if (runtime_sm120_available()) return "sm120_hw_nvfp4_tc";
 #endif
-    return "sm89_nvfp4_unpack_bf16_tc";
+    if (runtime_sm89_available()) return "sm89_nvfp4_unpack_fp8_tc";
+    return "sm80_nvfp4_unpack_bf16_tc";
 }
 
 Tensor convrot_linear_nvfp4(const Tensor& input, const Tensor& packed_weight,
@@ -932,8 +1124,89 @@ Tensor convrot_linear_nvfp4(const Tensor& input, const Tensor& packed_weight,
     }
 #endif
 
-    // Ada SM 8.9 (RTX 4090) & universal BF16 Tensor Core path: unpack compact
-    // NVFP4 (0.5625 B/param) into reusable BF16 scratch + cublasGemmEx BF16 TC.
+    // Ada SM 8.9+ (RTX 4090 / Hopper) FP8 E4M3 Tensor Core path:
+    // Vectorized NVFP4 -> FP8 E4M3 unpack (1 B/param, half DRAM traffic of BF16) +
+    // zero-host-sync ConvRot-256 FP8 activation quantize + 660 TFLOPS cuBLASLt FP8 GEMM.
+    if (mode != "fp32" && mode != "tf32" && mode != "bf16" && runtime_sm89_available() &&
+        m >= 16 && (n % 16 == 0)) {
+        const int m_pad = (m + 15) & ~15;
+        Nvfp4Fp8LtPlan& plan = get_nvfp4_fp8_plan(m_pad, k, n);
+        if (plan.supported) {
+            const int64_t w_elems = int64_t(n) * k;
+            const int64_t x_elems = int64_t(m) * k;
+            const int64_t x_pad_elems = int64_t(m_pad) * k;
+            if (nvfp4_fp8_ws.w_fp8_elems < w_elems) {
+                nvfp4_fp8_ws.w_fp8 = Tensor({w_elems}, DataType::FP8_E4M3, Backend::CUDA);
+                nvfp4_fp8_ws.w_fp8_elems = w_elems;
+            }
+            if (nvfp4_fp8_ws.x_rot_elems < x_elems) {
+                nvfp4_fp8_ws.x_rot = Tensor({x_elems}, DataType::FP32, Backend::CUDA);
+                nvfp4_fp8_ws.x_rot_elems = x_elems;
+            }
+            if (nvfp4_fp8_ws.x_fp8_elems < x_pad_elems) {
+                nvfp4_fp8_ws.x_fp8 = Tensor({x_pad_elems}, DataType::FP8_E4M3, Backend::CUDA);
+                nvfp4_fp8_ws.x_fp8_elems = x_pad_elems;
+            }
+            if (!nvfp4_fp8_ws.max_bits.data())
+                nvfp4_fp8_ws.max_bits = Tensor({1}, DataType::FP32, Backend::CUDA);
+
+            check(cudaMemsetAsync(nvfp4_fp8_ws.max_bits.data(), 0, sizeof(unsigned int), nullptr));
+            convrot_input_tensor_amax_kernel<<<int64_t(m) * (k / 256), 256>>>(
+                static_cast<const float*>(input.data()),
+                static_cast<float*>(nvfp4_fp8_ws.x_rot.data()),
+                static_cast<unsigned int*>(nvfp4_fp8_ws.max_bits.data()));
+            const int64_t num_vec4 = x_elems / 4;
+            const int64_t pad_vec4 = x_pad_elems / 4;
+            quantize_rotated_fp8_vec4_kernel<<<(pad_vec4 + 255) / 256, 256>>>(
+                static_cast<const float*>(nvfp4_fp8_ws.x_rot.data()),
+                static_cast<const unsigned int*>(nvfp4_fp8_ws.max_bits.data()),
+                global_scale,
+                static_cast<float*>(nvfp4_fp8_ws.a_scale.data()),
+                static_cast<float*>(nvfp4_fp8_ws.b_scale.data()),
+                static_cast<uint8_t*>(nvfp4_fp8_ws.x_fp8.data()),
+                num_vec4, pad_vec4);
+
+            dim3 ugrid((num_groups + 255) / 256, n);
+            nvfp4_unpack_fp8_vec16_kernel<<<ugrid, 256>>>(
+                static_cast<const uint8_t*>(packed_weight.data()),
+                static_cast<const uint8_t*>(block_scales_fp8.data()),
+                static_cast<uint8_t*>(nvfp4_fp8_ws.w_fp8.data()),
+                n, num_groups);
+            check(cudaGetLastError());
+
+            Tensor out({m, n}, DataType::FP32, Backend::CUDA);
+            void* dst_ptr = out.data();
+            if (m_pad > m) {
+                const int64_t out_pad_elems = int64_t(m_pad) * n;
+                if (nvfp4_fp8_ws.out_pad_elems < out_pad_elems) {
+                    nvfp4_fp8_ws.out_pad = Tensor({out_pad_elems}, DataType::FP32, Backend::CUDA);
+                    nvfp4_fp8_ws.out_pad_elems = out_pad_elems;
+                }
+                dst_ptr = nvfp4_fp8_ws.out_pad.data();
+            }
+            constexpr size_t ws_bytes = size_t(32) << 20;
+            const float one = 1.0f, zero = 0.0f;
+            if (cublasLtMatmul(convrot_lt.value, plan.op, &one,
+                               nvfp4_fp8_ws.w_fp8.data(), plan.la,
+                               nvfp4_fp8_ws.x_fp8.data(), plan.lb,
+                               &zero, dst_ptr, plan.lc, dst_ptr, plan.lc,
+                               &plan.algo.algo, nvfp4_fp8_ws.lt_ws.data(), ws_bytes, nullptr) != CUBLAS_STATUS_SUCCESS)
+                throw std::runtime_error("cuBLASLt NVFP4->FP8 Tensor Core GEMM failed");
+            if (m_pad > m) {
+                check(cudaMemcpyAsync(out.data(), dst_ptr, size_t(m) * n * sizeof(float),
+                                      cudaMemcpyDeviceToDevice, nullptr));
+            }
+            if (bias.data()) {
+                add_bias_row_kernel<<<(int64_t(m) * n + 255) / 256, 256>>>(
+                    static_cast<float*>(out.data()), static_cast<const float*>(bias.data()), int64_t(m) * n, n);
+            }
+            finish();
+            return out;
+        }
+    }
+
+    // Universal BF16 Tensor Core fallback (Ampere sm_80/sm_86 or unaligned n):
+    // unpack compact NVFP4 (0.5625 B/param) into reusable BF16 scratch + cublasGemmEx BF16 TC.
     if (mode != "fp32" && mode != "tf32" && m >= 16 && (n % 8 == 0)) {
         Tensor x_bf16(input.shape(), DataType::BF16, Backend::CUDA);
         convrot_input_bf16_kernel<<<int64_t(m) * (k / 256), 256>>>(

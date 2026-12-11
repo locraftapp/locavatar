@@ -10,7 +10,8 @@ LocAvatar supports **SenseNova-Realita-V1.0** (MiniMax H3 architecture) alongsid
   - **I2VA / FL2VA / T2VA**: Image-to-video-audio and first/last-frame conditioning.
 - **Native NVFP4 ConvRot-256 + Offline LoRA Folding**:
   - Compresses the 19.53 GiB INT8 DiT down to **12.27 GiB** (`nvfp4-dwd`, with Pi-H3 1.5 2-step DWD LoRA + DWD pixel head embedded) or **11.67 GiB** (`nvfp4-base`).
-  - Runs on **RTX 4090 (`sm_89`)** via fused NVFP4 block-16 dequant + Tensor Core BF16 GEMM, and automatically upgrades to **RTX 5090 (`sm_120`, CUDA 12.8+)** hardware `CUDA_R_4F_E2M1` Tensor Cores when compiled with `-DCMAKE_CUDA_ARCHITECTURES=120`.
+  - Runs on **RTX 4090 (`sm_89`)** via vectorized 128-bit NVFP4→FP8 E4M3 unpack + zero-host-sync ConvRot-256 FP8 activation quantization + cuBLASLt **660 TFLOPS FP8 Tensor Core GEMM** (`sm89_nvfp4_unpack_fp8_tc`), exceeding **24 fps real-time** at `288×480` (**27.0–27.2 fps steady**, every 17-frame chunk >24 fps, **0.92 s warm TTFF**).
+  - Automatically upgrades to **RTX 5090 (`sm_120`, CUDA 12.8+)** hardware `CUDA_R_4F_E2M1` Tensor Cores (`sm120_hw_nvfp4_tc`) when compiled with `-DCMAKE_CUDA_ARCHITECTURES=120`.
 - **17-Frame Causal FP8 KV-Cache Streaming (`h3_stream_daemon`)**:
   - Persistent VRAM DiT weight cache + DWD pixel head cache + session portrait/Qwen3-VL condition cache.
   - Emits 17-frame (0.71 s) RGB24 chunks directly over stdout (`stream_chunks: true`) for low-latency live playback.
@@ -149,10 +150,11 @@ VENV="$venv" \
 
 ## Verified RTX 4090 (`sm_89`) Performance
 
-Measured directly from `/mnt/WujieAITeam/private/zgp/locraft/locavatar/SenseNova-Realita-V1.0-Comfyui` (`nvfp4-dwd`, 2-step Pi-Flow + embedded DWD head, `288×480` portrait):
+Measured directly from `/mnt/WujieAITeam/private/zgp/locraft/locavatar/SenseNova-Realita-V1.0-Comfyui` (`nvfp4-dwd`, 2-step Pi-Flow + embedded DWD head + full clean KV-cache commit, `288×480` portrait):
 
-| Mode | Frames | DiT Resident VRAM | Text Encode | Prefill | TTFF (Chunk 0) | Steady Chunk FPS | Warm Turn Wall |
+| Backend / Mode | Frames | DiT Resident VRAM | Text Encode | Prefill | TTFF (Chunk 0) | Middle Chunk (17 f) | Steady Chunk FPS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| CLI Streaming (`h3_run.py`, cold) | 68 f (4×17 f) | 11.68 GiB | 114.04 s (cold NFS) | 23.33 s (upload) | 25.62 s | **19.12 fps** | — |
-| Live Worker (`h3_live_worker.py`, warm Turn 2, `session_cache_hit=true`) | 48 f (3×17 f) | 11.68 GiB (0 uploads) | **0.00 s** | **0.44 s** | **1.40 s** | **20.13 fps** | **3.92 s** |
+| Before (`sm89_nvfp4_unpack_bf16_tc`, warm) | 48 f (3×17 f) | 11.68 GiB | 0.00 s | 0.44 s | 1.40 s | 0.96–0.98 s (17.3–17.7 fps) | 20.13 fps |
+| **`sm89_nvfp4_unpack_fp8_tc` + `flash-bf16` (warm)** | 68 f (4×17 f) | 11.68 GiB | **0.00 s** | **0.26 s** | **0.93 s** | **0.67–0.71 s (24.0–25.4 fps)** | **27.00 fps (1.13× RT)** |
+| **`sm89_nvfp4_unpack_fp8_tc` + `sage-int8` (warm)** | 68 f (4×17 f) | 11.68 GiB | **0.00 s** | **0.26 s** | **0.92 s** | **0.66–0.70 s (24.2–25.7 fps)** | **27.19 fps (1.13× RT)** |
 
