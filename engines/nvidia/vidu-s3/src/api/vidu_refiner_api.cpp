@@ -192,12 +192,14 @@ void* vidu_backbone_open_with_attention(const char* model_root, int backend) {
         h3::configure_cuda_memory_pool(default_pool_threshold());
         h3::configure_cuda_tensor_cache(default_pool_threshold() / 2);
         const vidu::AvatarMiniBundle bundle(model_root);
-        if (backend < 0 || backend > 5) throw std::invalid_argument("Invalid Vidu backbone backend");
+        if (backend < 0 || backend > 6) throw std::invalid_argument("Invalid Vidu backbone backend");
+        // 0 fast, 1 split-KV, 2 aligned, 3 BF16 cache, 4 MXFP8, 5 NVFP4, 6 INT8 (Turing W8A8).
+        const auto cache = backend == 6 ? vidu::ProjectionCache::int8
+                         : backend >= 3 ? static_cast<vidu::ProjectionCache>(backend - 2)
+                                        : vidu::ProjectionCache::packed;
         auto model = std::make_unique<vidu::AvatarBackbone>(bundle.component("backbone"),
                                                             backend == 1 || backend == 4 || backend == 5,
-                                                            backend == 2 || backend == 3,
-                                                            backend >= 3 ? static_cast<vidu::ProjectionCache>(backend - 2)
-                                                                         : vidu::ProjectionCache::packed);
+                                                            backend == 2 || backend == 3, cache);
         check(cudaStreamSynchronize(nullptr));
         h3::release_cuda_tensor_cache();
         trim_pool();

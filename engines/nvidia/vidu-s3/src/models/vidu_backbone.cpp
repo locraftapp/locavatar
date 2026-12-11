@@ -156,10 +156,19 @@ int sage_attn_mode() {
 }
 
 Tensor attend_kv(const Tensor& query, const Tensor& key, const Tensor& value, bool split_kv) {
+    const bool sm75 = current_device_major() < 8;
+    static const bool disable_sm75_sage = std::getenv("LOCAVATAR_SM75_NO_SAGE") != nullptr;
+    if (sm75 && !disable_sm75_sage && query.size(1) >= 128 && key.size(1) >= 128 && query.size(2) == 128) {
+        return h3::cuda::sage_attention_sm75_d128(query, key, value);
+    }
     if (sage_attn_mode() >= 2 && query.size(1) >= 128 && key.size(1) >= 256) {
         return h3::cuda::sage_attention_rect_bf16_output(query, key, value);
     }
 #ifdef LOCRAFT_VIDU_USE_ATEN
+    // Turing has no BF16 tensor cores, so BF16 SDPA there falls back to PyTorch's FP32 math
+    // kernel (materialized scores, FP32 SGEMM). backbone_aten::attend runs FP16 instead, which
+    // reaches the sm75 memory-efficient kernel, matching what the refiner already does.
+    if (sm75) return backbone_aten::attend(query, {&key}, {&value});
     return backbone_aten::cudnn_attend(query, key, value);
 #else
     return h3::cuda::flash_attention_rect_bf16_output(query, key, value, split_kv);
@@ -235,7 +244,7 @@ struct ProjectionBranch {
 
     Tensor project_qkv(const Tensor& input, int step = 0) const {
         const auto scale = params.slice_first_dim(step * 4, 1);
-        if (!aligned_math && qkv.is_mxfp8()) return qkv.forward_rms(input, scale);
+        if (!aligned_math && (qkv.is_mxfp8() || qkv.is_w8())) return qkv.forward_rms(input, scale);
         return qkv.forward(scaled_rms(input, scale, aligned_math), aligned_math);
     }
 
@@ -250,7 +259,7 @@ struct ProjectionBranch {
     Tensor update(const Tensor& input, const Tensor& attended, int step = 0,
                   Tensor* deferred_proj = nullptr, Tensor* deferred_res = nullptr) const {
         Tensor residual, expanded;
-        if (!aligned_math && fc1->is_mxfp8()) {
+        if (!aligned_math && (fc1->is_mxfp8() || fc1->is_w8())) {
             std::tie(residual, expanded) = fc1->forward_rms_residual(
                 project->forward(attended, false), input,
                 params.slice_first_dim(step * 4 + 1, 1), params.slice_first_dim(step * 4 + 2, 1));
@@ -260,7 +269,8 @@ struct ProjectionBranch {
             expanded = fc1->forward(scaled_rms(residual, mlp_scale, aligned_math), aligned_math);
         }
         Tensor projected;
-        if (!aligned_math && fc2->is_mxfp8()) {
+        if (!aligned_math && (fc2->is_mxfp8() || fc2->is_w8())) {
+            // MXFP8 and widened-INT8 projections fold SwiGLU into their activation quantizer.
             projected = fc2->forward_swiglu(expanded);
         } else {
 #ifdef LOCRAFT_VIDU_USE_ATEN
@@ -301,7 +311,8 @@ struct Layer {
           bool split_kv, bool aligned_math, ProjectionCache cache, bool cached = false)
         : video(checkpoint, prefix, "x", time, true, cache, aligned_math, cached),
           audio(checkpoint, prefix, "a", cached ? Tensor{} : time.slice_first_dim(0, 1), !last,
-                (cache == ProjectionCache::mxfp8 || cache == ProjectionCache::nvfp4) ? cache : ProjectionCache::packed,
+                (cache == ProjectionCache::mxfp8 || cache == ProjectionCache::nvfp4 || cache == ProjectionCache::int8)
+                    ? cache : ProjectionCache::packed,
                 aligned_math, cached),
           caption(checkpoint, prefix, "c", cached ? Tensor{} : time.slice_first_dim(0, 1), !last,
                   cache == ProjectionCache::nvfp4 ? ProjectionCache::nvfp4 : ProjectionCache::packed,
@@ -373,17 +384,27 @@ struct Layer {
             for (const auto* part : sk) static_len += part->size(1);
             const int heads = sk.front()->size(0);
             const int64_t total_len = static_len + cur_tokens;
-            Tensor buf_k({heads, total_len, head_dim}, DataType::BF16, Backend::CUDA);
-            Tensor buf_v({heads, total_len, head_dim}, DataType::BF16, Backend::CUDA);
-            const size_t pitch = size_t(total_len) * head_dim * 2;
-            size_t off = 0;
-            for (size_t i = 0; i < sk.size(); ++i) {
-                const size_t bytes = size_t(sk[i]->size(1)) * head_dim * 2;
-                check(cudaMemcpy2DAsync(static_cast<char*>(buf_k.data()) + off, pitch, sk[i]->data(), bytes,
-                                        bytes, heads, cudaMemcpyDeviceToDevice));
-                check(cudaMemcpy2DAsync(static_cast<char*>(buf_v.data()) + off, pitch, sv[i]->data(), bytes,
-                                        bytes, heads, cudaMemcpyDeviceToDevice));
-                off += bytes;
+            const bool fp16_kv = (current_device_major() < 8);
+            Tensor buf_k({heads, total_len, head_dim}, fp16_kv ? DataType::FP16 : DataType::BF16, Backend::CUDA);
+            Tensor buf_v({heads, total_len, head_dim}, fp16_kv ? DataType::FP16 : DataType::BF16, Backend::CUDA);
+            if (fp16_kv) {
+                int tok_off = 0;
+                for (size_t i = 0; i < sk.size(); ++i) {
+                    backbone::copy_bf16_to_fp16_heads(*sk[i], buf_k, tok_off);
+                    backbone::copy_bf16_to_fp16_heads(*sv[i], buf_v, tok_off);
+                    tok_off += static_cast<int>(sk[i]->size(1));
+                }
+            } else {
+                const size_t pitch = size_t(total_len) * head_dim * 2;
+                size_t off = 0;
+                for (size_t i = 0; i < sk.size(); ++i) {
+                    const size_t bytes = size_t(sk[i]->size(1)) * head_dim * 2;
+                    check(cudaMemcpy2DAsync(static_cast<char*>(buf_k.data()) + off, pitch, sk[i]->data(), bytes,
+                                            bytes, heads, cudaMemcpyDeviceToDevice));
+                    check(cudaMemcpy2DAsync(static_cast<char*>(buf_v.data()) + off, pitch, sv[i]->data(), bytes,
+                                            bytes, heads, cudaMemcpyDeviceToDevice));
+                    off += bytes;
+                }
             }
             conditions.static_kv = {std::move(buf_k), std::move(buf_v)};
             conditions.static_len = static_cast<int>(static_len);
@@ -402,7 +423,7 @@ struct Layer {
         if (!aligned_math && conditions.static_kv.key.data() && need_output) {
             Tensor cur_tokens = tokens;
             Tensor packed;
-            if (def_proj && def_proj->data() && def_res && prev_mod3 && video.qkv.is_mxfp8()) {
+            if (def_proj && def_proj->data() && def_res && prev_mod3 && (video.qkv.is_mxfp8() || video.qkv.is_w8())) {
                 std::tie(cur_tokens, packed) = video.qkv.forward_rms_residual(
                     *def_proj, *def_res, *prev_mod3, video.params.slice_first_dim(step * 4, 1));
                 *def_proj = {};
@@ -414,7 +435,7 @@ struct Layer {
                 packed, video.qnorm, video.knorm, positions, identity,
                 conditions.static_kv.key, conditions.static_kv.value, conditions.static_len, saved);
             auto attended = attend_kv(query, conditions.static_kv.key, conditions.static_kv.value, split_kv);
-            if (defer_next && def_proj && def_res && video.fc1 && video.fc1->is_mxfp8()) {
+            if (defer_next && def_proj && def_res && video.fc1 && (video.fc1->is_mxfp8() || video.fc1->is_w8())) {
                 return video.update(cur_tokens, attended, step, def_proj, def_res);
             }
             return video.update(cur_tokens, attended, step);
@@ -520,6 +541,7 @@ const char* cache_mode_name(ProjectionCache cache) {
         case ProjectionCache::bf16: return "bf16";
         case ProjectionCache::mxfp8: return "mxfp8";
         case ProjectionCache::nvfp4: return "nvfp4";
+        case ProjectionCache::int8: return "int8";
     }
     return "packed";
 }

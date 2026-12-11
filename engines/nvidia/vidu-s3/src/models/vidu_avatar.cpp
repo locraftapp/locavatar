@@ -90,6 +90,8 @@ PackedProjection::PackedProjection(h3::SafetensorsLoader& checkpoint, const std:
         std::tie(weight_, scale_, nvfp4_global_scale_) = pack_nvfp4(weight_, scale_);
     } else if (cache == ProjectionCache::mxfp8) {
         std::tie(weight_, scale_) = pack_mxfp8(weight_, scale_);
+    } else if (cache == ProjectionCache::int8 && packed) {
+        std::tie(weight_, scale_) = pack_int4_w8(weight_, scale_);
     } else if (cache == ProjectionCache::bf16 && packed) {
         cache_bf16();
     } else if (cache == ProjectionCache::bf16) {
@@ -164,7 +166,9 @@ Tensor PackedProjection::forward(const Tensor& input, bool aligned_math) const {
         return nvfp4_linear(rows, weight_, scale_, nvfp4_global_scale_, bias_).reshape(shape);
     if (weight_.dtype() == DataType::FP8_E4M3)
         return mxfp8_linear(rows, weight_, scale_, bias_).reshape(shape);
-    const bool packed = is_int4();
+    // Dispatch on the stored layout rather than is_int4(): an INT4 checkpoint widened to INT8 at load
+    // (ProjectionCache::int8) keeps is_int4() for shape validation but runs the W8A8 kernels.
+    const bool packed = weight_.dtype() == DataType::UINT8;
 #ifdef LOCRAFT_VIDU_USE_ATEN
     if (bf16_weight_.data() || (aligned_math && packed)) {
         const auto result = bf16_weight_.data() ? backbone_aten::linear(rows, bf16_weight_, bias_) :
@@ -180,6 +184,9 @@ Tensor PackedProjection::forward_rms(const Tensor& input, const Tensor& scale, i
     if (weight_.dtype() == DataType::FP8_E4M3 && input.ndim() == 2 && input.size(1) == 4096) {
         return mxfp8_rms_linear(input, scale, prefix, weight_, scale_, bias_);
     }
+    if (weight_.dtype() == DataType::INT8 && input.ndim() == 2 && input.size(1) == 4096) {
+        return w8a8_rms_linear(input, scale, prefix, weight_, scale_, bias_);
+    }
     if (scale.dtype() == DataType::FP32) {
         return forward(kernels::rms(input, scale, prefix));
     }
@@ -191,6 +198,10 @@ std::pair<Tensor, Tensor> PackedProjection::forward_rms_residual(
     if (weight_.dtype() == DataType::FP8_E4M3 && proj_out.ndim() == 2 && proj_out.size(1) == 4096 &&
         scale1.dtype() == scale2.dtype()) {
         return mxfp8_rms_residual_linear(proj_out, residual, scale1, scale2, prefix, weight_, scale_, bias_);
+    }
+    if (weight_.dtype() == DataType::INT8 && proj_out.ndim() == 2 && proj_out.size(1) == 4096 &&
+        scale1.dtype() == scale2.dtype()) {
+        return w8a8_rms_residual_linear(proj_out, residual, scale1, scale2, prefix, weight_, scale_, bias_);
     }
     auto updated = (scale1.dtype() == DataType::FP32)
         ? kernels::rms(proj_out, scale1, prefix, residual)
@@ -205,8 +216,9 @@ Tensor PackedProjection::forward_swiglu(const Tensor& input) const {
     if (nvfp4_global_scale_.data()) return nvfp4_linear(input, weight_, scale_, nvfp4_global_scale_, bias_, true);
     if (weight_.dtype() == DataType::FP8_E4M3) return mxfp8_linear(input, weight_, scale_, bias_, true);
     if (bf16_weight_.data()) return forward(kernels::swiglu(input));
-    if (is_int4() || input_width() / scale_.size(1) != 64)
-        throw std::invalid_argument("Expected G64 INT8 SwiGLU projection");
+    if (weight_.dtype() != DataType::INT8) throw std::invalid_argument("Expected INT8 SwiGLU projection");
+    const auto group = input_width() / scale_.size(1);
+    if (group != 64 && group != 128) throw std::invalid_argument("Expected G64 or G128 INT8 SwiGLU projection");
     return w8a8_swiglu(input, weight_, scale_, bias_);
 }
 

@@ -27,7 +27,8 @@ bool use_sm75_fp16(int device) {
 }
 
 at::Tensor view(const h3::Tensor& tensor) {
-    auto options = at::TensorOptions().dtype(at::kBFloat16)
+    const auto st = tensor.dtype() == h3::DataType::FP16 ? at::kHalf : at::kBFloat16;
+    auto options = at::TensorOptions().dtype(st)
         .device(tensor.backend() == h3::Backend::CPU ? at::Device(at::kCPU) : at::Device(at::kCUDA, tensor.device()));
     return at::from_blob(const_cast<void*>(tensor.data()), tensor.shape(), options);
 }
@@ -123,9 +124,12 @@ h3::Tensor attend(const h3::Tensor& query, const std::vector<const h3::Tensor*>&
     const auto q = view(query).unsqueeze(0);
     const auto k = pack(keys);
     const auto v = pack(values);
-    const auto output = use_sm75_fp16(query.device())
-        ? at::scaled_dot_product_attention(q.to(at::kHalf), k.to(at::kHalf), v.to(at::kHalf)).to(at::kBFloat16)
-        : at::scaled_dot_product_attention(q, k, v);
+    const bool already_fp16 = q.scalar_type() == at::kHalf;
+    const auto output = already_fp16
+        ? at::scaled_dot_product_attention(q, k, v)
+        : (use_sm75_fp16(query.device())
+            ? at::scaled_dot_product_attention(q.to(at::kHalf), k.to(at::kHalf), v.to(at::kHalf))
+            : at::scaled_dot_product_attention(q, k, v));
     h3::Tensor result({query.size(1), query.size(0) * query.size(2)}, h3::DataType::BF16, h3::Backend::CUDA);
     view(result).view({query.size(1), query.size(0), query.size(2)}).copy_(output.squeeze(0).transpose(0, 1));
     return result;

@@ -149,10 +149,10 @@ public:
             }
             auto tensor = at::from_blob(raw.data(), raw.shape(), at::TensorOptions().dtype(dtype))
                               .to(cuda_options(compute_dtype_, device_));
-            // cuDNN's NHWC kernels are markedly faster than NCHW on Turing; keep decoder conv
-            // weights in channels-last so at::conv3d/conv2d dispatch to them. The encoder still
-            // runs its layout-shuffling shortcut in NCDHW, so it keeps NCHW weights.
-            if (decoder_ && !key.ends_with("gamma")) {
+            // cuDNN's NHWC kernels are markedly faster than NCHW on Turing; keep both decoder and
+            // encoder conv weights in channels-last so at::conv3d/conv2d dispatch to them without
+            // repacking weights on every call.
+            if (!key.ends_with("gamma")) {
                 if (tensor.dim() == 5) tensor = tensor.contiguous(at::MemoryFormat::ChannelsLast3d);
                 else if (tensor.dim() == 4) tensor = tensor.contiguous(at::MemoryFormat::ChannelsLast);
             }
@@ -170,7 +170,7 @@ public:
         const auto width = pixels.size(4) / 2;
         auto hidden = pixels.reshape({1, 3, 1, height, 2, width, 2})
                           .permute({0, 1, 6, 4, 2, 3, 5}).reshape({1, 12, 1, height, width})
-                          .to(at::kBFloat16).contiguous(at::MemoryFormat::ChannelsLast3d);
+                          .to(compute_dtype_).contiguous(at::MemoryFormat::ChannelsLast3d);
         hidden = conv3(hidden, "encoder.conv1");
         for (int level = 0; level < 4; ++level) {
             const auto group = "encoder.downsamples." + std::to_string(level) + ".downsamples.";
@@ -207,11 +207,19 @@ public:
             VaeScope scope("conv2");
             return conv3((latent.to(compute_dtype_) / inverse_std_ + center_).contiguous(at::MemoryFormat::ChannelsLast3d), "conv2");
         }();
+        const auto total_latent_t = projected.size(2);
+        const int64_t spatial_area = std::max<int64_t>(1, dims[0] * dims[1]);
+        int64_t max_batch = std::max<int64_t>(1, 5000 / spatial_area);
+        if (const char* env = std::getenv("LOCAVATAR_VAE_DECODE_BATCH"); env && *env) {
+            const int64_t parsed = std::atoll(env);
+            if (parsed >= 1) max_batch = parsed;
+        }
         std::vector<Tensor> decoded;
-        for (int64_t index = 0; index < projected.size(2); ++index) {
+        for (int64_t index = 0; index < total_latent_t; ) {
+            const int64_t step = first_ ? 1 : std::min(max_batch, total_latent_t - index);
             auto hidden = [&] {
                 VaeScope scope("decoder.conv1");
-                return conv3(projected.slice(2, index, index + 1), "decoder.conv1", true);
+                return conv3(projected.slice(2, index, index + step), "decoder.conv1", true);
             }();
             {
                 VaeScope scope("middle");
@@ -277,6 +285,7 @@ public:
                 decoded.push_back(conv3(norm_silu(hidden, "decoder.head.0"), "decoder.head.2", true));
             }
             first_ = false;
+            index += step;
         }
         int64_t total_frames = 0;
         for (const auto& entry : decoded) total_frames += entry.size(2);

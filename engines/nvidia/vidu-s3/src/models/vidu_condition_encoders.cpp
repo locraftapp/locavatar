@@ -128,6 +128,22 @@ public:
         auto weight = at(name + ".weight");
         if (weight.scalar_type() == at::kByte) {
             if (use_sm75_fp16_text()) {
+                static const bool disable_w4a8 = std::getenv("LOCAVATAR_SM75_NO_W4A8") != nullptr;
+                if (!disable_w4a8 && !bias && input.scalar_type() == at::kBFloat16 &&
+                    (weight.size(1) * 2) % 128 == 0 && weight.size(0) >= 128) {
+                    auto x = input.contiguous();
+                    const int64_t width = x.size(-1);
+                    const int64_t rows = x.numel() / width;
+                    const int64_t cols = weight.size(0);
+                    auto shape = x.sizes().vec();
+                    shape.back() = cols;
+                    auto out = at::empty(shape, gpu(at::kBFloat16));
+                    vidu::w4a8_linear_raw(
+                        x.data_ptr(), static_cast<int>(rows), static_cast<int>(width),
+                        weight.data_ptr(), at(name + ".weight_scale").data_ptr(), nullptr,
+                        static_cast<int>(cols), out.data_ptr(), c10::cuda::getCurrentCUDAStream().stream());
+                    return out;
+                }
                 auto w16 = unpack_fp16(weight, at(name + ".weight_scale"), name);
                 auto x16 = input.to(at::kHalf);
                 auto out16 = at::linear(x16, w16, bias ? at(name + ".bias").to(at::kHalf) : Tensor{});

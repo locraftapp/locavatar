@@ -8,6 +8,7 @@
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
+#include <cuda_profiler_api.h>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -93,6 +94,7 @@ Options options(int argc, char** argv) {
         else if (key == "--cache-backbone-bf16") args.backbone_math = 3;
         else if (key == "--cache-backbone-mxfp8") args.backbone_math = 4;
         else if (key == "--cache-backbone-nvfp4") args.backbone_math = 5;
+        else if (key == "--cache-backbone-int8") args.backbone_math = 6;
         else if (key == "--cache-text-bf16") args.cache_text_bf16 = true;
         else if (key == "--pipeline") args.pipeline_mode = 1;
         else if (key == "--no-pipeline") args.pipeline_mode = 0;
@@ -183,9 +185,15 @@ struct Timing {
         if (benchmark) {
             result = decltype(result){};
             second = true;
+            // LOCAVATAR_PROFILE_STAGE=<stage> brackets that stage's warm pass with
+            // cudaProfilerStart/Stop for `nsys profile --capture-range=cudaProfilerApi`.
+            const char* profiled = std::getenv("LOCAVATAR_PROFILE_STAGE");
+            const bool profile = profiled && name == profiled;
+            if (profile) cudaProfilerStart();
             start = Clock::now();
             result = run();
             sync();
+            if (profile) cudaProfilerStop();
             const double elapsed = seconds(start);
             entry["warm_seconds"] = elapsed;
             total += elapsed;
@@ -384,17 +392,31 @@ std::pair<Tensor, Tensor> encode_audio(const vidu::AvatarMiniBundle& bundle, con
     const auto head = at::zeros({1, 2, head_samples});
     return timing.stage("audio_conditioning", [&] {
         auto codes = timing.model("audio_vae", "encode", [&] {
-            const auto encode = [&](const Tensor& slice) {
-                const auto size = slice.size(2);
-                auto input = slice.to(at::kCUDA).contiguous();
-                auto out = at::empty({1, 64, (size + 4) / dac_stride}, gpu());
-                checked(vidu_dac_encode((resident_dac ? resident_dac : &dac)->get(), input.data_ptr(), out.data_ptr(), 1, size, out.size(2)), true);
-                return out;
-            };
-            std::vector<Tensor> windows{encode(head)};
+            struct SliceJob { size_t slot; Tensor slice; int64_t trim_start; int64_t trim_len; };
+            std::vector<SliceJob> jobs;
+            jobs.push_back({0, head, 0, (head.size(2) + 4) / dac_stride});
             for (int64_t start = 0; start < body; start += chunk_tokens) {
                 const auto left = std::max<int64_t>(0, start - 5), right = std::min<int64_t>(body, start + chunk_tokens + 5);
-                windows.push_back(encode(waveform.slice(2, left * dac_stride, right * dac_stride)).narrow(2, start - left, chunk_tokens));
+                jobs.push_back({jobs.size(), waveform.slice(2, left * dac_stride, right * dac_stride), start - left, chunk_tokens});
+            }
+            std::vector<Tensor> windows(jobs.size());
+            // Group identical-length windows into batched DAC calls (e.g. 3 calls instead of 11 for 5 s audio).
+            std::map<int64_t, std::vector<const SliceJob*>> by_len;
+            for (const auto& job : jobs) by_len[job.slice.size(2)].push_back(&job);
+            for (const auto& [size, group] : by_len) {
+                std::vector<Tensor> batch_in;
+                batch_in.reserve(group.size());
+                for (const auto* job : group) batch_in.push_back(job->slice);
+                auto input = (batch_in.size() == 1 ? batch_in.front() : at::cat(batch_in, 0)).to(at::kCUDA).contiguous();
+                const int batch = static_cast<int>(group.size());
+                const int64_t out_tokens = (size + 4) / dac_stride;
+                auto out = at::empty({batch, 64, out_tokens}, gpu());
+                checked(vidu_dac_encode((resident_dac ? resident_dac : &dac)->get(), input.data_ptr(), out.data_ptr(),
+                                        batch, static_cast<int>(size), static_cast<int>(out_tokens)), true);
+                for (int b = 0; b < batch; ++b) {
+                    const auto* job = group[b];
+                    windows[job->slot] = out.narrow(0, b, 1).narrow(2, job->trim_start, job->trim_len);
+                }
             }
             return at::cat(windows, 2);
         });
@@ -667,7 +689,10 @@ PipelineResult run_pipeline(int pipeline_gpus, const Options& args, const vidu::
     // 4-GPU pipeline: GPU 0+1 Backbone; GPU 2+3 Refiner + LightVAE/VideoVAE(GPU 2) + NanoVSR(GPU 3).
     const bool two_gpu = (pipeline_gpus == 2);
     const int ref_home = two_gpu ? 1 : 2;
-    const int sr_dev = two_gpu ? 1 : 3;
+    int sr_dev = two_gpu ? 1 : 3;
+    if (const char* env = std::getenv("LOCAVATAR_SR_DEVICE"); env && *env) {
+        sr_dev = std::atoi(env);
+    }
     setenv("LOCAVATAR_BACKBONE_DEVICES", two_gpu ? "0" : "0,1", 1);
     setenv("LOCAVATAR_REFINER_DEVICES", two_gpu ? "1" : "2,3", 1);
 
@@ -927,9 +952,21 @@ PipelineResult run_pipeline(int pipeline_gpus, const Options& args, const vidu::
                     auto decoded_chunk = at::empty({pixels, 3, args.height, args.width}, gpu(at::kFloat, ref_home));
                     checked(vidu_video_vae_decode(lightvae_decoder.get(), latent.data_ptr(), decoded_chunk.data_ptr(),
                                                   frames, 2 * bb_height, 2 * bb_width, true));
+                    const int64_t emit_count = std::min<int64_t>(pixels, final_count - decoded);
+                    Tensor emit_sr;
+                    if (emit_count > 0 && !args.nanovsr.empty()) {
+                        auto slice = decoded_chunk.narrow(0, 0, emit_count);
+                        // Send FP16 across PCIe when NanoVSR lives on another GPU: halves transfer
+                        // bytes and matches NanoVSR's internal FP16 input precision.
+                        emit_sr = (sr_dev != ref_home) ? slice.to(at::kHalf) : slice;
+                    }
                     cuda_check(cudaStreamSynchronize(nullptr));
                     lvae_s += seconds(t0);
                     ++lvae_calls;
+
+                    if (emit_count > 0 && !args.nanovsr.empty()) {
+                        if (!q_ref_sr.push({decoded, emit_count, std::move(emit_sr)})) break;
+                    }
 
                     if (index < total_chunks) {
                         t0 = Clock::now();
@@ -939,16 +976,8 @@ PipelineResult run_pipeline(int pipeline_gpus, const Options& args, const vidu::
                         ++fb_calls;
                     }
 
-                    const int64_t emit_count = std::min<int64_t>(pixels, final_count - decoded);
-                    if (emit_count > 0) {
-                        if (!args.nanovsr.empty()) {
-                            // Hand the decoded chunk over while it is still on the GPU; the
-                            // NanoVSR thread copies device-to-device (or reuses the tensor on the
-                            // same device in 2-GPU mode) instead of bouncing through host RAM.
-                            if (!q_ref_sr.push({decoded, emit_count, decoded_chunk.narrow(0, 0, emit_count)})) break;
-                        } else {
-                            frames_cpu.narrow(0, decoded, emit_count).copy_(decoded_chunk.narrow(0, 0, emit_count));
-                        }
+                    if (emit_count > 0 && args.nanovsr.empty()) {
+                        frames_cpu.narrow(0, decoded, emit_count).copy_(decoded_chunk.narrow(0, 0, emit_count));
                     }
                     start += frames;
                     decoded += pixels;
@@ -1173,7 +1202,7 @@ int main(int argc, char** argv) {
             std::cout << "vidu_generate --model-root DIR --image IMAGE --audio AUDIO --prompt TEXT [--prompt-file FILE instead] "
                          "--avatar-size WIDTH HEIGHT --duration SECONDS --output FILE.mp4 "
                          "[--exact-duration] [--benchmark] [--inference-only] [--pipeline|--no-pipeline] [--weight-cache DIR|--no-weight-cache] "
-                         "[--cache-backbone-bf16|--cache-backbone-mxfp8|--cache-backbone-nvfp4] [--cache-text-bf16] "
+                         "[--cache-backbone-bf16|--cache-backbone-mxfp8|--cache-backbone-nvfp4|--cache-backbone-int8] [--cache-text-bf16] "
                          "[--cache-refiner-bf16|--cache-refiner-mxfp8|--cache-refiner-nvfp4] "
                          "[--nanovsr WEIGHTS.safetensors --upscale 2|4]\n"
                          "vidu_generate --live-worker --model-root DIR --image IMAGE --avatar-size WIDTH HEIGHT "

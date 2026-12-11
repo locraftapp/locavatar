@@ -1,9 +1,11 @@
 #include "models/vidu_avatar.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <stdexcept>
+#include <type_traits>
 
 namespace vidu::kernels {
 using h3::Backend;
@@ -202,8 +204,9 @@ __global__ void rope_phases(float* cosine, float* sine, int tokens, int height, 
     sine[index] = sinf(angle);
 }
 
+template<typename OutT>
 __global__ void project_heads(const BF16* input, const BF16* qnorm, const BF16* knorm, const float* cosine,
-                              const float* sine, BF16* q, BF16* k, BF16* v, int tokens, int heads, int total,
+                              const float* sine, OutT* q, OutT* k, OutT* v, int tokens, int heads, int total,
                               int offset, bool video) {
     const int64_t index = int64_t(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
     if (index >= int64_t(tokens) * heads) return;
@@ -233,9 +236,15 @@ __global__ void project_heads(const BF16* input, const BF16* qnorm, const BF16* 
             qvalue = qvalue * cos + qpartner * sin;
             kvalue = kvalue * cos + kpartner * sin;
         }
-        q[base + channel] = __float2bfloat16_rn(qvalue);
-        k[base + channel] = __float2bfloat16_rn(kvalue);
-        v[base + channel] = source[channel + 256];
+        if constexpr (std::is_same_v<OutT, __half>) {
+            q[base + channel] = __float2half_rn(qvalue);
+            k[base + channel] = __float2half_rn(kvalue);
+            v[base + channel] = __float2half_rn(__bfloat162float(source[channel + 256]));
+        } else {
+            q[base + channel] = __float2bfloat16_rn(qvalue);
+            k[base + channel] = __float2bfloat16_rn(kvalue);
+            v[base + channel] = source[channel + 256];
+        }
     }
 }
 }
@@ -314,10 +323,17 @@ void refiner_qkv(const Tensor& packed, const Tensor& qnorm, const Tensor& knorm,
                  int offset, const std::pair<Tensor, Tensor>& rope) {
     const int tokens = packed.size(0), heads = q.size(0);
     const auto& [cosine, sine] = rope;
-    project_heads<<<(tokens * heads + 7) / 8, threads>>>(static_cast<const BF16*>(packed.data()),
-        static_cast<const BF16*>(qnorm.data()), static_cast<const BF16*>(knorm.data()),
-        static_cast<const float*>(cosine.data()), static_cast<const float*>(sine.data()), static_cast<BF16*>(q.data()),
-        static_cast<BF16*>(k.data()), static_cast<BF16*>(v.data()), tokens, heads, q.size(1), offset, cosine.size(1) == 64);
+    if (q.dtype() == DataType::FP16) {
+        project_heads<__half><<<(tokens * heads + 7) / 8, threads>>>(static_cast<const BF16*>(packed.data()),
+            static_cast<const BF16*>(qnorm.data()), static_cast<const BF16*>(knorm.data()),
+            static_cast<const float*>(cosine.data()), static_cast<const float*>(sine.data()), static_cast<__half*>(q.data()),
+            static_cast<__half*>(k.data()), static_cast<__half*>(v.data()), tokens, heads, q.size(1), offset, cosine.size(1) == 64);
+    } else {
+        project_heads<BF16><<<(tokens * heads + 7) / 8, threads>>>(static_cast<const BF16*>(packed.data()),
+            static_cast<const BF16*>(qnorm.data()), static_cast<const BF16*>(knorm.data()),
+            static_cast<const float*>(cosine.data()), static_cast<const float*>(sine.data()), static_cast<BF16*>(q.data()),
+            static_cast<BF16*>(k.data()), static_cast<BF16*>(v.data()), tokens, heads, q.size(1), offset, cosine.size(1) == 64);
+    }
     check_launch();
 }
 

@@ -258,7 +258,7 @@ struct RefinerBranch {
     Tensor forward_mlp(const Tensor& residual, const Tensor& attention, int prefix,
                        Tensor* deferred_proj = nullptr, Tensor* deferred_res = nullptr) const {
         constexpr int64_t tile_rows = 4096;
-        if (residual.size(0) <= tile_rows && fc1.is_mxfp8()) {
+        if (residual.size(0) <= tile_rows && (fc1.is_mxfp8() || fc1.is_w8())) {
             auto [updated, expanded] = fc1.forward_rms_residual(
                 project.forward(attention), residual, modulation[1], modulation[2], prefix);
             auto fc2_out = fc2.forward_swiglu(expanded);
@@ -271,7 +271,7 @@ struct RefinerBranch {
         }
         auto updated = kernels::rms(project.forward(attention), modulation[1], prefix, residual);
         const auto apply_mlp = [&](const Tensor& rows, int start) {
-            const auto expanded = (start == 0 && fc1.is_mxfp8())
+            const auto expanded = (start == 0 && (fc1.is_mxfp8() || fc1.is_w8()))
                 ? fc1.forward_rms(rows, modulation[2], prefix)
                 : fc1.forward(kernels::rms(rows, modulation[2], prefix, {}, start));
             return kernels::rms(fc2.forward_swiglu(expanded), modulation[3], prefix, rows, start);
@@ -312,13 +312,13 @@ struct RefinerBlock {
         const int tokens = v_def_res.data() ? v_def_res.size(0) : visual.size(0);
         {
             Tensor input;
-            if (v_def_proj.data() && prev_v_mod3 && video.qkv.is_mxfp8()) {
+            if (v_def_proj.data() && prev_v_mod3 && (video.qkv.is_mxfp8() || video.qkv.is_w8())) {
                 std::tie(visual, input) = video.qkv.forward_rms_residual(
                     v_def_proj, v_def_res, *prev_v_mod3, video.modulation[0], prefix);
                 v_def_proj = {};
                 v_def_res = {};
             } else {
-                input = video.qkv.is_mxfp8()
+                input = (video.qkv.is_mxfp8() || video.qkv.is_w8())
                     ? video.qkv.forward_rms(visual, video.modulation[0], prefix)
                     : video.qkv.forward(kernels::rms(visual, video.modulation[0], prefix));
             }
@@ -326,37 +326,41 @@ struct RefinerBlock {
         }
         {
             Tensor input;
-            if (a_def_proj.data() && prev_a_mod3 && audio.qkv.is_mxfp8()) {
+            if (a_def_proj.data() && prev_a_mod3 && (audio.qkv.is_mxfp8() || audio.qkv.is_w8())) {
                 std::tie(sound, input) = audio.qkv.forward_rms_residual(
                     a_def_proj, a_def_res, *prev_a_mod3, audio.modulation[0], 0);
                 a_def_proj = {};
                 a_def_res = {};
             } else {
-                input = audio.qkv.is_mxfp8()
+                input = (audio.qkv.is_mxfp8() || audio.qkv.is_w8())
                     ? audio.qkv.forward_rms(sound, audio.modulation[0], 0)
                     : audio.qkv.forward(kernels::rms(sound, audio.modulation[0]));
             }
             kernels::refiner_qkv(input, audio.qnorm, audio.knorm, query, key, value, tokens, audio_rope);
         }
         Tensor attention;
-        if (refiner_sage_mode() >= 1) {
+        const bool sm75 = current_device_major_ref() < 8;
+        static const bool disable_sm75_sage = std::getenv("LOCAVATAR_SM75_NO_SAGE") != nullptr;
+        if (sm75 && !disable_sm75_sage && query.size(1) >= 128 && key.size(1) >= 128 && query.size(2) == 128) {
+            attention = h3::cuda::sage_attention_sm75_d128(query, key, value);
+        } else if (refiner_sage_mode() >= 1) {
             attention = h3::cuda::sage_attention_rect_bf16_output(query, key, value);
         } else {
 #ifdef LOCRAFT_VIDU_USE_ATEN
-            attention = current_device_major_ref() < 8
+            attention = sm75
                 ? backbone_aten::attend(query, {&key}, {&value})
                 : backbone_aten::cudnn_attend(query, key, value);
 #else
             attention = h3::cuda::flash_attention_rect_bf16_output(query, key, value);
 #endif
         }
-        if (defer_next && video.fc1.is_mxfp8() && tokens <= 4096) {
+        if (defer_next && (video.fc1.is_mxfp8() || video.fc1.is_w8()) && tokens <= 4096) {
             video.forward_mlp(visual, attention.slice_first_dim(0, tokens), prefix, &v_def_proj, &v_def_res);
         } else {
             visual = video.forward_mlp(visual, attention.slice_first_dim(0, tokens), prefix);
         }
         if (update_audio) {
-            if (defer_next && audio.fc1.is_mxfp8() && sound.size(0) <= 4096) {
+            if (defer_next && (audio.fc1.is_mxfp8() || audio.fc1.is_w8()) && sound.size(0) <= 4096) {
                 audio.forward_mlp(sound, attention.slice_first_dim(tokens, sound.size(0)), 0, &a_def_proj, &a_def_res);
             } else {
                 sound = audio.forward_mlp(sound, attention.slice_first_dim(tokens, sound.size(0)), 0);
@@ -434,6 +438,9 @@ struct AvatarRefiner::Impl {
         if (devices.size() > 1 && devices.back() != home_device) {
             tail_event_device = devices.back();
             check_cuda_ref(cudaSetDevice(tail_event_device));
+            output.matrix = output.matrix.to_device(tail_event_device);
+            output.bias = output.bias.to_device(tail_event_device);
+            final_scale = final_scale.to_device(tail_event_device);
             check_cuda_ref(cudaEventCreateWithFlags(&tail_event, cudaEventDisableTiming));
         }
         check_cuda_ref(cudaSetDevice(home_device));
@@ -463,6 +470,7 @@ const char* refiner_cache_mode_name(ProjectionCache cache) {
         case ProjectionCache::bf16: return "bf16";
         case ProjectionCache::mxfp8: return "mxfp8";
         case ProjectionCache::nvfp4: return "nvfp4";
+        case ProjectionCache::int8: return "int8";
     }
     return "packed";
 }
@@ -555,9 +563,11 @@ Tensor AvatarRefiner::velocity(const Tensor& state, const Tensor& audio,
             check_cuda_ref(cudaSetDevice(dev));
             if (visual.device() != dev) visual = visual.to_device(dev);
             if (sound.device() != dev) sound = sound.to_device(dev);
-            query = Tensor(dimensions, DataType::BF16, Backend::CUDA);
-            key = Tensor(dimensions, DataType::BF16, Backend::CUDA);
-            value = Tensor(dimensions, DataType::BF16, Backend::CUDA);
+            const auto qkv_dtype = (refiner_sage_mode() < 1 && current_device_major_ref() < 8)
+                ? DataType::FP16 : DataType::BF16;
+            query = Tensor(dimensions, qkv_dtype, Backend::CUDA);
+            key = Tensor(dimensions, qkv_dtype, Backend::CUDA);
+            value = Tensor(dimensions, qkv_dtype, Backend::CUDA);
             video_rope = kernels::refiner_rope(visual_tokens, height, width, 1.f);
             audio_rope = kernels::refiner_rope(sound_tokens, 0, 0, impl_->inverse_interpolation);
             active_dev = dev;
@@ -572,16 +582,20 @@ Tensor AvatarRefiner::velocity(const Tensor& state, const Tensor& audio,
     }
     query = {}; key = {}; value = {};
     video_rope = {}; audio_rope = {};
-    if (on_tail_launched && active_dev != home && impl_->tail_event && active_dev == impl_->tail_event_device) {
-        check_cuda_ref(cudaSetDevice(active_dev));
+    const int tail_dev = impl_->devices.back();
+    check_cuda_ref(cudaSetDevice(tail_dev));
+    if (visual.device() != tail_dev) visual = visual.to_device(tail_dev);
+    auto velocity_out = kernels::latent(
+        impl_->output.forward(kernels::rms(visual, impl_->final_scale, height * width)), state.shape());
+    if (on_tail_launched && tail_dev != home && impl_->tail_event && tail_dev == impl_->tail_event_device) {
         check_cuda_ref(cudaEventRecord(impl_->tail_event, nullptr));
         check_cuda_ref(cudaSetDevice(home));
         on_tail_launched([ev = impl_->tail_event] { return cudaEventQuery(ev) == cudaErrorNotReady; });
     }
     ref_prof().lap(impl_->devices, "blocks");
     check_cuda_ref(cudaSetDevice(home));
-    if (visual.device() != home) visual = visual.to_device(home);
-    return kernels::latent(impl_->output.forward(kernels::rms(visual, impl_->final_scale, height * width)), state.shape());
+    if (velocity_out.device() != home) velocity_out = velocity_out.to_device(home);
+    return velocity_out;
 }
 
 void AvatarRefiner::reset() {

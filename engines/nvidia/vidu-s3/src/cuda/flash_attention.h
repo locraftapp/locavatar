@@ -16,4 +16,7 @@ Tensor flash_attention_rect_bf16_output(const Tensor& q, const Tensor& k, const 
 // BF16 head-major tensors; quantization is internal and therefore opt-in.
 Tensor sage_attention_heads_bf16(const Tensor& q, const Tensor& k, const Tensor& v);
 Tensor sage_attention_rect_bf16_output(const Tensor& q, const Tensor& k, const Tensor& v);
+// Turing (SM75) pure-INT8 FlashAttention (s8x8 QK^T + u8x8 PV) for D=128.
+// Accepts FP16 or BF16 [heads, seq, 128] inputs and returns BF16 [sq, heads*128].
+Tensor sage_attention_sm75_d128(const Tensor& q, const Tensor& k, const Tensor& v);
 }

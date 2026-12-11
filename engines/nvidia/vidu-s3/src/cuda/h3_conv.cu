@@ -599,14 +599,47 @@ std::unique_ptr<FusedConvPlan> build_fused_conv_plan(
 }
 } // namespace
 
+namespace {
+// Fused-conv plans are bound to the cuDNN handle they were finalized with, and building one can
+// JIT-compile a runtime-fusion engine (seconds of NVRTC per shape). Keep them, with a dedicated
+// handle, per device for the life of the process rather than in thread_local storage: the
+// pipeline starts fresh worker threads for every pass, which used to rebuild (and recompile)
+// every NanoVSR plan inside the timed warm pass.
+struct FusedConvState {
+    std::mutex mu;
+    cudnnHandle_t handle = nullptr;
+    cudaStream_t last_stream = reinterpret_cast<cudaStream_t>(1);
+    std::map<std::tuple<int,int,int,int,int,int,int,int,uint32_t>, std::unique_ptr<FusedConvPlan>> cache;
+    std::map<std::tuple<const void*,const void*,const void*,const void*,void*,void*>, std::unique_ptr<BackendDesc>> vpack_cache;
+    Tensor ws;
+};
+
+FusedConvState& fused_conv_state(int device) {
+    static std::mutex mu;
+    static std::array<FusedConvState*, 16> states{};
+    std::lock_guard<std::mutex> lock(mu);
+    auto*& state = states[device];
+    if (!state) {
+        auto created = std::make_unique<FusedConvState>();
+        check(cudnnCreate(&created->handle));
+        state = created.release();
+    }
+    return *state;
+}
+}
+
 bool cudnn_conv2d_bias_lrelu_fp16_nhwc(const void* x, const void* w, const void* b, void* y,
                                        int n, int ci, int co, int h, int wi, int kh, int kw,
                                        int pad, float slope, void* stream_ptr) {
-    cudnnHandle_t handle_h = current_cudnn_ctx().handle;
-    static thread_local cudaStream_t last_stream = reinterpret_cast<cudaStream_t>(1);
-    static thread_local std::map<std::tuple<int,int,int,int,int,int,int,int,uint32_t>, std::unique_ptr<FusedConvPlan>> cache;
-    static thread_local std::map<std::tuple<const void*,const void*,const void*,const void*,void*,void*>, std::unique_ptr<BackendDesc>> vpack_cache;
-    static thread_local Tensor ws;
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 16) return false;
+    auto& state = fused_conv_state(device);
+    std::lock_guard<std::mutex> guard(state.mu);
+    cudnnHandle_t handle_h = state.handle;
+    auto& last_stream = state.last_stream;
+    auto& cache = state.cache;
+    auto& vpack_cache = state.vpack_cache;
+    auto& ws = state.ws;
     uint32_t slope_bits = 0;
     std::memcpy(&slope_bits, &slope, sizeof(slope_bits));
     const auto key = std::make_tuple(n, ci, co, h, wi, kh, kw, pad, slope_bits);

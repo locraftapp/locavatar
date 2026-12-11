@@ -1,6 +1,7 @@
 #include "models/vidu_avatar.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <stdexcept>
 
@@ -161,10 +162,29 @@ __global__ void apply_rope(const BF16* input, const float2* phases, const unsign
     output[index] = value;
 }
 
+template <typename OutT>
+__device__ __forceinline__ OutT to_qkv_out(BF16 v) {
+    if constexpr (std::is_same_v<OutT, __half>) return __float2half_rn(__bfloat162float(v));
+    else return v;
+}
+
+__global__ void copy_bf16_to_fp16_heads_kernel(const BF16* __restrict__ src, __half* __restrict__ dst,
+                                               int heads, int src_tokens, int dst_tokens, int dst_offset) {
+    const int64_t row_elems = int64_t(src_tokens) * head_dim;
+    const int64_t total = int64_t(heads) * row_elems;
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int head = int(idx / row_elems);
+    const int64_t rem = idx % row_elems;
+    const int64_t dst_idx = (int64_t(head) * dst_tokens + dst_offset) * head_dim + rem;
+    dst[dst_idx] = __float2half_rn(__bfloat162float(src[idx]));
+}
+
+template <typename OutT>
 __global__ void unpack_rotate_into_kernel(const BF16* __restrict__ input, const BF16* __restrict__ qnorm,
                                           const BF16* __restrict__ knorm, const float2* __restrict__ phases,
                                           const unsigned char* __restrict__ ids, const BF16* __restrict__ identity,
-                                          BF16* __restrict__ out_q, BF16* __restrict__ dst_k, BF16* __restrict__ dst_v,
+                                          OutT* __restrict__ out_q, OutT* __restrict__ dst_k, OutT* __restrict__ dst_v,
                                           BF16* __restrict__ saved_k, BF16* __restrict__ saved_v,
                                           int tokens, int heads, int total_k, int offset) {
     // 1 warp per (token, head); 8 warps per block
@@ -201,7 +221,7 @@ __global__ void unpack_rotate_into_kernel(const BF16* __restrict__ input, const 
         sk[warp_in_block][c] = __bfloat162float(kn);
         if (saved_k) saved_k[q_base + c] = kn;
         const BF16 vv = source[c + 2 * head_dim];
-        dst_v[kv_base + c] = vv;
+        dst_v[kv_base + c] = to_qkv_out<OutT>(vv);
         if (saved_v) saved_v[q_base + c] = vv;
     }
     __syncwarp();
@@ -223,8 +243,8 @@ __global__ void unpack_rotate_into_kernel(const BF16* __restrict__ input, const 
             qv = bf16_add(qv, idv);
             kv = bf16_add(kv, idv);
         }
-        out_q[q_base + c] = qv;
-        dst_k[kv_base + c] = kv;
+        out_q[q_base + c] = to_qkv_out<OutT>(qv);
+        dst_k[kv_base + c] = to_qkv_out<OutT>(kv);
     }
 }
 
@@ -256,12 +276,24 @@ QKV unpack_qkv(const Tensor& input, const Tensor& qnorm, const Tensor& knorm) {
     return output;
 }
 
+void copy_bf16_to_fp16_heads(const Tensor& src, Tensor& dst, int dst_offset_tokens) {
+    const int heads = static_cast<int>(src.size(0));
+    const int src_tokens = static_cast<int>(src.size(1));
+    const int dst_tokens = static_cast<int>(dst.size(1));
+    const int64_t total = int64_t(heads) * src_tokens * head_dim;
+    copy_bf16_to_fp16_heads_kernel<<<blocks_for(total), threads>>>(
+        static_cast<const BF16*>(src.data()), static_cast<__half*>(dst.data()),
+        heads, src_tokens, dst_tokens, dst_offset_tokens);
+    check(cudaGetLastError());
+}
+
 Tensor unpack_rotate_qkv_into(const Tensor& packed, const Tensor& qnorm, const Tensor& knorm,
                               const Rope& rope, const Tensor& identity,
                               Tensor& dst_key, Tensor& dst_value, int offset, KV* saved_unrotated) {
     const int tokens = packed.size(0), heads = packed.size(1) / (3 * head_dim);
     const std::vector<int64_t> shape{heads, tokens, head_dim};
-    Tensor query(shape, DataType::BF16, Backend::CUDA);
+    const bool fp16_out = (dst_key.dtype() == DataType::FP16);
+    Tensor query(shape, fp16_out ? DataType::FP16 : DataType::BF16, Backend::CUDA);
     BF16* saved_k = nullptr;
     BF16* saved_v = nullptr;
     if (saved_unrotated) {
@@ -270,12 +302,21 @@ Tensor unpack_rotate_qkv_into(const Tensor& packed, const Tensor& qnorm, const T
         saved_k = static_cast<BF16*>(saved_unrotated->key.data());
         saved_v = static_cast<BF16*>(saved_unrotated->value.data());
     }
-    unpack_rotate_into_kernel<<<blocks_for(int64_t(tokens) * heads * 32), threads>>>(
-        static_cast<const BF16*>(packed.data()), static_cast<const BF16*>(qnorm.data()),
-        static_cast<const BF16*>(knorm.data()), static_cast<const float2*>(rope.phases.data()),
-        static_cast<const unsigned char*>(rope.identity_ids.data()), static_cast<const BF16*>(identity.data()),
-        static_cast<BF16*>(query.data()), static_cast<BF16*>(dst_key.data()), static_cast<BF16*>(dst_value.data()),
-        saved_k, saved_v, tokens, heads, dst_key.size(1), offset);
+    if (fp16_out) {
+        unpack_rotate_into_kernel<__half><<<blocks_for(int64_t(tokens) * heads * 32), threads>>>(
+            static_cast<const BF16*>(packed.data()), static_cast<const BF16*>(qnorm.data()),
+            static_cast<const BF16*>(knorm.data()), static_cast<const float2*>(rope.phases.data()),
+            static_cast<const unsigned char*>(rope.identity_ids.data()), static_cast<const BF16*>(identity.data()),
+            static_cast<__half*>(query.data()), static_cast<__half*>(dst_key.data()), static_cast<__half*>(dst_value.data()),
+            saved_k, saved_v, tokens, heads, dst_key.size(1), offset);
+    } else {
+        unpack_rotate_into_kernel<BF16><<<blocks_for(int64_t(tokens) * heads * 32), threads>>>(
+            static_cast<const BF16*>(packed.data()), static_cast<const BF16*>(qnorm.data()),
+            static_cast<const BF16*>(knorm.data()), static_cast<const float2*>(rope.phases.data()),
+            static_cast<const unsigned char*>(rope.identity_ids.data()), static_cast<const BF16*>(identity.data()),
+            static_cast<BF16*>(query.data()), static_cast<BF16*>(dst_key.data()), static_cast<BF16*>(dst_value.data()),
+            saved_k, saved_v, tokens, heads, dst_key.size(1), offset);
+    }
     check(cudaGetLastError());
     return query;
 }
