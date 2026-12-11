@@ -12,7 +12,13 @@ H3AudioVAE::H3AudioVAE(const std::string& path) {
        weights_.tensor_shape("decoder.conv_post.weight")!=std::vector<int64_t>{1,8,7})
         throw std::runtime_error("Expected MiniMax H3 FP32 Audio VAE");
 }
-Tensor H3AudioVAE::get(const std::string& name){return weights_.get_tensor_as_float(name).to_cuda();}
+Tensor H3AudioVAE::get(const std::string& name){
+    auto it = cuda_cache_.find(name);
+    if (it != cuda_cache_.end()) return it->second;
+    Tensor t = weights_.get_tensor_as_float(name).to_cuda();
+    cuda_cache_.emplace(name, t);
+    return t;
+}
 Tensor H3AudioVAE::conv(const Tensor& x,const std::string& name,int stride,int padding,int dilation,bool transpose) {
     Tensor bias;if(weights_.has_tensor(name+".bias"))bias=get(name+".bias");
     return cuda::conv1d(x,get(name+".weight"),bias,stride,padding,dilation,transpose);

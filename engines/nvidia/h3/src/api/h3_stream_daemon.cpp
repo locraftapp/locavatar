@@ -154,6 +154,46 @@ static Tensor concat_positions_cpu(const std::vector<Tensor>& parts) {
     return out;
 }
 
+static void write_tensor_bin(std::ofstream& f, const Tensor& t) {
+    if (!t.data()) {
+        int32_t nd = 0;
+        f.write(reinterpret_cast<const char*>(&nd), sizeof(nd));
+        return;
+    }
+    Tensor cpu = (t.backend() == Backend::CPU) ? t : t.to_cpu();
+    const int32_t nd = static_cast<int32_t>(cpu.ndim());
+    f.write(reinterpret_cast<const char*>(&nd), sizeof(nd));
+    for (int i = 0; i < nd; ++i) {
+        const int64_t d = cpu.size(i);
+        f.write(reinterpret_cast<const char*>(&d), sizeof(d));
+    }
+    const uint64_t bytes = cpu.size_bytes();
+    f.write(reinterpret_cast<const char*>(&bytes), sizeof(bytes));
+    f.write(static_cast<const char*>(cpu.data()), bytes);
+}
+
+static bool read_tensor_bin(std::ifstream& f, Tensor& out, Backend dst_backend) {
+    int32_t nd = 0;
+    if (!f.read(reinterpret_cast<char*>(&nd), sizeof(nd))) return false;
+    if (nd == 0) {
+        out = Tensor();
+        return true;
+    }
+    if (nd < 0 || nd > 8) return false;
+    std::vector<int64_t> shape(nd);
+    for (int i = 0; i < nd; ++i) {
+        if (!f.read(reinterpret_cast<char*>(&shape[i]), sizeof(int64_t))) return false;
+        if (shape[i] <= 0) return false;
+    }
+    uint64_t bytes = 0;
+    if (!f.read(reinterpret_cast<char*>(&bytes), sizeof(bytes))) return false;
+    Tensor cpu(shape, DataType::FP32, Backend::CPU);
+    if (cpu.size_bytes() != bytes) return false;
+    if (!f.read(static_cast<char*>(cpu.data()), bytes)) return false;
+    out = (dst_backend == Backend::CUDA) ? cpu.to_cuda() : std::move(cpu);
+    return true;
+}
+
 // Persistent resident engine across requests (P0 daemon + P1 17-frame streaming).
 struct PersistentEngine {
     std::string dit_path;
@@ -162,6 +202,13 @@ struct PersistentEngine {
     std::string math_mode;
     std::string attention_backend;
     std::unique_ptr<H3Transformer> dit;
+
+    // Persistent resident FAST8 Video VAE (~1.02 GiB FP16) and Audio VAE (~577 MiB)
+    // to eliminate per-turn disk/PCIe reload overhead and enable per-chunk streaming VAE decode.
+    std::string resident_video_vae_path;
+    std::unique_ptr<H3VideoVAE> resident_video_vae;
+    std::string resident_audio_vae_path;
+    std::unique_ptr<H3AudioVAE> resident_audio_vae;
 
     // Session-level portrait/prompt condition cache (avoids re-running Qwen3-VL-32B &
     // Condition VideoVAE on every live-avatar reply turn when portrait+prompt are unchanged).
@@ -185,6 +232,92 @@ struct PersistentEngine {
         cached_motion_refined = Tensor();
         cached_global_tags.clear();
         cached_motion_tags.clear();
+    }
+
+    bool try_load_condition_disk(const std::string& cache_dir, const std::string& key) {
+        if (cache_dir.empty() || key.empty()) return false;
+        const auto path = std::filesystem::path(cache_dir) / (key + ".h3cond");
+        if (!std::filesystem::is_regular_file(path)) return false;
+        std::ifstream f(path, std::ios::binary);
+        char magic[8] = {};
+        if (!f.read(magic, 8) || std::memcmp(magic, "H3CD0001", 8) != 0) return false;
+        int32_t rh = 0, rw = 0;
+        if (!f.read(reinterpret_cast<char*>(&rh), sizeof(rh)) ||
+            !f.read(reinterpret_cast<char*>(&rw), sizeof(rw))) return false;
+        Tensor r_img, r_aud, g_ref, m_ref;
+        if (!read_tensor_bin(f, r_img, Backend::CUDA) ||
+            !read_tensor_bin(f, r_aud, Backend::CUDA) ||
+            !read_tensor_bin(f, g_ref, Backend::CUDA) ||
+            !read_tensor_bin(f, m_ref, Backend::CUDA)) return false;
+        int32_t ng = 0, nm = 0;
+        if (!f.read(reinterpret_cast<char*>(&ng), sizeof(ng)) || ng <= 0 || ng > 16384) return false;
+        std::vector<int> gtags(ng);
+        if (!f.read(reinterpret_cast<char*>(gtags.data()), size_t(ng) * sizeof(int))) return false;
+        if (!f.read(reinterpret_cast<char*>(&nm), sizeof(nm)) || nm < 0 || nm > 16384) return false;
+        std::vector<int> mtags(nm);
+        if (nm > 0 && !f.read(reinterpret_cast<char*>(mtags.data()), size_t(nm) * sizeof(int))) return false;
+
+        cached_session_key = key;
+        cached_ref_img_h = rh;
+        cached_ref_img_w = rw;
+        cached_ref_img_latent = std::move(r_img);
+        cached_ref_aud_latent = std::move(r_aud);
+        cached_global_refined = std::move(g_ref);
+        cached_motion_refined = std::move(m_ref);
+        cached_global_tags = std::move(gtags);
+        cached_motion_tags = std::move(mtags);
+        return true;
+    }
+
+    void save_condition_disk(const std::string& cache_dir, const std::string& key) const {
+        if (cache_dir.empty() || key.empty() || !cached_global_refined.data()) return;
+        try {
+            std::filesystem::create_directories(cache_dir);
+            const auto final_path = std::filesystem::path(cache_dir) / (key + ".h3cond");
+            const auto tmp_path = std::filesystem::path(cache_dir) / (key + ".h3cond.tmp");
+            std::ofstream f(tmp_path, std::ios::binary);
+            if (!f) return;
+            f.write("H3CD0001", 8);
+            const int32_t rh = cached_ref_img_h, rw = cached_ref_img_w;
+            f.write(reinterpret_cast<const char*>(&rh), sizeof(rh));
+            f.write(reinterpret_cast<const char*>(&rw), sizeof(rw));
+            write_tensor_bin(f, cached_ref_img_latent);
+            write_tensor_bin(f, cached_ref_aud_latent);
+            write_tensor_bin(f, cached_global_refined);
+            write_tensor_bin(f, cached_motion_refined);
+            const int32_t ng = static_cast<int32_t>(cached_global_tags.size());
+            f.write(reinterpret_cast<const char*>(&ng), sizeof(ng));
+            if (ng > 0) f.write(reinterpret_cast<const char*>(cached_global_tags.data()), size_t(ng) * sizeof(int));
+            const int32_t nm = static_cast<int32_t>(cached_motion_tags.size());
+            f.write(reinterpret_cast<const char*>(&nm), sizeof(nm));
+            if (nm > 0) f.write(reinterpret_cast<const char*>(cached_motion_tags.data()), size_t(nm) * sizeof(int));
+            f.flush();
+            if (f) {
+                f.close();
+                std::filesystem::rename(tmp_path, final_path);
+            }
+        } catch (...) {
+            // Disk cache write failure is non-fatal
+        }
+    }
+
+    H3VideoVAE& get_resident_video_vae(const std::string& path, int tile_size) {
+        if (!resident_video_vae || resident_video_vae_path != path) {
+            resident_video_vae.reset();
+            resident_video_vae = std::make_unique<H3VideoVAE>(path);
+            resident_video_vae_path = path;
+        }
+        resident_video_vae->set_decode_tile_size(tile_size);
+        return *resident_video_vae;
+    }
+
+    H3AudioVAE& get_resident_audio_vae(const std::string& path) {
+        if (!resident_audio_vae || resident_audio_vae_path != path) {
+            resident_audio_vae.reset();
+            resident_audio_vae = std::make_unique<H3AudioVAE>(path);
+            resident_audio_vae_path = path;
+        }
+        return *resident_audio_vae;
     }
 
     void ensure_loaded(const nlohmann::json& req) {
@@ -231,6 +364,7 @@ struct PersistentEngine {
         const bool stream_chunks = req.value("stream_chunks", false);
         const bool skip_disk_rgb = req.value("skip_disk_rgb", false);
         const std::string session_key = req.value("session_cache_key", std::string(""));
+        const std::string condition_cache_dir = req.value("condition_cache_dir", std::string(""));
         std::ostream& log_out = stream_chunks ? std::cerr : std::cout;
 
         const int width = req.at("width"), height = req.at("height");
@@ -266,9 +400,17 @@ struct PersistentEngine {
         const auto specs = build_chunk_specs(total_lt, total_at, 5);
         const int num_chunks = static_cast<int>(specs.size());
 
-        // 1 & 2. Encode (or reuse cached) portrait/audio conditions & Qwen3-VL text embeddings
-        const bool cache_hit = !session_key.empty() && session_key == cached_session_key && cached_global_refined.data() != nullptr;
+        // 1 & 2. Encode (or reuse RAM / disk cached) portrait/audio conditions & Qwen3-VL text embeddings
         const auto cond_t0 = std::chrono::steady_clock::now();
+        bool cache_hit = !session_key.empty() && session_key == cached_session_key && cached_global_refined.data() != nullptr;
+        bool disk_cache_hit = false;
+        if (!cache_hit && !session_key.empty() && !condition_cache_dir.empty()) {
+            if (try_load_condition_disk(condition_cache_dir, session_key)) {
+                cache_hit = true;
+                disk_cache_hit = true;
+                log_out << "Loaded portrait/Qwen3-VL condition cache from disk: " << session_key << ".h3cond\n" << std::flush;
+            }
+        }
         Tensor ref_img_latent, ref_aud_latent;
         int ref_img_h = 0, ref_img_w = 0;
         if (cache_hit) {
@@ -308,7 +450,7 @@ struct PersistentEngine {
                         Tensor pcm({2, samples}, DataType::FP32, Backend::CPU);
                         std::ifstream f(entry.at("pcm").get<std::string>(), std::ios::binary);
                         f.read(static_cast<char*>(pcm.data()), pcm.size_bytes());
-                        H3AudioVAE aenc(models.at("audio_vae"));
+                        auto& aenc = get_resident_audio_vae(models.at("audio_vae"));
                         ref_aud_latent = aenc.encode(pcm).to_cuda();
                     }
                 }
@@ -320,7 +462,7 @@ struct PersistentEngine {
             Tensor pcm({2, samples}, DataType::FP32, Backend::CPU);
             std::ifstream f(req.at("source_audio_pcm").get<std::string>(), std::ios::binary);
             f.read(static_cast<char*>(pcm.data()), pcm.size_bytes());
-            H3AudioVAE aenc(models.at("audio_vae"));
+            auto& aenc = get_resident_audio_vae(models.at("audio_vae"));
             driving_audio_latent = aenc.encode(pcm);
         }
         const double cond_encode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - cond_t0).count();
@@ -382,6 +524,10 @@ struct PersistentEngine {
                 cached_motion_refined = motion_refined;
                 cached_global_tags = global_tags;
                 cached_motion_tags = motion_tags;
+                if (!condition_cache_dir.empty()) {
+                    save_condition_disk(condition_cache_dir, session_key);
+                    log_out << "Saved portrait/Qwen3-VL condition cache to disk: " << session_key << ".h3cond\n" << std::flush;
+                }
             }
         }
         const double text_encode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - text_t0).count();
@@ -478,11 +624,26 @@ struct PersistentEngine {
         Tensor all_video_latents({total_lt, lh, lw, 24}, DataType::FP32, Backend::CPU);
         Tensor all_audio_latents({2, total_at, 32}, DataType::FP32, Backend::CPU);
         std::vector<uint8_t> streamed_rgb;
-        if (use_dwd) streamed_rgb.reserve(size_t(total_frames) * height * width * 3);
+        if (!skip_disk_rgb) streamed_rgb.reserve(size_t(total_frames) * height * width * 3);
+
+        // Resident FAST8 Video VAE streaming state (bit-exact 7-latent window / 5-stride overlap blend).
+        const int vae_windows = !use_dwd ? std::max(1, (total_frames - 5) / 17) : 0;
+        const int vae_tile_size = req.value("video_vae_tile_size", 32);
+        H3VideoVAE* active_vae = nullptr;
+        if (!use_dwd) {
+            active_vae = &get_resident_video_vae(models.at("video_vae"), vae_tile_size);
+        }
+        int vae_win_idx = 0;
+        int vae_emitted = 0;
+        Tensor vae_overlap;
+        double vae_decode_s = 0.0;
+        const size_t latent_frame_elems = size_t(lh) * lw * 24;
 
         const auto ftimes_all = temporal_position_grid(total_lt, media_origin);
         nlohmann::json chunk_reports = nlohmann::json::array();
         double ttff_s = 0.0;
+        bool ttff_recorded = false;
+        const auto loop_t0 = std::chrono::steady_clock::now();
 
         auto rope_shift_for = [&](int chunk_idx, int current_idx) -> double {
             if (chunk_idx < sink_chunk_num || current_idx <= max_rope_offset) return 0.0;
@@ -620,7 +781,7 @@ struct PersistentEngine {
 
             // Copy chunk latents into full buffers
             auto cv_done = dev_v.to_cpu(), ca_done = dev_a.to_cpu();
-            std::memcpy(static_cast<float*>(all_video_latents.data()) + size_t(sp.frame_start) * lh * lw * 24,
+            std::memcpy(static_cast<float*>(all_video_latents.data()) + size_t(sp.frame_start) * latent_frame_elems,
                         cv_done.data(), cv_done.size_bytes());
             for (int ch = 0; ch < 2; ++ch) {
                 std::memcpy(static_cast<float*>(all_audio_latents.data()) + (size_t(ch) * total_at + sp.audio_start) * 32,
@@ -628,10 +789,10 @@ struct PersistentEngine {
                             size_t(cat) * 32 * sizeof(float));
             }
 
-            // Immediate per-chunk DWD pixel decode (true streaming output!)
+            // Immediate per-chunk pixel decode (DWD head OR resident streaming FAST8 VAE!)
             double decode_s = 0.0;
-            std::vector<uint8_t> chunk_rgb;
             if (use_dwd) {
+                std::vector<uint8_t> chunk_rgb;
                 const auto dec_t0 = std::chrono::steady_clock::now();
                 auto h_feat = dit->take_dwd_hidden(), t_feat = dit->take_dwd_time();
                 auto pixels = decode_h3_dwd(dit->dwd_adapter_path(), h_feat, t_feat, clt, lh, lw, sp.video_frames);
@@ -652,24 +813,82 @@ struct PersistentEngine {
                     }
                 }
                 decode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - dec_t0).count();
+                if (!ttff_recorded) {
+                    ttff_s = prefill_s + std::chrono::duration<double>(std::chrono::steady_clock::now() - loop_t0).count();
+                    ttff_recorded = true;
+                }
+                if (stream_chunks) {
+                    nlohmann::json ev = {
+                        {"event", "chunk"}, {"chunk", c}, {"frames", sp.video_frames},
+                        {"rgb_bytes", chunk_rgb.size()}, {"denoise_s", denoise_s},
+                        {"kv_commit_s", kv_commit_s}, {"decode_s", decode_s}
+                    };
+                    std::cout << ev.dump() << '\n';
+                    std::cout.write(reinterpret_cast<const char*>(chunk_rgb.data()), chunk_rgb.size());
+                    std::cout.flush();
+                }
+            } else {
+                // Streaming FAST8 VAE: emit each 7-latent window as soon as its latents are ready
+                // (first 17 pixel frames emit right after chunk 1 — bit-exact with full decode()).
+                const auto* all_lat = static_cast<const float*>(all_video_latents.data());
+                while (vae_win_idx < vae_windows &&
+                       (sp.frame_end >= vae_win_idx * 5 + 7 || c + 1 == num_chunks)) {
+                    const auto dec_t0 = std::chrono::steady_clock::now();
+                    Tensor win7({7, lh, lw, 24}, DataType::FP32, Backend::CPU);
+                    for (int j = 0; j < 7; ++j) {
+                        const int src_f = std::min(vae_win_idx * 5 + j, total_lt - 1);
+                        std::memcpy(static_cast<float*>(win7.data()) + size_t(j) * latent_frame_elems,
+                                    all_lat + size_t(src_f) * latent_frame_elems,
+                                    latent_frame_elems * sizeof(float));
+                    }
+                    const bool is_last_win = (vae_win_idx + 1 == vae_windows);
+                    auto pixels = active_vae->decode_streaming_window(
+                        win7, vae_overlap, is_last_win, total_frames - vae_emitted);
+                    const int emit_f = static_cast<int>(pixels.size(0));
+                    const auto* vals = static_cast<const float*>(pixels.data());
+                    std::vector<uint8_t> win_rgb;
+                    if (stream_chunks) {
+                        win_rgb.resize(pixels.numel());
+                        for (int64_t i = 0; i < pixels.numel(); ++i)
+                            win_rgb[i] = static_cast<uint8_t>(std::clamp(vals[i] * 255.0f + 0.5f, 0.0f, 255.0f));
+                    }
+                    if (!skip_disk_rgb) {
+                        const size_t base_off = streamed_rgb.size();
+                        streamed_rgb.resize(base_off + pixels.numel());
+                        if (!win_rgb.empty()) {
+                            std::memcpy(streamed_rgb.data() + base_off, win_rgb.data(), win_rgb.size());
+                        } else {
+                            for (int64_t i = 0; i < pixels.numel(); ++i)
+                                streamed_rgb[base_off + i] = static_cast<uint8_t>(std::clamp(vals[i] * 255.0f + 0.5f, 0.0f, 255.0f));
+                        }
+                    }
+                    const double win_dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - dec_t0).count();
+                    decode_s += win_dec_s;
+                    vae_decode_s += win_dec_s;
+                    if (!ttff_recorded) {
+                        ttff_s = prefill_s + std::chrono::duration<double>(std::chrono::steady_clock::now() - loop_t0).count();
+                        ttff_recorded = true;
+                    }
+                    if (stream_chunks) {
+                        nlohmann::json ev = {
+                            {"event", "chunk"}, {"chunk", vae_win_idx}, {"frames", emit_f},
+                            {"rgb_bytes", win_rgb.size()}, {"denoise_s", denoise_s},
+                            {"kv_commit_s", kv_commit_s}, {"decode_s", win_dec_s}
+                        };
+                        std::cout << ev.dump() << '\n';
+                        std::cout.write(reinterpret_cast<const char*>(win_rgb.data()), win_rgb.size());
+                        std::cout.flush();
+                    }
+                    vae_emitted += emit_f;
+                    ++vae_win_idx;
+                }
             }
             const double c_tot = std::chrono::duration<double>(std::chrono::steady_clock::now() - c_t0).count();
-            if (c == 0) ttff_s = prefill_s + c_tot;
             const double fps = sp.video_frames / std::max(c_tot, 1e-6);
             log_out << "chunk " << (c + 1) << "/" << num_chunks
                     << " (" << sp.video_frames << "f): denoise=" << denoise_s
                     << "s kv=" << kv_commit_s << "s dec=" << decode_s
                     << "s total=" << c_tot << "s (" << fps << " fps)\n" << std::flush;
-            if (stream_chunks && use_dwd) {
-                nlohmann::json ev = {
-                    {"event", "chunk"}, {"chunk", c}, {"frames", sp.video_frames},
-                    {"rgb_bytes", chunk_rgb.size()}, {"denoise_s", denoise_s},
-                    {"kv_commit_s", kv_commit_s}, {"decode_s", decode_s}, {"fps", fps}
-                };
-                std::cout << ev.dump() << '\n';
-                std::cout.write(reinterpret_cast<const char*>(chunk_rgb.data()), chunk_rgb.size());
-                std::cout.flush();
-            }
             chunk_reports.push_back({
                 {"chunk", c}, {"frames", sp.video_frames},
                 {"denoise_s", denoise_s}, {"kv_commit_s", kv_commit_s},
@@ -684,28 +903,6 @@ struct PersistentEngine {
                 cudaMemPoolTrimTo(pool, 0);
         }
 
-        // Write RGB video output (Fast-8L VAE fallback if not DWD)
-        double vae_decode_s = 0.0;
-        if (!use_dwd) {
-            const auto vt0 = std::chrono::steady_clock::now();
-            H3VideoVAE vae(models.at("video_vae"));
-            vae.set_decode_tile_size(req.value("video_vae_tile_size", 16));
-            auto pixels = vae.decode(all_video_latents, total_frames);
-            const auto* vals = static_cast<const float*>(pixels.data());
-            streamed_rgb.resize(size_t(total_frames) * height * width * 3);
-            for (size_t i = 0; i < streamed_rgb.size(); ++i)
-                streamed_rgb[i] = static_cast<uint8_t>(std::clamp(vals[i] * 255.0f + 0.5f, 0.0f, 255.0f));
-            vae_decode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - vt0).count();
-            if (stream_chunks) {
-                nlohmann::json ev = {
-                    {"event", "chunk"}, {"chunk", 0}, {"frames", total_frames},
-                    {"rgb_bytes", streamed_rgb.size()}, {"decode_s", vae_decode_s}
-                };
-                std::cout << ev.dump() << '\n';
-                std::cout.write(reinterpret_cast<const char*>(streamed_rgb.data()), streamed_rgb.size());
-                std::cout.flush();
-            }
-        }
         if (!skip_disk_rgb) {
             std::ofstream raw(out_dir + "/video.rgb", std::ios::binary);
             raw.write(reinterpret_cast<const char*>(streamed_rgb.data()), streamed_rgb.size());
@@ -715,7 +912,7 @@ struct PersistentEngine {
         double audio_decode_s = 0.0;
         if (!driving_audio && models.contains("audio_vae")) {
             const auto at0 = std::chrono::steady_clock::now();
-            H3AudioVAE avae(models.at("audio_vae"));
+            auto& avae = get_resident_audio_vae(models.at("audio_vae"));
             auto pcm = avae.decode(all_audio_latents);
             const int samples = int(std::lround(double(total_frames) / 24.0 * 32000.0));
             write_wav_file(out_dir + "/audio.wav", pcm, samples);
@@ -737,6 +934,8 @@ struct PersistentEngine {
             {"event", "done"},
             {"status", "streaming_complete"},
             {"session_cache_hit", cache_hit},
+            {"disk_cache_hit", disk_cache_hit},
+            {"streaming_vae", !use_dwd},
             {"width", width}, {"height", height}, {"frames", total_frames}, {"chunks", num_chunks},
             {"steps", steps}, {"math_mode", math_mode}, {"nvfp4_backend", cuda::nvfp4_execution_backend()},
             {"use_dwd", use_dwd}, {"driving_audio", driving_audio},

@@ -33,6 +33,12 @@ public:
     // Apply released model's 7-latent chunks, 5-latent stride, crop/blend.
     // Input and output reside on CPU. Frame count must be 17n+5.
     Tensor decode(const Tensor& latents, int num_frames);
+    // Streaming equivalent of decode(): decodes one 7-latent window [7,H,W,24],
+    // blends its leading 5 frames with `overlap`, updates `overlap` with its trailing
+    // 5 frames, and returns denormalized [emitted,16H,16W,3] in [0,1] (17 frames for
+    // intermediate windows, up to 22 frames when is_last=true). Bit-exact with decode().
+    Tensor decode_streaming_window(const Tensor& window_7, Tensor& overlap, bool is_last, int max_frames);
+    bool is_fast_decoder() const { return fast_decoder_; }
     // RGB CPU float [H,W,3] in [0,1] -> posterior mean [1,H/16,W/16,24].
     Tensor encode_image(const Tensor& rgb, bool sample_posterior = false);
     Tensor encode_image_chunk(const Tensor& normalized_nchw, bool moments = false);

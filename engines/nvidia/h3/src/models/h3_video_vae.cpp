@@ -522,6 +522,41 @@ Tensor H3VideoVAE::decode(const Tensor& latents, int num_frames) {
     return result;
 }
 
+Tensor H3VideoVAE::decode_streaming_window(const Tensor& window_7, Tensor& overlap, bool is_last, int max_frames) {
+    if (window_7.backend() != Backend::CPU || window_7.dtype() != DataType::FP32 || window_7.ndim() != 4 ||
+        window_7.size(0) != 7 || window_7.size(3) != 24 || max_frames < 1)
+        throw std::invalid_argument("decode_streaming_window expects CPU [7,H,W,24]");
+    const int h = static_cast<int>(window_7.size(1));
+    const int w = static_cast<int>(window_7.size(2));
+    const size_t pixel_frame = size_t(h * 16) * (w * 16) * 3;
+    auto decoded = decode_tiled_chunk(window_7);
+    auto* values = static_cast<float*>(decoded.data());
+    if (overlap.data()) {
+        const auto* prev = static_cast<const float*>(overlap.data());
+        for (int j = 0; j < 5; ++j) {
+            const float weight = float(j) / 5.0f;
+            for (size_t p = 0; p < pixel_frame; ++p)
+                values[(j + 3) * pixel_frame + p] =
+                    prev[j * pixel_frame + p] * (1.0f - weight) + values[(j + 3) * pixel_frame + p] * weight;
+        }
+    }
+    const int take = std::min(17, max_frames);
+    overlap = Tensor({5, h * 16, w * 16, 3}, DataType::FP32, Backend::CPU);
+    std::memcpy(overlap.data(), values + 23 * pixel_frame, overlap.size_bytes());
+    const int tail = (is_last && take < max_frames) ? std::min(5, max_frames - take) : 0;
+    const int emit_frames = take + tail;
+    Tensor out({emit_frames, h * 16, w * 16, 3}, DataType::FP32, Backend::CPU);
+    auto* dst = static_cast<float*>(out.data());
+    std::memcpy(dst, values + 3 * pixel_frame, size_t(take) * pixel_frame * sizeof(float));
+    if (tail > 0) {
+        std::memcpy(dst + size_t(take) * pixel_frame, overlap.data(), size_t(tail) * pixel_frame * sizeof(float));
+    }
+    constexpr float means[] = {.485f, .456f, .406f}, stds[] = {.229f, .224f, .225f};
+    for (int64_t i = 0; i < out.numel(); ++i)
+        dst[i] = std::clamp(dst[i] * stds[i % 3] + means[i % 3], 0.0f, 1.0f);
+    return out;
+}
+
 Tensor H3VideoVAE::decode_tiled_chunk(const Tensor& latents) {
     if (latents.backend() != Backend::CPU || latents.dtype() != DataType::FP32 || latents.ndim() != 4 || latents.size(3) != 24)
         throw std::invalid_argument("VAE tiled decode expects CPU [T,H,W,24]");
