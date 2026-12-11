@@ -12,6 +12,7 @@ const uiLangStorageKey = 'locavatar.uiLang.v1';
 type Language = 'zh' | 'en';
 type SizeOption = { key: string; short: number; scale: number };
 type VoiceOption = { key: string; name: string; group: string };
+type VideoEngineOption = { key: string; name: string };
 type SavedModel = DialogueConfig & { id: string; name: string };
 type Status = {
   phase: string; error: string | null; languages: Language[]; busy: boolean;
@@ -19,6 +20,7 @@ type Status = {
   sizes?: SizeOption[]; size?: string; fit?: string;
   avatar_width?: number; avatar_height?: number; output_width?: number; output_height?: number;
   voices?: VoiceOption[]; voice?: string | null;
+  video_engines?: VideoEngineOption[]; video_engine?: string;
 };
 type Event = {
   stage: string; turn?: number; transcript?: string; reply?: string; speculative?: boolean;
@@ -53,6 +55,9 @@ const copy = {
     } as Record<string, string>,
     sizeLabel: (s: SizeOption) => s.scale > 1 ? `短边 ${s.short} ×${s.scale} 超分` : `短边 ${s.short} 原生`,
     portraitTitle: '数字人形象',
+    videoEngineLabel: '视频模型',
+    switchingEngineNote: '正在切换视频模型并重新预生成…',
+    engineSwitchFailed: '切换视频模型失败',
     reselect: '重新选择',
     upload: '上传图片',
     defaultPortraitHint: '默认形象，建议竖向人像。',
@@ -125,8 +130,8 @@ const copy = {
     mSpeech: '用户语音时长',
     mDialogue: '文本回复耗时',
     mTts: '文本转语音耗时（MOSS）',
-    mVidu: 'Vidu 画面生成耗时',
-    mFirstWindow: 'Vidu 首窗耗时',
+    mVidu: '视频画面生成耗时',
+    mFirstWindow: '视频首窗耗时',
     mBuffered: '开播时已生成帧数',
     mHeld: '续播补帧',
     mQueued: '确认说完 → 音视频入队',
@@ -166,6 +171,9 @@ const copy = {
     } as Record<string, string>,
     sizeLabel: (s: SizeOption) => s.scale > 1 ? `Short ${s.short} ×${s.scale} SR` : `Short ${s.short} native`,
     portraitTitle: 'Avatar Portrait',
+    videoEngineLabel: 'Video Model',
+    switchingEngineNote: 'Switching video model, regenerating…',
+    engineSwitchFailed: 'Video model switch failed',
     reselect: 'Change',
     upload: 'Upload',
     defaultPortraitHint: 'Default portrait. Vertical works best.',
@@ -238,8 +246,8 @@ const copy = {
     mSpeech: 'User speech duration',
     mDialogue: 'LLM reply time',
     mTts: 'TTS time (MOSS)',
-    mVidu: 'Vidu render time',
-    mFirstWindow: 'Vidu first window',
+    mVidu: 'Video render time',
+    mFirstWindow: 'Video first window',
     mBuffered: 'Buffered frames at start',
     mHeld: 'Underrun held frames',
     mQueued: 'Endpoint → Media queued',
@@ -578,6 +586,30 @@ function AvatarLive() {
     }
   }
 
+  async function switchVideoEngine(engine: string) {
+    if (!engine || engine === status?.video_engine || applying) return;
+    setApplying(true);
+    setPortraitNote(null);
+    stop();
+    try {
+      const response = await fetch(`${endpoint}/engine`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ engine }),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      const result: { video_engine?: string; phase?: string } = await response.json();
+      setStatus(current => current ? {
+        ...current,
+        video_engine: result.video_engine ?? engine,
+        ...(result.phase !== undefined && { phase: result.phase }),
+      } : current);
+      setPortraitNote({ failed: false, text: t.switchingEngineNote });
+    } catch (failure) {
+      setPortraitNote({ failed: true, text: failure instanceof Error ? failure.message : t.engineSwitchFailed });
+    } finally {
+      setApplying(false);
+    }
+  }
+
   async function chooseVoice(voice: string) {
     setPortraitNote(null);
     stop();
@@ -888,6 +920,8 @@ function AvatarLive() {
   const replyLabel = stage === 'endpoint' || stage === 'reacting'
     ? t.replyGenerating : stage === 'listening' ? t.replyListening : stage === 'intro' ? t.replyIntro : t.replyIdle;
   const sizes = status?.sizes || [];
+  const videoEngines = status?.video_engines || [];
+  const activeVideoEngine = status?.video_engine || '';
   const pending = Boolean(file) || (size && size !== status?.size) || (status?.fit !== undefined && fit !== status.fit);
   const output = status?.output_width ? `${status.output_width} × ${status.output_height}` : '—';
   const voices = status?.voices || [];
@@ -933,6 +967,22 @@ function AvatarLive() {
             </div>
           </div>
           <div className="field-row" style={{ marginTop: 8 }}>
+            {videoEngines.length > 0 && <div className="field" style={{ gridColumn: '1 / -1' }}>
+              <span>{t.videoEngineLabel}</span>
+              <div className="segmented">
+                {videoEngines.map(option => (
+                  <button
+                    key={option.key}
+                    type="button"
+                    aria-pressed={activeVideoEngine === option.key}
+                    disabled={applying || connecting}
+                    onClick={() => void switchVideoEngine(option.key)}
+                  >
+                    {option.name}
+                  </button>
+                ))}
+              </div>
+            </div>}
             <label className="field">
               <span>{t.resolutionLabel}</span>
               <select value={size} disabled={applying || !sizes.length} onChange={event => setSize(event.target.value)}>

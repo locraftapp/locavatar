@@ -121,7 +121,7 @@ def main() -> None:
     ap.add_argument("--h3-schedule", default="piflow")
     ap.add_argument("--h3-sampler", default="euler")
     ap.add_argument("--h3-math-mode", default="auto")
-    ap.add_argument("--h3-attention", default="flash-bf16")
+    ap.add_argument("--h3-attention", default="sage-int8")
     # Accept and ignore vidu-s3 specific flags gracefully if forwarded
     ap.add_argument("--nanovsr", type=Path, default=None)
     ap.add_argument("--weight-cache", type=Path, default=None)
@@ -147,7 +147,10 @@ def main() -> None:
 
     # Prepare portrait visual condition & tokens once for this worker lifetime
     tok = configure_tokenizer(Tokenizer.from_file(str(bundle.tokenizer)))
-    base_prompt = f"<Picture 1> {args.prompt.strip()}" if "<Picture 1>" not in args.prompt else args.prompt.strip()
+    raw_prompt = args.prompt.strip()
+    if "no subtitles" not in raw_prompt.lower():
+        raw_prompt = f"{raw_prompt} Clean natural video with no text, no captions, and no subtitles."
+    base_prompt = f"<Picture 1> {raw_prompt}" if "<Picture 1>" not in raw_prompt else raw_prompt
 
     class RefArgs:
         pass
@@ -287,9 +290,8 @@ def main() -> None:
             pcm_file.write_bytes(planar32.tobytes())
 
             motion = (
-                "Locked tripod portrait, gentle natural breathing and subtle blinks, mouth closed and relaxed."
-                if quiet
-                else "Natural conversational head motion, expressive eyes, accurate lip-sync matching the driving speech."
+                "Locked tripod portrait facing the camera, gentle natural breathing and subtle blinks, "
+                "accurate lip-sync matching the driving audio, clean frame with no text or subtitles."
             )
             turn_req = dict(base_request)
             turn_req["frames"] = h3_frames
