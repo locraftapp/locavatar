@@ -216,19 +216,43 @@ struct RefinerBranch {
     std::array<Tensor, 4> modulation;
 
     RefinerBranch(h3::SafetensorsLoader& checkpoint, const std::string& prefix, const std::string& modality,
-                  const Tensor& embedding, int hidden, int ffn, ProjectionCache cache)
-        : qkv(checkpoint, prefix + ".self_attention." + modality + "_qkv", cache),
-          project(checkpoint, prefix + ".self_attention." + modality + "_proj", cache),
-          fc1(checkpoint, prefix + "." + modality + "_mlp.linear_fc1", cache),
-          fc2(checkpoint, prefix + "." + modality + "_mlp.linear_fc2", cache),
+                  const Tensor& embedding, int hidden, int ffn, ProjectionCache cache, bool cached = false)
+        : qkv(cached ? PackedProjection::from_cache(checkpoint, prefix + ".self_attention." + modality + "_qkv", false)
+                     : PackedProjection(checkpoint, prefix + ".self_attention." + modality + "_qkv", cache)),
+          project(cached ? PackedProjection::from_cache(checkpoint, prefix + ".self_attention." + modality + "_proj", false)
+                         : PackedProjection(checkpoint, prefix + ".self_attention." + modality + "_proj", cache)),
+          fc1(cached ? PackedProjection::from_cache(checkpoint, prefix + "." + modality + "_mlp.linear_fc1", false)
+                     : PackedProjection(checkpoint, prefix + "." + modality + "_mlp.linear_fc1", cache)),
+          fc2(cached ? PackedProjection::from_cache(checkpoint, prefix + "." + modality + "_mlp.linear_fc2", false)
+                     : PackedProjection(checkpoint, prefix + "." + modality + "_mlp.linear_fc2", cache)),
           qnorm(weight(checkpoint, prefix + ".self_attention." + (modality == "a" ? "a_" : "") + "q_layernorm.weight", {128})),
-          knorm(weight(checkpoint, prefix + ".self_attention." + (modality == "a" ? "a_" : "") + "k_layernorm.weight", {128})),
-          modulation(adaln(checkpoint, prefix + "." + modality + "_adamod.modulate_proj", embedding, hidden)) {
+          knorm(weight(checkpoint, prefix + ".self_attention." + (modality == "a" ? "a_" : "") + "k_layernorm.weight", {128})) {
+        if (cached) {
+            for (int k = 0; k < 4; ++k) {
+                modulation[k] = checkpoint.get_tensor_cuda(
+                    "__cache__." + prefix + "." + modality + ".mod." + std::to_string(k));
+            }
+        } else {
+            modulation = adaln(checkpoint, prefix + "." + modality + "_adamod.modulate_proj", embedding, hidden);
+        }
         if (qkv.is_int4() || project.is_int4() || fc1.is_int4() || fc2.is_int4() ||
             qkv.input_width() != hidden || qkv.output_width() != hidden * 3 || project.input_width() != hidden ||
             project.output_width() != hidden || fc1.input_width() != hidden || fc1.output_width() != ffn * 2 ||
             fc2.input_width() != ffn || fc2.output_width() != hidden)
             throw std::runtime_error("Invalid packed projection dimensions: " + prefix);
+    }
+
+    void export_cached(const std::string& prefix, const std::string& modality,
+                       std::vector<std::pair<std::string, Tensor>>& out) const {
+        qkv.export_cached(prefix + ".self_attention." + modality + "_qkv", out);
+        project.export_cached(prefix + ".self_attention." + modality + "_proj", out);
+        fc1.export_cached(prefix + "." + modality + "_mlp.linear_fc1", out);
+        fc2.export_cached(prefix + "." + modality + "_mlp.linear_fc2", out);
+        out.emplace_back(prefix + ".self_attention." + (modality == "a" ? "a_" : "") + "q_layernorm.weight", qnorm);
+        out.emplace_back(prefix + ".self_attention." + (modality == "a" ? "a_" : "") + "k_layernorm.weight", knorm);
+        for (int k = 0; k < 4; ++k) {
+            out.emplace_back("__cache__." + prefix + "." + modality + ".mod." + std::to_string(k), modulation[k]);
+        }
     }
 
     Tensor forward_mlp(const Tensor& residual, const Tensor& attention, int prefix,
@@ -269,9 +293,17 @@ struct RefinerBranch {
 struct RefinerBlock {
     RefinerBranch video, audio;
 
-    RefinerBlock(h3::SafetensorsLoader& checkpoint, int index, const Tensor& embedding, int hidden, int ffn, ProjectionCache cache)
-        : video(checkpoint, "vidu_blocks." + std::to_string(index), "x", embedding, hidden, ffn, cache),
-          audio(checkpoint, "vidu_blocks." + std::to_string(index), "a", embedding.slice_first_dim(0, 1), hidden, ffn, cache) {}
+    RefinerBlock(h3::SafetensorsLoader& checkpoint, int index, const Tensor& embedding, int hidden, int ffn,
+                 ProjectionCache cache, bool cached = false)
+        : video(checkpoint, "vidu_blocks." + std::to_string(index), "x", embedding, hidden, ffn, cache, cached),
+          audio(checkpoint, "vidu_blocks." + std::to_string(index), "a",
+                cached ? Tensor{} : embedding.slice_first_dim(0, 1), hidden, ffn, cache, cached) {}
+
+    void export_cached(int index, std::vector<std::pair<std::string, Tensor>>& out) const {
+        const std::string p = "vidu_blocks." + std::to_string(index);
+        video.export_cached(p, "x", out);
+        audio.export_cached(p, "a", out);
+    }
 
     void forward(Tensor& visual, Tensor& sound, Tensor& query, Tensor& key, Tensor& value,
                  int prefix, const std::pair<Tensor, Tensor>& video_rope, const std::pair<Tensor, Tensor>& audio_rope,
@@ -367,7 +399,7 @@ struct AvatarRefiner::Impl {
         }
     }
 
-    Impl(h3::SafetensorsLoader& checkpoint, const nlohmann::json& config, ProjectionCache cache)
+    Impl(h3::SafetensorsLoader& checkpoint, const nlohmann::json& config, ProjectionCache cache, bool cached = false)
         : devices(choose_refiner_devices()), home_device(init_home_device(devices)),
           channels(config.at("video_channels")), dac_channels(config.at("dac_channels")),
           heads(config.at("num_attention_heads")),
@@ -376,12 +408,19 @@ struct AvatarRefiner::Impl {
           output(checkpoint, "final_layer.linear", heads * 128, channels),
           upscaler(checkpoint, channels, config.at("upscaler_channels"), config.at("upscaler_blocks")) {
         check_cuda_ref(cudaSetDevice(home_device));
-        const auto embedding = timestep(checkpoint, heads * 128);
-        const Linear final_mod(checkpoint, "final_layer.adaln_modulation.1", heads * 128, heads * 128);
-        final_scale = kernels::modulation(final_mod.forward(embedding), false);
+        Tensor embedding;
+        if (cached) {
+            final_scale = checkpoint.get_tensor_cuda("__cache__.final_scale");
+        } else {
+            embedding = timestep(checkpoint, heads * 128);
+            const Linear final_mod(checkpoint, "final_layer.adaln_modulation.1", heads * 128, heads * 128);
+            final_scale = kernels::modulation(final_mod.forward(embedding), false);
+        }
         const auto depth = config.at("num_layers").get<int>();
         std::unordered_map<int, Tensor> embedding_dev;
-        for (int dev : devices) embedding_dev.emplace(dev, embedding.to_device(dev));
+        if (!cached) {
+            for (int dev : devices) embedding_dev.emplace(dev, embedding.to_device(dev));
+        }
         blocks.reserve(depth);
         block_device.resize(depth, home_device);
         const int num_devs = static_cast<int>(devices.size());
@@ -389,7 +428,8 @@ struct AvatarRefiner::Impl {
             const int dev = devices[(index * num_devs) / depth];
             block_device[index] = dev;
             check_cuda_ref(cudaSetDevice(dev));
-            blocks.emplace_back(checkpoint, index, embedding_dev.at(dev), heads * 128, config.at("ffn_hidden_size"), cache);
+            blocks.emplace_back(checkpoint, index, cached ? Tensor{} : embedding_dev.at(dev),
+                                heads * 128, config.at("ffn_hidden_size"), cache, cached);
         }
         if (devices.size() > 1 && devices.back() != home_device) {
             tail_event_device = devices.back();
@@ -398,7 +438,35 @@ struct AvatarRefiner::Impl {
         }
         check_cuda_ref(cudaSetDevice(home_device));
     }
+
+    void export_cached(std::vector<std::pair<std::string, Tensor>>& out) const {
+        out.emplace_back("patch_embed.0.weight", video.linear.matrix);
+        out.emplace_back("patch_embed.0.bias", video.linear.bias);
+        out.emplace_back("patch_embed.1.weight", video.scale);
+        out.emplace_back("a_embed.0.weight", audio.linear.matrix);
+        out.emplace_back("a_embed.0.bias", audio.linear.bias);
+        out.emplace_back("a_embed.1.weight", audio.scale);
+        out.emplace_back("final_layer.linear.weight", output.matrix);
+        out.emplace_back("final_layer.linear.bias", output.bias);
+        out.emplace_back("__cache__.final_scale", final_scale);
+        upscaler.export_cached(out);
+        for (size_t index = 0; index < blocks.size(); ++index) {
+            blocks[index].export_cached(static_cast<int>(index), out);
+        }
+    }
 };
+
+namespace {
+const char* refiner_cache_mode_name(ProjectionCache cache) {
+    switch (cache) {
+        case ProjectionCache::packed: return "packed";
+        case ProjectionCache::bf16: return "bf16";
+        case ProjectionCache::mxfp8: return "mxfp8";
+        case ProjectionCache::nvfp4: return "nvfp4";
+    }
+    return "packed";
+}
+}
 
 AvatarRefiner::AvatarRefiner(const std::filesystem::path& checkpoint_path, ProjectionCache cache) {
     auto config_path = checkpoint_path;
@@ -409,10 +477,49 @@ AvatarRefiner::AvatarRefiner(const std::filesystem::path& checkpoint_path, Proje
         config.at("video_channels") != 48 || config.at("dac_channels") != 64 || config.at("ffn_hidden_size") != 10880 ||
         !std::isfinite(config.at("rope_interpolate_factor").get<double>()) || config.at("rope_interpolate_factor") <= 0)
         throw std::runtime_error("Unsupported Vidu Avatar Mini Refiner configuration");
+
+    if (cache == ProjectionCache::nvfp4) {
+        const auto prebuilt = checkpoint_path.parent_path() / "vidu_s3_avatar_refiner_nvfp4.safetensors";
+        if (std::filesystem::is_regular_file(prebuilt)) {
+            h3::SafetensorsLoader cached_ckpt;
+            if (cached_ckpt.load(prebuilt.string())) {
+                cached_ckpt.enable_mmap_cuda();
+                impl_ = std::make_unique<Impl>(cached_ckpt, config, cache, true);
+                return;
+            }
+        }
+    }
+
+    int dev = 0, major = 8, minor = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess) {
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    }
+    const std::string tag = std::string("ref_") + refiner_cache_mode_name(cache) +
+                            "_sm" + std::to_string(major) + std::to_string(minor);
+    const auto cache_file = weight_cache_path(checkpoint_path, tag);
+    if (!cache_file.empty() && std::filesystem::is_regular_file(cache_file)) {
+        try {
+            h3::SafetensorsLoader cached_ckpt;
+            if (cached_ckpt.load(cache_file.string())) {
+                cached_ckpt.enable_mmap_cuda();
+                impl_ = std::make_unique<Impl>(cached_ckpt, config, cache, true);
+                return;
+            }
+        } catch (...) {
+            impl_.reset();
+        }
+    }
+
     h3::SafetensorsLoader checkpoint;
     if (!checkpoint.load(checkpoint_path.string())) throw std::runtime_error("Cannot load Vidu Refiner checkpoint");
     checkpoint.enable_mmap_cuda();
-    impl_ = std::make_unique<Impl>(checkpoint, config, cache);
+    impl_ = std::make_unique<Impl>(checkpoint, config, cache, false);
+    if (!cache_file.empty()) {
+        std::vector<std::pair<std::string, Tensor>> tensors;
+        impl_->export_cached(tensors);
+        save_weight_cache(cache_file, tensors);
+    }
 }
 
 AvatarRefiner::~AvatarRefiner() = default;

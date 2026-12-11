@@ -76,7 +76,15 @@ xychart-beta
 | --- | ---: | ---: |
 | 优化前 | 5.69 s | 21.10 fps |
 | BF16 投影缓存 + 算子融合 + Channels-Last VAE | **4.92 s** | **24.39 fps** |
-| + `--sage-attention all` | **4.87 s** | **24.66 fps** |
+| + `--sage-attention all` | **4.85 s** | **24.72 fps** |
+
+### 权重体积、Blackwell NVFP4 与持久化权重缓存
+
+| 权重格式 / 模式 | Backbone | Refiner | 合计体积 | 冷加载 → 热缓存加载 | 说明 |
+| --- | ---: | ---: | ---: | :---: | :--- |
+| 原始权重（`int4` + `int8`） | 16.00 GiB | 15.60 GiB | 31.60 GiB | ~31 s + ~29 s（无缓存） | 含 15.2 GiB 加载期即折叠丢弃的 AdaLN `modulate_proj` 权重 |
+| **Packed + `--weight-cache`**（RTX 4090） | **6.90 GiB** | **9.60 GiB** | **16.50 GiB** | **`2.25 s` + `2.48 s`**（**提速 12–20×**） | 折叠 AdaLN + 预打包权重，输出像素完全一致（`PSNR = inf`） |
+| **Blackwell NVFP4**（`sm_120`，cuBLAS 12.8+） | **7.46 GiB** | **5.17 GiB** | **12.63 GiB** | 自动直连加载预导出 `*_nvfp4.safetensors` | 体积缩小 60%，两套模型 + VAE + MOSS-TTS 可同时常驻单张 32 GB RTX 5090（E2M1/`SWIZZLE_32_4_4` 字节级 100% 校验通过，5090 原生 GEMM FPS 待上机实测） |
 
 ### RTX 2080 Ti（`sm_75`，`multigpu` 分支）
 
@@ -103,7 +111,8 @@ xychart-beta
 
 ### 待办事项
 
-- [x] 多 GPU 支持（`--pipeline` 4 卡并发流水线 + `2/3/4/8` 卡层切分；已在 4× RTX 2080 Ti 实测，代码兼容 3090/4090/5090 待实测）
+- [x] 多 GPU 支持（`--pipeline` 2 卡 / 4 卡并发流水线 + `2/3/4/8` 卡层切分；4× RTX 2080 Ti 已实测，2 卡及 3090/4090/5090 代码就绪待实测）
+- [x] Blackwell NVFP4（`E2M1` + `1×16` UE4M3 `SWIZZLE_32_4_4`）后端与预导出权重（合计 `12.63 GiB`）+ 持久化权重缓存（`--weight-cache`）
 - [ ] Windows 桌面应用
 - [ ] macOS 桌面应用
 
@@ -113,10 +122,14 @@ xychart-beta
 
 ### 1. 下载模型
 
-从 Hugging Face（[`locraftapp/vidu-s3-avatar-mini-int4`](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)）下载统一模型包，内含 Vidu S3 Avatar Mini 主模型与 `tts/`、`asr/`、`vad/` 目录：
+从 Hugging Face（[`locraftapp/vidu-s3-avatar-mini-int4`](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)）下载统一模型包，内含 Vidu S3 Avatar Mini 主模型、Blackwell 预导出 NVFP4 权重（`diffusion_models/*_nvfp4.safetensors`，合计 `12.63 GiB`）以及 `tts/`、`asr/`、`vad/` 目录：
 
 ```bash
 hf download locraftapp/vidu-s3-avatar-mini-int4 --local-dir models/avatar-mini-int4
+
+# 可选：非 Blackwell 显卡（RTX 4090 / 3090 / 2080 Ti）可跳过 12.63 GiB 的 NVFP4 权重以节省下载空间
+hf download locraftapp/vidu-s3-avatar-mini-int4 --local-dir models/avatar-mini-int4 \
+  --exclude "diffusion_models/*_nvfp4.*"
 ```
 
 ---
@@ -159,7 +172,7 @@ export OMP_NUM_THREADS=12 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 # 检查模型完整性
 "$build/bin/vidu_validate" "$models" inspect
 
-# RTX 5090 生成 5 秒 768x1280（384x640 + 2x 超分）视频
+# RTX 5090 生成 5 秒 768x1280（384x640 + 2x 超分）视频（MXFP8）
 "$build/bin/vidu_generate" \
   --model-root "$models" --avatar-size 384 640 \
   --image assets/demo/avatar_example_image.png \
@@ -169,12 +182,26 @@ export OMP_NUM_THREADS=12 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
   --cache-backbone-mxfp8 --cache-refiner-mxfp8 --cache-text-bf16 --sage-attention all \
   --nanovsr "$models/upscale_models/nanovsr_644k_x4.safetensors" --upscale 2 \
   --output output.mp4
+
+# 可选：RTX 5090 Blackwell 原生 NVFP4 模式（CUDA 12.8+，自动直连加载预导出的 *_nvfp4.safetensors）
+"$build/bin/vidu_generate" \
+  --model-root "$models" --avatar-size 384 640 \
+  --image assets/demo/avatar_example_image.png \
+  --audio assets/demo/avatar_example_audio.wav \
+  --prompt-file assets/demo/avatar_example_prompt.json \
+  --duration 5 --exact-duration --seed 42 --cpu-threads 12 --benchmark \
+  --cache-backbone-nvfp4 --cache-refiner-nvfp4 --sage-attention all \
+  --nanovsr "$models/upscale_models/nanovsr_644k_x4.safetensors" --upscale 2 \
+  --output output-nvfp4.mp4
 ```
 
-> RTX 4090（`sm_89`）请将 `--cache-backbone-mxfp8 --cache-refiner-mxfp8` 替换为 `--cache-backbone-bf16`，基础尺寸使用 `--avatar-size 288 480`。
+> - **RTX 4090（`sm_89`）**：将 `--cache-backbone-mxfp8 --cache-refiner-mxfp8` 替换为 `--cache-backbone-bf16`，基础尺寸使用 `--avatar-size 288 480`。
+> - **秒级热加载（`--weight-cache`）**：追加 `--weight-cache /path/to/fast-ssd`（或设置环境变量 `LOCAVATAR_WEIGHT_CACHE`），将折叠后的 AdaLN 与预打包权重缓存到本地 SSD，可把 Backbone + Refiner 加载耗时从 ~60 s 降至 ~4.7 s（输出像素 `PSNR = inf` 完全一致）。
+> - **手动导出 NVFP4 与自检**：运行 `"$build/bin/vidu_validate" "$models" export-nvfp4 "$out_dir"` 可从 `avatar-mini-int4` 自行导出 NVFP4 safetensors；运行 `"$build/bin/vidu_validate" --probe` 或 `--nvfp4-selftest` 可查看显卡支持情况与量化精度自检。
 
 #### 多卡与单卡 RTX 2080 Ti 运行示例（`multigpu` 分支）
 
+- **2 卡并发流水线（2 卡机器直接 `--pipeline`，或设置 `LOCAVATAR_PIPELINE_GPUS=2`）**：GPU `0` 常驻 Backbone，GPU `1` 常驻 Refiner + VAE + NanoVSR 重叠流水执行，适合双 RTX 3090 / 4090 / 5090，彻底消除每轮对话的 CPU↔GPU 权重切换。
 - **4× RTX 2080 Ti（`--pipeline` 4 卡并发流水线）**：当可见卡数 `>= 4` 且单卡显存 `< 20 GiB` 时自动启用（GPU `0,1` 跑 Backbone，GPU `2,3` 跑 Refiner + VAE/NanoVSR）；在 4× 3090/4090/5090（`>= 24 GB`）上需显式传入 `--pipeline`：
   ```bash
   "$build/bin/vidu_generate" --model-root "$models" --avatar-size 288 480 \
@@ -216,7 +243,10 @@ export OMP_NUM_THREADS=12 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 ```bash
 ENGINE="$build/bin/vidu_generate" MODELS="$models" VENV="$PWD/.venv" \
   apps/web/run-demo.sh --host 0.0.0.0 --port 8894
+# 可选：追加 --weight-cache /path/to/fast-ssd 启用本地权重缓存，或 --size 288x2|384x2|480x2 指定初始分辨率
 ```
+
+- **自动显卡档位适配**：`vidu_live.py` 启动时自动调用 `vidu_validate --probe`，在 `>= 28 GiB` Blackwell 上选用 MXFP8 + `480x2`，在 `>= 20 GiB` Ada/Ampere（如 RTX 4090/3090）上选用 BF16 Backbone 缓存 + `288x2`，在 Turing/小显存卡上选用 `--fast-math` + `288x2`。
 
 - **本机访问**：打开 `http://localhost:8894`
 - **远程 HTTPS 反向代理**：追加 `--allowed-origin https://your-proxy.example.com:port`，前端会自动从 WebRTC 切换为 WebSocket 传输，解决代理下 UDP 不可用与麦克风权限问题。
@@ -253,7 +283,9 @@ ENGINE="$build/bin/vidu_generate" MODELS="$models" VENV="$PWD/.venv" \
 1. **MXFP8 投影缓存与 SageAttention（Blackwell / RTX 5090）**：为 Backbone 和 Refiner 启用 MXFP8 权重量化缓存（`--cache-backbone-mxfp8`、`--cache-refiner-mxfp8`），配合 `--sage-attention all` 与融合 CUDA Kernel，使 `384×640` + `2× NanoVSR` 从 `17.17 fps` 提升至 `40.66 fps`（**2.37×**）。
 2. **Channels-Last LightVAE 与融合 H3 卷积**：消除 LightVAE 解码器内部的张量布局转置开销，并融合因果 H3 卷积。
 3. **NanoVSR 整数倍 2× 权重折叠**：将 2× 下采样直接折叠进 ×4 NanoVSR 末尾的 Pixel-Shuffle 卷积权重中，并按条带分块（strip tiling）计算，大幅降低显存峰值。
-4. **BF16 缓存适配（Ada / RTX 4090）**：通过 `--cache-backbone-bf16` 在 24 GB 显存内实现 `288×480` → `576×960` 的 24 fps 实时交付（`24.39 fps`）。
+4. **BF16 缓存适配（Ada / RTX 4090）**：通过 `--cache-backbone-bf16` + `--sage-attention all` 在 24 GB 显存内实现 `288×480` → `576×960` 的 24 fps 实时交付（`24.72 fps`）。
+5. **Blackwell NVFP4（`E2M1` + `1×16` UE4M3 `SWIZZLE_32_4_4`）**：将 Backbone（`7.46 GiB`）与 Refiner（`5.17 GiB`）压缩至合计 `12.63 GiB`（相比 INT4+INT8 缩小 60%），预折叠 AdaLN 调制表并接入 Blackwell cuBLASLt 12.8+ 原生 `CUDA_R_4F_E2M1` GEMM（`--cache-backbone-nvfp4`、`--cache-refiner-nvfp4`），存在预导出 `diffusion_models/*_nvfp4.safetensors` 时自动直连加载。
+6. **持久化权重缓存与 NanoVSR 冷启动加速**：`--weight-cache` 将预处理的权重持久化到本地 SSD（Backbone + Refiner 加载从 ~60 s 压缩至 ~4.7 s，输出比特级一致）；NanoVSR 默认采用 cuDNN `HEUR_MODE_A` 首选方案与单帧 `N=1` 特征提取，将首次编译耗时从 `24.1 s` 降至 `5.5 s` 且热态无回退。
 
 ---
 

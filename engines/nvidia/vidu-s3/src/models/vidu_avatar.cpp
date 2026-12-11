@@ -5,9 +5,19 @@
 #include "models/vidu_backbone_aten.h"
 #endif
 
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cuda_runtime.h>
+#include <fcntl.h>
 #include <fstream>
+#include <iostream>
 #include <nlohmann/json.hpp>
+#include <openssl/sha.h>
 #include <stdexcept>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace vidu {
 using h3::Backend;
@@ -76,7 +86,9 @@ PackedProjection::PackedProjection(h3::SafetensorsLoader& checkpoint, const std:
         if (bias_.dtype() != DataType::BF16 || bias_.shape() != std::vector<int64_t>{output_width()})
             throw std::runtime_error("Invalid Vidu projection bias: " + prefix);
     }
-    if (cache == ProjectionCache::mxfp8) {
+    if (cache == ProjectionCache::nvfp4) {
+        std::tie(weight_, scale_, nvfp4_global_scale_) = pack_nvfp4(weight_, scale_);
+    } else if (cache == ProjectionCache::mxfp8) {
         std::tie(weight_, scale_) = pack_mxfp8(weight_, scale_);
     } else if (cache == ProjectionCache::bf16 && packed) {
         cache_bf16();
@@ -89,8 +101,43 @@ PackedProjection::PackedProjection(h3::SafetensorsLoader& checkpoint, const std:
     }
 }
 
+PackedProjection PackedProjection::from_cache(h3::SafetensorsLoader& cache, const std::string& prefix, bool is_int4) {
+    PackedProjection proj;
+    proj.int4_ = is_int4;
+    if (cache.has_tensor(prefix + ".bf16_weight")) {
+        proj.bf16_weight_ = load(cache, prefix + ".bf16_weight");
+    } else {
+        proj.weight_ = load(cache, prefix + ".weight");
+        proj.scale_ = load(cache, prefix + ".weight_scale");
+        if (cache.has_tensor(prefix + ".nvfp4_global_scale")) {
+            proj.nvfp4_global_scale_ = load(cache, prefix + ".nvfp4_global_scale");
+        }
+    }
+    if (cache.has_tensor(prefix + ".bias")) {
+        proj.bias_ = load(cache, prefix + ".bias");
+    }
+    return proj;
+}
+
+void PackedProjection::export_cached(const std::string& prefix,
+                                     std::vector<std::pair<std::string, Tensor>>& out) const {
+    if (bf16_weight_.data()) {
+        out.emplace_back(prefix + ".bf16_weight", bf16_weight_);
+    } else {
+        out.emplace_back(prefix + ".weight", weight_);
+        out.emplace_back(prefix + ".weight_scale", scale_);
+        if (nvfp4_global_scale_.data()) {
+            out.emplace_back(prefix + ".nvfp4_global_scale", nvfp4_global_scale_);
+        }
+    }
+    if (bias_.data()) {
+        out.emplace_back(prefix + ".bias", bias_);
+    }
+}
+
 int64_t PackedProjection::input_width() const {
     if (bf16_weight_.data()) return bf16_weight_.size(1);
+    if (nvfp4_global_scale_.data()) return weight_.size(1) * 2;
     return weight_.size(1) * (weight_.dtype() == DataType::UINT8 ? 2 : 1);
 }
 
@@ -113,6 +160,8 @@ Tensor PackedProjection::forward(const Tensor& input, bool aligned_math) const {
     auto rows = input.reshape({input.numel() / input_width(), input_width()});
     auto shape = input.shape();
     shape.back() = output_width();
+    if (nvfp4_global_scale_.data())
+        return nvfp4_linear(rows, weight_, scale_, nvfp4_global_scale_, bias_).reshape(shape);
     if (weight_.dtype() == DataType::FP8_E4M3)
         return mxfp8_linear(rows, weight_, scale_, bias_).reshape(shape);
     const bool packed = is_int4();
@@ -153,6 +202,7 @@ Tensor PackedProjection::forward_swiglu(const Tensor& input) const {
     if (input.ndim() != 2 || input.size(1) != 2 * input_width() || input.backend() != Backend::CUDA ||
         input.dtype() != DataType::BF16 || !input.is_contiguous() || !input.numel())
         throw std::invalid_argument("Expected packed CUDA BF16 SwiGLU input");
+    if (nvfp4_global_scale_.data()) return nvfp4_linear(input, weight_, scale_, nvfp4_global_scale_, bias_, true);
     if (weight_.dtype() == DataType::FP8_E4M3) return mxfp8_linear(input, weight_, scale_, bias_, true);
     if (bf16_weight_.data()) return forward(kernels::swiglu(input));
     if (is_int4() || input_width() / scale_.size(1) != 64)
@@ -186,6 +236,160 @@ LatentUpscaler::LatentUpscaler(h3::SafetensorsLoader& checkpoint, int channels, 
         after_.push_back(block("post_upsample_res_blocks", index));
     }
     h3::cuda::warm_cudnn();
+}
+
+void LatentUpscaler::export_cached(std::vector<std::pair<std::string, Tensor>>& out) const {
+    const auto add_layer = [&](const std::string& name, const Layer& layer) {
+        out.emplace_back("upscaler." + name + ".weight", layer.first);
+        out.emplace_back("upscaler." + name + ".bias", layer.second);
+    };
+    add_layer("initial_conv", initial_conv_);
+    add_layer("initial_norm", initial_norm_);
+    add_layer("upsampler.conv", spatial_conv_);
+    add_layer("final_conv", final_conv_);
+    for (size_t i = 0; i < before_.size(); ++i) {
+        const std::string p = "res_blocks." + std::to_string(i);
+        add_layer(p + ".conv1", before_[i].conv1);
+        add_layer(p + ".norm1", before_[i].norm1);
+        add_layer(p + ".conv2", before_[i].conv2);
+        add_layer(p + ".norm2", before_[i].norm2);
+    }
+    for (size_t i = 0; i < after_.size(); ++i) {
+        const std::string p = "post_upsample_res_blocks." + std::to_string(i);
+        add_layer(p + ".conv1", after_[i].conv1);
+        add_layer(p + ".norm1", after_[i].norm1);
+        add_layer(p + ".conv2", after_[i].conv2);
+        add_layer(p + ".norm2", after_[i].norm2);
+    }
+}
+
+namespace {
+const char* safetensors_dtype_str(DataType dtype) {
+    switch (dtype) {
+        case DataType::FP32: return "F32";
+        case DataType::FP16: return "F16";
+        case DataType::BF16: return "BF16";
+        case DataType::INT8: return "I8";
+        case DataType::UINT8: return "U8";
+        case DataType::FP8_E4M3: return "F8_E4M3";
+        case DataType::FP8_E5M2: return "F8_E5M2";
+        default: throw std::runtime_error("Unsupported dtype for weight cache serialization");
+    }
+}
+
+std::string source_fingerprint_hex(const std::filesystem::path& path) {
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0) return {};
+    SHA256_CTX ctx;
+    SHA256_Init(&ctx);
+    const uint64_t fsize = static_cast<uint64_t>(st.st_size);
+    const int64_t mtime_s = static_cast<int64_t>(st.st_mtim.tv_sec);
+    const int64_t mtime_ns = static_cast<int64_t>(st.st_mtim.tv_nsec);
+    SHA256_Update(&ctx, &fsize, sizeof(fsize));
+    SHA256_Update(&ctx, &mtime_s, sizeof(mtime_s));
+    SHA256_Update(&ctx, &mtime_ns, sizeof(mtime_ns));
+    std::ifstream in(path, std::ios::binary);
+    if (in) {
+        unsigned char len_bytes[8]{};
+        in.read(reinterpret_cast<char*>(len_bytes), 8);
+        if (in) {
+            uint64_t hlen = 0;
+            for (int i = 0; i < 8; ++i) hlen |= uint64_t(len_bytes[i]) << (8 * i);
+            SHA256_Update(&ctx, len_bytes, 8);
+            const size_t read_len = static_cast<size_t>(std::min<uint64_t>(hlen, 1024 * 1024));
+            std::vector<char> buf(read_len);
+            if (read_len > 0 && in.read(buf.data(), read_len)) {
+                SHA256_Update(&ctx, buf.data(), read_len);
+            }
+        }
+    }
+    std::array<unsigned char, SHA256_DIGEST_LENGTH> digest{};
+    SHA256_Final(digest.data(), &ctx);
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(16);
+    for (int i = 0; i < 8; ++i) {
+        out.push_back(hex[digest[i] >> 4]);
+        out.push_back(hex[digest[i] & 15]);
+    }
+    return out;
+}
+} // namespace
+
+std::filesystem::path weight_cache_path(const std::filesystem::path& checkpoint_path, const std::string& tag) {
+    const char* env = std::getenv("LOCAVATAR_WEIGHT_CACHE");
+    if (!env || !*env) return {};
+    const std::string val(env);
+    if (val == "0" || val == "off" || val == "false" || val == "none") return {};
+    const std::filesystem::path cache_dir(val);
+    const std::string fp = source_fingerprint_hex(checkpoint_path);
+    if (fp.empty()) return {};
+    return cache_dir / (checkpoint_path.stem().string() + "." + tag + ".v1." + fp + ".safetensors");
+}
+
+void save_weight_cache(const std::filesystem::path& path,
+                       const std::vector<std::pair<std::string, Tensor>>& tensors) {
+    if (path.empty() || tensors.empty()) return;
+    std::filesystem::path tmp = path;
+    tmp += ".tmp." + std::to_string(static_cast<long>(getpid()));
+    int prev_device = 0;
+    const bool has_cuda = (cudaGetDevice(&prev_device) == cudaSuccess);
+    int fd = -1;
+    auto write_all = [&](const void* buf, size_t len) {
+        const auto* ptr = static_cast<const char*>(buf);
+        size_t written = 0;
+        while (written < len) {
+            const size_t chunk = std::min<size_t>(len - written, size_t{64} << 20);
+            const ssize_t n = ::write(fd, ptr + written, chunk);
+            if (n <= 0) throw std::runtime_error("Write failed for weight cache: " + tmp.string());
+            written += static_cast<size_t>(n);
+        }
+    };
+    try {
+        std::filesystem::create_directories(path.parent_path());
+        nlohmann::json header = nlohmann::json::object();
+        header["__metadata__"] = {{"format", "locavatar-weight-cache-v1"}};
+        uint64_t offset = 0;
+        for (const auto& [name, tensor] : tensors) {
+            const uint64_t bytes = static_cast<uint64_t>(tensor.size_bytes());
+            header[name] = {
+                {"dtype", safetensors_dtype_str(tensor.dtype())},
+                {"shape", tensor.shape()},
+                {"data_offsets", {offset, offset + bytes}},
+            };
+            offset += bytes;
+        }
+        const std::string header_str = header.dump();
+        const uint64_t header_len = header_str.size();
+        fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd < 0) throw std::runtime_error("Cannot open cache file for writing: " + tmp.string());
+        unsigned char len_bytes[8]{};
+        for (int i = 0; i < 8; ++i) len_bytes[i] = static_cast<unsigned char>((header_len >> (8 * i)) & 0xff);
+        write_all(len_bytes, 8);
+        write_all(header_str.data(), header_len);
+        for (const auto& [name, tensor] : tensors) {
+            (void)name;
+            if (tensor.size_bytes() == 0) continue;
+            if (tensor.backend() == Backend::CUDA) {
+                cudaSetDevice(tensor.device());
+            }
+            Tensor host = tensor.to_cpu();
+            write_all(host.data(), host.size_bytes());
+        }
+        if (::close(fd) != 0) {
+            fd = -1;
+            throw std::runtime_error("Close failed for weight cache: " + tmp.string());
+        }
+        fd = -1;
+        std::filesystem::rename(tmp, path);
+    } catch (const std::exception& error) {
+        if (fd >= 0) ::close(fd);
+        std::cerr << "[locavatar] weight cache save skipped (" << path.filename().string() << "): "
+                  << error.what() << '\n';
+        std::error_code ec;
+        std::filesystem::remove(tmp, ec);
+    }
+    if (has_cuda) cudaSetDevice(prev_device);
 }
 
 Tensor LatentUpscaler::residual_block(const Tensor& input, const Block& block) const {

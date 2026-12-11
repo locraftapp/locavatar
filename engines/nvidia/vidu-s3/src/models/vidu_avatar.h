@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -23,12 +24,14 @@ private:
     std::unordered_map<std::string, std::filesystem::path> components_;
 };
 
-enum class ProjectionCache { packed, bf16, mxfp8 };
+enum class ProjectionCache { packed, bf16, mxfp8, nvfp4 };
 
 class PackedProjection {
 public:
     PackedProjection(h3::SafetensorsLoader& checkpoint, const std::string& prefix,
                      ProjectionCache cache = ProjectionCache::packed);
+    static PackedProjection from_cache(h3::SafetensorsLoader& cache, const std::string& prefix, bool is_int4);
+    void export_cached(const std::string& prefix, std::vector<std::pair<std::string, Tensor>>& out) const;
     Tensor forward(const Tensor& input, bool aligned_math = false) const;
     Tensor forward_rms(const Tensor& input, const Tensor& scale, int prefix = 0) const;
     std::pair<Tensor, Tensor> forward_rms_residual(const Tensor& proj_out, const Tensor& residual,
@@ -39,15 +42,18 @@ public:
     int64_t output_width() const { return bf16_weight_.data() ? bf16_weight_.size(0) : weight_.size(0); }
     bool is_int4() const { return int4_; }
     bool is_mxfp8() const { return weight_.dtype() == h3::DataType::FP8_E4M3; }
+    bool is_nvfp4() const { return nvfp4_global_scale_.data() != nullptr; }
 
 private:
-    Tensor weight_, scale_, bias_, bf16_weight_;
+    PackedProjection() = default;
+    Tensor weight_, scale_, bias_, bf16_weight_, nvfp4_global_scale_;
     bool int4_ = false;
 };
 
 class LatentUpscaler {
 public:
     LatentUpscaler(h3::SafetensorsLoader& checkpoint, int channels, int hidden, int blocks);
+    void export_cached(std::vector<std::pair<std::string, Tensor>>& out) const;
     Tensor forward(const Tensor& input) const;
 
 private:
@@ -139,6 +145,13 @@ std::pair<Tensor, Tensor> mxfp8_rms_residual_linear(const Tensor& proj_out, cons
                                                     const Tensor& scale1, const Tensor& scale2, int prefix,
                                                     const Tensor& weight, const Tensor& scale, const Tensor& bias);
 bool mxfp8_supported();
+bool nvfp4_supported();
+std::tuple<Tensor, Tensor, Tensor> pack_nvfp4(const Tensor& weight, const Tensor& scale);
+Tensor nvfp4_linear(const Tensor& input, const Tensor& weight, const Tensor& scale,
+                    const Tensor& global_scale, const Tensor& bias, bool swiglu = false);
+Tensor nvfp4_unpack_bf16(const Tensor& weight, const Tensor& scale, const Tensor& global_scale);
+std::filesystem::path weight_cache_path(const std::filesystem::path& checkpoint_path, const std::string& tag);
+void save_weight_cache(const std::filesystem::path& path, const std::vector<std::pair<std::string, Tensor>>& tensors);
 void pack_int4_to_mxfp8_raw(const void* packed, const void* scale, void* out_fp8, void* out_scales,
                             int rows, int width, int source_group, void* stream = nullptr);
 void mxfp8_linear_raw(const void* input_bf16, int raw_rows, int width,

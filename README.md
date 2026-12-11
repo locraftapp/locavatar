@@ -76,7 +76,15 @@ xychart-beta
 | --- | ---: | ---: |
 | Before optimization | 5.69 s | 21.10 fps |
 | BF16 projection cache + fused kernels + channels-last VAE | **4.92 s** | **24.39 fps** |
-| + `--sage-attention all` | **4.87 s** | **24.66 fps** |
+| + `--sage-attention all` | **4.85 s** | **24.72 fps** |
+
+### Weight Footprint, NVFP4 (Blackwell) & Persistent Weight Cache
+
+| Format / Mode | Backbone | Refiner | Combined | Cold Load → Warm Cache Load | Notes |
+| --- | ---: | ---: | ---: | :---: | :--- |
+| Original (`int4` + `int8`) | 16.00 GiB | 15.60 GiB | 31.60 GiB | ~31 s + ~29 s (no cache) | Includes 15.2 GiB of AdaLN `modulate_proj` weights folded at load time |
+| **Packed + `--weight-cache`** (RTX 4090) | **6.90 GiB** | **9.60 GiB** | **16.50 GiB** | **`2.25 s` + `2.48 s`** (**12–20× faster**) | Bit-exact output (`PSNR = inf` vs uncached); folds AdaLN & pre-packs weights |
+| **Blackwell NVFP4** (`sm_120`, cuBLAS 12.8+) | **7.46 GiB** | **5.17 GiB** | **12.63 GiB** | Auto-loads pre-exported `*_nvfp4.safetensors` | 60% smaller; both models + VAE + MOSS-TTS fit simultaneously in 32 GB RTX 5090 (100% byte-exact E2M1/`SWIZZLE_32_4_4` verified; RTX 5090 GEMM FPS benchmark pending) |
 
 ### RTX 2080 Ti (`sm_75`, `multigpu` branch)
 
@@ -103,7 +111,8 @@ xychart-beta
 
 ### TODO
 
-- [x] Multi-GPU support (`--pipeline` 4-GPU concurrent mode + `2/3/4/8`-GPU layer sharding; verified on 4× RTX 2080 Ti, code-ready for 3090/4090/5090 pending verification)
+- [x] Multi-GPU support (`--pipeline` 2-GPU & 4-GPU concurrent modes + `2/3/4/8`-GPU layer sharding; 4× RTX 2080 Ti verified, 2-GPU & 3090/4090/5090 code-ready pending verification)
+- [x] Blackwell NVFP4 (`E2M1` + `1×16` UE4M3 `SWIZZLE_32_4_4`) backend & pre-exported weights (`12.63 GiB` total) + persistent weight cache (`--weight-cache`)
 - [ ] Windows desktop app
 - [ ] macOS desktop app
 
@@ -113,10 +122,14 @@ xychart-beta
 
 ### 1. Download Models
 
-Download the unified model bundle from Hugging Face ([`locraftapp/vidu-s3-avatar-mini-int4`](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)), which includes Vidu S3 Avatar Mini (`diffusion_models`, `vae`, `text_encoders`, `audio_encoders`, `upscale_models`) as well as `tts/`, `asr/`, and `vad/`:
+Download the unified model bundle from Hugging Face ([`locraftapp/vidu-s3-avatar-mini-int4`](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)), which includes Vidu S3 Avatar Mini (`diffusion_models`, `vae`, `text_encoders`, `audio_encoders`, `upscale_models`), pre-exported Blackwell NVFP4 weights (`diffusion_models/*_nvfp4.safetensors`, `12.63 GiB`), and `tts/`, `asr/`, `vad/`:
 
 ```bash
 hf download locraftapp/vidu-s3-avatar-mini-int4 --local-dir models/avatar-mini-int4
+
+# Optional: skip the 12.63 GiB Blackwell NVFP4 weights on non-Blackwell GPUs (RTX 4090 / 3090 / 2080 Ti)
+hf download locraftapp/vidu-s3-avatar-mini-int4 --local-dir models/avatar-mini-int4 \
+  --exclude "diffusion_models/*_nvfp4.*"
 ```
 
 ---
@@ -159,7 +172,7 @@ export OMP_NUM_THREADS=12 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 # Inspect model bundle
 "$build/bin/vidu_validate" "$models" inspect
 
-# Generate 5s 768x1280 (384x640 + 2x NanoVSR) video on RTX 5090
+# Generate 5s 768x1280 (384x640 + 2x NanoVSR) video on RTX 5090 (MXFP8)
 "$build/bin/vidu_generate" \
   --model-root "$models" --avatar-size 384 640 \
   --image assets/demo/avatar_example_image.png \
@@ -169,12 +182,26 @@ export OMP_NUM_THREADS=12 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
   --cache-backbone-mxfp8 --cache-refiner-mxfp8 --cache-text-bf16 --sage-attention all \
   --nanovsr "$models/upscale_models/nanovsr_644k_x4.safetensors" --upscale 2 \
   --output output.mp4
+
+# Optional: Blackwell NVFP4 mode on RTX 5090 (CUDA 12.8+, auto-loads pre-exported *_nvfp4.safetensors)
+"$build/bin/vidu_generate" \
+  --model-root "$models" --avatar-size 384 640 \
+  --image assets/demo/avatar_example_image.png \
+  --audio assets/demo/avatar_example_audio.wav \
+  --prompt-file assets/demo/avatar_example_prompt.json \
+  --duration 5 --exact-duration --seed 42 --cpu-threads 12 --benchmark \
+  --cache-backbone-nvfp4 --cache-refiner-nvfp4 --sage-attention all \
+  --nanovsr "$models/upscale_models/nanovsr_644k_x4.safetensors" --upscale 2 \
+  --output output-nvfp4.mp4
 ```
 
-> On RTX 4090 (`sm_89`), replace `--cache-backbone-mxfp8 --cache-refiner-mxfp8` with `--cache-backbone-bf16` and use `--avatar-size 288 480`.
+> - **RTX 4090 (`sm_89`)**: replace `--cache-backbone-mxfp8 --cache-refiner-mxfp8` with `--cache-backbone-bf16` and use `--avatar-size 288 480`.
+> - **Fast warm reloads (`--weight-cache`)**: pass `--weight-cache /path/to/fast-ssd` (or set `LOCAVATAR_WEIGHT_CACHE`) to persist folded AdaLN & packed weights on local SSD/NVMe, cutting Backbone + Refiner load time from ~60 s down to ~4.7 s (`PSNR = inf` bit-exact parity).
+> - **Manual NVFP4 export & verification**: run `"$build/bin/vidu_validate" "$models" export-nvfp4 "$out_dir"` to export NVFP4 safetensors from `avatar-mini-int4`, or `"$build/bin/vidu_validate" --nvfp4-selftest` / `--probe` to check GPU capability.
 
 #### Multi-GPU & Single RTX 2080 Ti (`sm_75`, `multigpu` branch)
 
+- **2-GPU concurrent pipeline (`--pipeline` on 2 GPUs, or `LOCAVATAR_PIPELINE_GPUS=2`)**: keeps Backbone resident on GPU `0` and Refiner + VAE + NanoVSR on GPU `1` with overlapped streaming (ideal for 2× RTX 3090 / 4090 / 5090; eliminates per-turn Unified Memory swapping).
 - **4× RTX 2080 Ti (`--pipeline`, 4-GPU concurrent)**: auto-enabled on `>= 4` GPUs with `< 20 GiB` VRAM (GPUs `0,1` Backbone, `2,3` Refiner + VAE/NanoVSR); on 4× 3090/4090/5090 (`>= 24 GB`), pass `--pipeline` explicitly:
   ```bash
   "$build/bin/vidu_generate" --model-root "$models" --avatar-size 288 480 \
@@ -216,7 +243,10 @@ Use [apps/web/run-demo.sh](apps/web/run-demo.sh) (it automatically adds all `nvi
 ```bash
 ENGINE="$build/bin/vidu_generate" MODELS="$models" VENV="$PWD/.venv" \
   apps/web/run-demo.sh --host 0.0.0.0 --port 8894
+# Optional: pass --weight-cache /path/to/fast-ssd for ~5 s warm model reload, or --size 288x2|384x2|480x2
 ```
+
+- **Auto GPU profile**: `vidu_live.py` automatically probes the local GPU via `vidu_validate --probe` to select MXFP8 + `480x2` on `>= 28 GiB` Blackwell, BF16 backbone cache + `288x2` on `>= 20 GiB` Ada/Ampere (RTX 4090/3090), or `--fast-math` + `288x2` on Turing/low-VRAM cards.
 
 - **Local access**: Open `http://localhost:8894`
 - **Remote HTTPS proxy**: Pass `--allowed-origin https://your-proxy.example.com:port` to switch the media bridge from WebRTC to WebSocket so microphone permissions and media work over HTTPS proxies.
@@ -253,7 +283,9 @@ Any `*.json` voice file saved in `$WORK/voices/` (default `runs/web/voices/`) is
 1. **MXFP8 Projection Caches & SageAttention (Blackwell / RTX 5090)**: Caches quantized MXFP8 weights for both the Vidu backbone and Refiner (`--cache-backbone-mxfp8`, `--cache-refiner-mxfp8`) together with `--sage-attention all` and fused CUDA kernels, lifting `384×640` + `2× NanoVSR` from `17.17 fps` to `40.66 fps` (2.37×).
 2. **Channels-Last LightVAE & Fused H3 Convolutions**: Eliminates layout transposes inside the LightVAE decoder and fuses causal H3 convolution stages.
 3. **NanoVSR Integer 2× Weight Folding**: Folds the 2× downsampling directly into the final pixel-shuffle convolution weights of the ×4 NanoVSR network, processing in strip tiles to minimize peak VRAM.
-4. **BF16 Cache Fallback (Ada / RTX 4090)**: Uses `--cache-backbone-bf16` to clear 24 fps real-time generation (`24.39 fps`) at `288×480` → `576×960` within 24 GB VRAM.
+4. **BF16 Cache Fallback (Ada / RTX 4090)**: Uses `--cache-backbone-bf16` + `--sage-attention all` to clear 24 fps real-time generation (`24.72 fps`) at `288×480` → `576×960` within 24 GB VRAM.
+5. **Blackwell NVFP4 (`E2M1` + `1×16` UE4M3 `SWIZZLE_32_4_4`)**: Packs Backbone (`7.46 GiB`) and Refiner (`5.17 GiB`) into `12.63 GiB` total (-60% vs INT4+INT8) with pre-folded AdaLN tables and native Blackwell cuBLASLt 12.8+ `CUDA_R_4F_E2M1` GEMM (`--cache-backbone-nvfp4`, `--cache-refiner-nvfp4`), automatically loading pre-exported `diffusion_models/*_nvfp4.safetensors` when present.
+6. **Persistent Weight Cache & Fast NanoVSR First Pass**: `--weight-cache` caches folded AdaLN & packed weights to local SSD (cutting Backbone + Refiner load from ~60 s to ~4.7 s with bit-exact parity), while heuristic-first cuDNN selection + `N=1` feature extraction reduces NanoVSR's first-pass compile time from `24.1 s` to `5.5 s` with zero warm-speed regression.
 
 ---
 
