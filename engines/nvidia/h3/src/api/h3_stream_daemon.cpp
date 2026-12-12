@@ -13,20 +13,102 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 #include <cuda_runtime.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 using namespace h3;
 namespace {
+
+// Background stdout writer so 13-25 MB per-chunk RGB pipe writes overlap with
+// the GPU's next chunk instead of stalling the CUDA stream.
+struct AsyncChunkWriter {
+    struct Item {
+        std::string header_line;
+        Tensor rgb_tensor;
+        std::vector<uint8_t> rgb_vec;
+    };
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<Item> queue;
+    bool stopping = false;
+    std::thread worker;
+
+    AsyncChunkWriter() : worker([this]() { run(); }) {}
+    ~AsyncChunkWriter() { finish(); }
+
+    void push_tensor(std::string header, Tensor rgb) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            queue.push_back(Item{std::move(header), std::move(rgb), {}});
+        }
+        cv.notify_one();
+    }
+    void push_vec(std::string header, std::vector<uint8_t> rgb) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            queue.push_back(Item{std::move(header), Tensor(), std::move(rgb)});
+        }
+        cv.notify_one();
+    }
+    void finish() {
+        if (!worker.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stopping = true;
+        }
+        cv.notify_one();
+        worker.join();
+    }
+private:
+    void run() {
+        auto write_all = [](const char* data, size_t len) {
+#ifndef _WIN32
+            size_t off = 0;
+            while (off < len) {
+                const ssize_t n = ::write(STDOUT_FILENO, data + off, len - off);
+                if (n <= 0) break;
+                off += static_cast<size_t>(n);
+            }
+#else
+            std::cout.write(data, len);
+            std::cout.flush();
+#endif
+        };
+        while (true) {
+            Item item;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&]() { return stopping || !queue.empty(); });
+                if (queue.empty() && stopping) break;
+                item = std::move(queue.front());
+                queue.pop_front();
+            }
+            item.header_line.push_back('\n');
+            write_all(item.header_line.data(), item.header_line.size());
+            if (item.rgb_tensor.data()) {
+                write_all(static_cast<const char*>(item.rgb_tensor.data()), item.rgb_tensor.size_bytes());
+            } else if (!item.rgb_vec.empty()) {
+                write_all(reinterpret_cast<const char*>(item.rgb_vec.data()), item.rgb_vec.size());
+            }
+        }
+    }
+};
 
 Tensor read_rgb_file(const nlohmann::json& image) {
     const int height = image.at("height"), width = image.at("width");
@@ -645,6 +727,8 @@ struct PersistentEngine {
         nlohmann::json chunk_reports = nlohmann::json::array();
         double ttff_s = 0.0;
         bool ttff_recorded = false;
+        std::unique_ptr<AsyncChunkWriter> async_writer;
+        if (stream_chunks) async_writer = std::make_unique<AsyncChunkWriter>();
         const auto loop_t0 = std::chrono::steady_clock::now();
 
         auto rope_shift_for = [&](int chunk_idx, int current_idx) -> double {
@@ -819,9 +903,7 @@ struct PersistentEngine {
                         {"rgb_bytes", chunk_rgb.size()}, {"denoise_s", denoise_s},
                         {"kv_commit_s", kv_commit_s}, {"decode_s", decode_s}
                     };
-                    std::cout << ev.dump() << '\n';
-                    std::cout.write(reinterpret_cast<const char*>(chunk_rgb.data()), chunk_rgb.size());
-                    std::cout.flush();
+                    async_writer->push_vec(ev.dump(), std::move(chunk_rgb));
                 }
             } else {
                 // Streaming FAST8 VAE: emit each 7-latent window as soon as its latents are ready
@@ -861,9 +943,7 @@ struct PersistentEngine {
                             {"rgb_bytes", rgb_bytes}, {"denoise_s", denoise_s},
                             {"kv_commit_s", kv_commit_s}, {"decode_s", win_dec_s}
                         };
-                        std::cout << ev.dump() << '\n';
-                        std::cout.write(reinterpret_cast<const char*>(rgb_ptr), rgb_bytes);
-                        std::cout.flush();
+                        async_writer->push_tensor(ev.dump(), std::move(rgb_u8));
                     }
                     vae_emitted += emit_f;
                     ++vae_win_idx;
@@ -884,6 +964,7 @@ struct PersistentEngine {
                 {"decode_s", decode_s}, {"total_s", c_tot}, {"fps", fps}
             });
         }
+        if (async_writer) async_writer->finish();
         kv_cache.clear();
         cuda::clear_h3_kv_workspace();
         {

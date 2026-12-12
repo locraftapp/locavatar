@@ -227,7 +227,8 @@ private:
                                   const std::string& entry_key,
                                   const std::vector<std::string>& prefix_keys, bool persist,
                                   bool persist_roped = false, bool skip_post_kv = false,
-                                  const Tensor* prepared_mods = nullptr);
+                                  const Tensor* prepared_mods = nullptr,
+                                  uint64_t prefix_pos_hash = 0);
     struct Nvfp4RowScales {
         Tensor inv_row_max;
         Tensor w_row_scale;
@@ -235,6 +236,8 @@ private:
     std::unordered_map<std::string, Nvfp4RowScales> nvfp4_row_scales_;
     const Nvfp4RowScales& get_nvfp4_row_scales(const std::string& prefix,
                                                const Tensor& block_scales, float scale2);
+    std::unordered_map<std::string, Tensor> nvfp4_swizzled_scales_;
+    const Tensor& get_nvfp4_swizzled_scales(const std::string& prefix, const Tensor& block_scales);
     bool allow_int8_promotion_ = false;
     std::unordered_map<std::string, Tensor> int8_weight_cache_;
     const Tensor* maybe_get_cached_int8_weight(const std::string& prefix, const Tensor& packed_w,
@@ -249,7 +252,9 @@ private:
     Tensor cached_adaln_table_;
     // Reusable scratch for zero-allocation fused KV streaming blocks
     Tensor kv_x_i8_buf_, kv_x_scale_buf_, kv_q_rot_buf_, kv_k_tmp_buf_, kv_v_tmp_buf_;
+    Tensor kv_x_fp4_buf_, kv_x_fp4_scales_buf_;
     int64_t kv_x_i8_elems_ = 0, kv_x_scale_elems_ = 0;
+    int64_t kv_x_fp4_bytes_ = 0, kv_x_fp4_scales_bytes_ = 0;
     int kv_qkv_tokens_ = 0;
     struct AdalnCacheEntry {
         std::vector<std::vector<float>> timestep_rows;

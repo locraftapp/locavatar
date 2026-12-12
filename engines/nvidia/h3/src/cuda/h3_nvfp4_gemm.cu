@@ -985,4 +985,616 @@ void h3_renoise_inplace_gpu(Tensor& x, const Tensor& velocity,
     cuda_check(cudaGetLastError());
 }
 
+// ============================================================================
+// Blackwell SM 12.0+ Native Hardware NVFP4 (CUDA_R_4F_E2M1 + SWIZZLE_32_4_4)
+// ============================================================================
+
+namespace {
+
+__device__ __forceinline__ uint8_t pack_e2m1_pair_hw(float even, float odd) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    uint32_t out = 0;
+    asm("{ .reg .b8 pair; cvt.rn.satfinite.e2m1x2.f32 pair, %2, %1; cvt.u32.u8 %0, pair; }"
+        : "=r"(out) : "f"(even), "f"(odd));
+    return static_cast<uint8_t>(out);
+#else
+    auto enc = [](float v) -> uint8_t {
+        const uint8_t sign = signbit(v) ? 8u : 0u;
+        const float m = fabsf(v);
+        uint8_t c = 0;
+        if (m > 5.0f) c = 7;
+        else if (m >= 3.5f) c = 6;
+        else if (m > 2.5f) c = 5;
+        else if (m >= 1.75f) c = 4;
+        else if (m > 1.25f) c = 3;
+        else if (m >= 0.75f) c = 2;
+        else if (m > 0.25f) c = 1;
+        return static_cast<uint8_t>(sign | c);
+    };
+    return static_cast<uint8_t>(enc(even) | (enc(odd) << 4));
+#endif
+}
+
+__device__ __forceinline__ void emit_group256_nvfp4_swizzled(
+    float r, int row, int g, int tid, int blocks, float inv_act_gscale,
+    uint8_t* __restrict__ x_fp4, uint8_t* __restrict__ x_scales) {
+    const int lane16 = tid & 15;
+    const int block = (g << 4) + (tid >> 4);
+    const float norm = r * inv_act_gscale;
+    float amax = fabsf(norm);
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1)
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    const float clamped = fminf(fmaxf(amax * (1.0f / 6.0f), 1.0e-6f), 448.0f);
+    const __nv_fp8_e4m3 bscale_fp8(clamped);
+    const float decoded = static_cast<float>(bscale_fp8);
+    const float scaled = (decoded > 0.0f) ? (norm / decoded) : 0.0f;
+    const float odd = __shfl_down_sync(0xFFFFFFFFu, scaled, 1);
+    if (lane16 == 0) {
+        const int tile = (row >> 7) * (blocks >> 2) + (block >> 2);
+        const int offset = ((row & 31) << 4) + (((row & 127) >> 5) << 2) + (block & 3);
+        x_scales[tile * 512 + offset] = bscale_fp8.__x;
+    }
+    if ((tid & 1) == 0) {
+        x_fp4[int64_t(row) * (blocks << 3) + (g << 7) + (tid >> 1)] = pack_e2m1_pair_hw(scaled, odd);
+    }
+}
+
+__device__ __forceinline__ void zero_nvfp4_pad_row(
+    int row, int m_pad, int blocks, int tid,
+    uint8_t* __restrict__ x_fp4, uint8_t* __restrict__ x_scales) {
+    if (row < m_pad) {
+        uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(x_fp4 + int64_t(row) * (blocks << 3));
+        const int u32_count = blocks << 1; // (K/2)/4 = (K/16)*2
+        for (int i = tid; i < u32_count; i += 256) dst_u32[i] = 0u;
+    }
+    const int tile_row = (row >> 7) * (blocks >> 2);
+    const int row_off = ((row & 31) << 4) + (((row & 127) >> 5) << 2);
+    for (int b = tid; b < blocks; b += 256) {
+        const int tile = tile_row + (b >> 2);
+        x_scales[tile * 512 + row_off + (b & 3)] = 0u;
+    }
+}
+
+__global__ void swizzle_weight_scales_kernel(
+    const uint8_t* __restrict__ src, uint8_t* __restrict__ dst,
+    int n, int n_sc, int num_groups, int pad_groups) {
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = int64_t(n_sc) * pad_groups;
+    if (idx >= total) return;
+    const int row = static_cast<int>(idx / pad_groups);
+    const int g = static_cast<int>(idx - int64_t(row) * pad_groups);
+    const int tile = (row >> 7) * (pad_groups >> 2) + (g >> 2);
+    const int offset = ((row & 31) << 4) + (((row & 127) >> 5) << 2) + (g & 3);
+    dst[tile * 512 + offset] = (row < n && g < num_groups) ? src[int64_t(row) * num_groups + g] : 0u;
+}
+
+template <typename InT>
+__global__ void convrot_quantize_nvfp4_swizzled_kernel(
+    const InT* __restrict__ input,
+    uint8_t* __restrict__ x_fp4,
+    uint8_t* __restrict__ x_scales,
+    int M, int m_pad, int K, float inv_act_gscale) {
+    __shared__ float smem256[256];
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int blocks = K >> 4;
+    if (row >= M) {
+        zero_nvfp4_pad_row(row, m_pad, blocks, tid, x_fp4, x_scales);
+        return;
+    }
+    const int groups = K >> 8;
+    const InT* src = input + int64_t(row) * K;
+    for (int g = 0; g < groups; ++g) {
+        const int col = (g << 8) + tid;
+        float v;
+        if constexpr (std::is_same_v<InT, float>) v = src[col];
+        else v = __bfloat162float(src[col]);
+        const float r = convrot256_hybrid(v, smem256, tid);
+        emit_group256_nvfp4_swizzled(r, row, g, tid, blocks, inv_act_gscale, x_fp4, x_scales);
+    }
+}
+
+__global__ void rms_modulate_convrot_nvfp4_swizzled_kernel(
+    const float* __restrict__ input,
+    const float* __restrict__ norm_weight,
+    const float* __restrict__ mods,
+    const int* __restrict__ indices,
+    int mod_offset,
+    uint8_t* __restrict__ x_fp4,
+    uint8_t* __restrict__ x_scales,
+    int M, int m_pad, int K, float inv_act_gscale) {
+    __shared__ float smem256[256];
+    __shared__ float warp_buf[8];
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int blocks = K >> 4;
+    if (row >= M) {
+        zero_nvfp4_pad_row(row, m_pad, blocks, tid, x_fp4, x_scales);
+        return;
+    }
+    const int groups = K >> 8;
+    const float* src = input + int64_t(row) * K;
+    const int mod_row = indices[row];
+    const float* shift_ptr = mods + (int64_t(mod_row) * 6 + mod_offset) * K;
+    const float* scale_ptr = mods + (int64_t(mod_row) * 6 + mod_offset + 1) * K;
+
+    float sq = 0.0f;
+    for (int g = 0; g < groups; ++g) {
+        const float x = src[(g << 8) + tid];
+        sq += x * x;
+    }
+    const float inv_rms = rsqrtf(block_reduce_sum_256(sq, warp_buf, tid) / float(K) + 1e-5f);
+
+    for (int g = 0; g < groups; ++g) {
+        const int col = (g << 8) + tid;
+        const float normed = src[col] * inv_rms * norm_weight[col];
+        const float moded = normed * (1.0f + scale_ptr[col]) + shift_ptr[col];
+        const float r = convrot256_hybrid(moded, smem256, tid);
+        emit_group256_nvfp4_swizzled(r, row, g, tid, blocks, inv_act_gscale, x_fp4, x_scales);
+    }
+}
+
+__global__ void bf16_to_fp32_bias_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    const float* __restrict__ bias,
+    float* __restrict__ dst,
+    int m, int n) {
+    const int col4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = blockIdx.y;
+    const int c = col4 * 4;
+    if (row >= m || c >= n) return;
+    const int64_t off = int64_t(row) * n + c;
+    if (c + 3 < n) {
+        const uint2 raw = *reinterpret_cast<const uint2*>(src + off);
+        const __nv_bfloat162 b01 = *reinterpret_cast<const __nv_bfloat162*>(&raw.x);
+        const __nv_bfloat162 b23 = *reinterpret_cast<const __nv_bfloat162*>(&raw.y);
+        const float2 f01 = __bfloat1622float2(b01);
+        const float2 f23 = __bfloat1622float2(b23);
+        const float4 bv = bias ? *reinterpret_cast<const float4*>(bias + c) : make_float4(0.f, 0.f, 0.f, 0.f);
+        *reinterpret_cast<float4*>(dst + off) = make_float4(f01.x + bv.x, f01.y + bv.y, f23.x + bv.z, f23.y + bv.w);
+    } else {
+        for (int j = 0; c + j < n; ++j)
+            dst[off + j] = __bfloat162float(src[off + j]) + (bias ? bias[c + j] : 0.f);
+    }
+}
+
+__global__ void bf16_gated_residual_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    const float* __restrict__ bias,
+    float* __restrict__ residual,
+    const float* __restrict__ mods,
+    const int* __restrict__ indices,
+    int mod_offset, int m, int n) {
+    const int col4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = blockIdx.y;
+    const int c = col4 * 4;
+    if (row >= m || c >= n) return;
+    const int mod_row = indices[row];
+    const float* gptr = mods + (int64_t(mod_row) * 6 + mod_offset) * n + c;
+    const int64_t off = int64_t(row) * n + c;
+    const uint2 raw = *reinterpret_cast<const uint2*>(src + off);
+    const float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+    const float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+    const float4 bv = bias ? *reinterpret_cast<const float4*>(bias + c) : make_float4(0.f, 0.f, 0.f, 0.f);
+    const float4 gv = *reinterpret_cast<const float4*>(gptr);
+    float4 rv = *reinterpret_cast<float4*>(residual + off);
+    rv.x += gv.x * (f01.x + bv.x);
+    rv.y += gv.y * (f01.y + bv.y);
+    rv.z += gv.z * (f23.x + bv.z);
+    rv.w += gv.w * (f23.y + bv.w);
+    *reinterpret_cast<float4*>(residual + off) = rv;
+}
+
+__global__ void bf16_prepare_qkv_kvcache_kernel(
+    const __nv_bfloat16* __restrict__ qkv_bf16,
+    const float* __restrict__ bias,
+    const float* __restrict__ qnorm,
+    const float* __restrict__ knorm,
+    const float* __restrict__ inv,
+    const float* __restrict__ q_positions,
+    __nv_bfloat16* __restrict__ q_rot,
+    __nv_fp8_e4m3* __restrict__ k_out,
+    __nv_fp8_e4m3* __restrict__ v_out,
+    int tokens, bool rope_k) {
+    __shared__ float q_vals[128], k_vals[128], q_sq[128], k_sq[128];
+    const int row = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
+    const int col_q = head * 128 + d;
+    const int col_k = col_q + 7168;
+    const int col_v = col_q + 14336;
+    const int64_t base = int64_t(row) * 21504;
+
+    const float qv = __bfloat162float(qkv_bf16[base + col_q]) + (bias ? bias[col_q] : 0.0f);
+    const float kv = __bfloat162float(qkv_bf16[base + col_k]) + (bias ? bias[col_k] : 0.0f);
+    const float vv = __bfloat162float(qkv_bf16[base + col_v]) + (bias ? bias[col_v] : 0.0f);
+
+    q_sq[d] = qv * qv;
+    k_sq[d] = kv * kv;
+    __syncthreads();
+    for (int s = 64; s > 0; s >>= 1) {
+        if (d < s) { q_sq[d] += q_sq[d + s]; k_sq[d] += k_sq[d + s]; }
+        __syncthreads();
+    }
+    const float qn_val = qv * rsqrtf(q_sq[0] / 128.0f + 1e-5f) * qnorm[d];
+    const float kn_val = kv * rsqrtf(k_sq[0] / 128.0f + 1e-5f) * knorm[d];
+    q_vals[d] = qn_val;
+    k_vals[d] = kn_val;
+    __syncthreads();
+
+    float qr = qn_val;
+    float kr = kn_val;
+    if (d < 96) {
+        const int half_index = d < 48 ? d : d - 48;
+        const float angle = q_positions[row * 3 + half_index / 16] * inv[half_index % 16];
+        float s, c;
+        sincosf(angle, &s, &c);
+        const int other = d < 48 ? d + 48 : d - 48;
+        const float sign = d < 48 ? -1.0f : 1.0f;
+        qr = qr * c + sign * q_vals[other] * s;
+        if (rope_k) kr = kr * c + sign * k_vals[other] * s;
+    }
+    const int64_t dst = (int64_t(head) * tokens + row) * 128 + d;
+    q_rot[dst] = __float2bfloat16_rn(qr);
+    k_out[dst] = __nv_fp8_e4m3(fmaxf(-448.f, fminf(448.f, kr)));
+    v_out[dst] = __nv_fp8_e4m3(fmaxf(-448.f, fminf(448.f, vv)));
+}
+
+__global__ void bf16_swiglu_convrot_nvfp4_swizzled_kernel(
+    const __nv_bfloat16* __restrict__ fc1_bf16,
+    const float* __restrict__ fc1_bias,
+    int M, int m_pad, int K, float inv_act_gscale,
+    uint8_t* __restrict__ x_fp4_out,
+    uint8_t* __restrict__ x_scales_out) {
+    __shared__ float smem256[256];
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int blocks = K >> 4;
+    if (row >= M) {
+        zero_nvfp4_pad_row(row, m_pad, blocks, tid, x_fp4_out, x_scales_out);
+        return;
+    }
+    const int groups = K >> 8;
+    const __nv_bfloat16* gate_ptr = fc1_bf16 + int64_t(row) * (2 * K);
+    const __nv_bfloat16* val_ptr = gate_ptr + K;
+    for (int g = 0; g < groups; ++g) {
+        const int col = (g << 8) + tid;
+        const float gate = __bfloat162float(gate_ptr[col]) + (fc1_bias ? fc1_bias[col] : 0.0f);
+        const float val = __bfloat162float(val_ptr[col]) + (fc1_bias ? fc1_bias[K + col] : 0.0f);
+        const float act = (gate / (1.0f + __expf(-gate))) * val;
+        const float r = convrot256_hybrid(act, smem256, tid);
+        emit_group256_nvfp4_swizzled(r, row, g, tid, blocks, inv_act_gscale, x_fp4_out, x_scales_out);
+    }
+}
+
+__global__ void set_device_scalar_kernel(float* dst, float val) {
+    *dst = val;
+}
+
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+struct Sm120Scratch {
+    Tensor out_bf16;
+    int64_t out_bf16_elems = 0;
+    Tensor x_fp4;
+    int64_t x_fp4_bytes = 0;
+    Tensor x_scales;
+    int64_t x_scales_bytes = 0;
+    Tensor scalars; // [0]=alpha, [1]=beta(0)
+};
+thread_local Sm120Scratch sm120_ws;
+
+struct Nvfp4LtPlan {
+    int m_pad = 0, k = 0, n = 0;
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
+    cublasLtMatmulPreference_t pref = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+    Nvfp4LtPlan() = default;
+    ~Nvfp4LtPlan() {
+        if (pref) cublasLtMatmulPreferenceDestroy(pref);
+        if (lc) cublasLtMatrixLayoutDestroy(lc);
+        if (lb) cublasLtMatrixLayoutDestroy(lb);
+        if (la) cublasLtMatrixLayoutDestroy(la);
+        if (op) cublasLtMatmulDescDestroy(op);
+    }
+    Nvfp4LtPlan(const Nvfp4LtPlan&) = delete;
+    Nvfp4LtPlan& operator=(const Nvfp4LtPlan&) = delete;
+};
+thread_local std::vector<std::unique_ptr<Nvfp4LtPlan>> sm120_plans;
+
+Nvfp4LtPlan& get_sm120_nvfp4_plan(int m_pad, int k, int n,
+                                  const void* sample_w, const void* sample_x, void* sample_out,
+                                  const void* sample_sa, const void* sample_sb,
+                                  const float* alpha_d, const float* beta_d) {
+    for (const auto& p : sm120_plans) {
+        if (p->m_pad == m_pad && p->k == k && p->n == n) return *p;
+    }
+    ensure_lt_ws();
+    auto plan = std::make_unique<Nvfp4LtPlan>();
+    plan->m_pad = m_pad;
+    plan->k = k;
+    plan->n = n;
+    cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+    cublasLtPointerMode_t pm = CUBLASLT_POINTER_MODE_DEVICE;
+    auto sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+    bool ok =
+        cublasLtMatmulDescCreate(&plan->op, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(plan->op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(plan->op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(plan->op, CUBLASLT_MATMUL_DESC_POINTER_MODE, &pm, sizeof(pm)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(plan->op, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(plan->op, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(plan->op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sample_sa, sizeof(sample_sa)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(plan->op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sample_sb, sizeof(sample_sb)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&plan->la, CUDA_R_4F_E2M1, k, n, k) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&plan->lb, CUDA_R_4F_E2M1, k, m_pad, k) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&plan->lc, CUDA_R_16BF, n, m_pad, n) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulPreferenceCreate(&plan->pref) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulPreferenceSetAttribute(plan->pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                             &kLtWsBytes, sizeof(kLtWsBytes)) == CUBLAS_STATUS_SUCCESS;
+    cublasLtMatmulHeuristicResult_t algos[16];
+    int count = 0;
+    if (ok) {
+        ok = cublasLtMatmulAlgoGetHeuristic(int8_lt.value, plan->op, plan->la, plan->lb,
+                                            plan->lc, plan->lc, plan->pref, 16, algos, &count) == CUBLAS_STATUS_SUCCESS && count > 0;
+    }
+    if (!ok) {
+        throw std::runtime_error("cuBLASLt SM120 NVFP4 heuristic failed for " +
+            std::to_string(m_pad) + "x" + std::to_string(k) + "x" + std::to_string(n));
+    }
+    plan->algo = algos[0].algo;
+    if (count > 1 && sample_w && sample_x && sample_out) {
+        cudaEvent_t e0 = nullptr, e1 = nullptr;
+        cudaEventCreate(&e0);
+        cudaEventCreate(&e1);
+        float best_ms = 1e9f;
+        for (int a = 0; a < count; ++a) {
+            if (cublasLtMatmul(int8_lt.value, plan->op, alpha_d, sample_w, plan->la, sample_x, plan->lb,
+                               beta_d, sample_out, plan->lc, sample_out, plan->lc,
+                               &algos[a].algo, int8_ws.lt_ws.data(), kLtWsBytes, nullptr) != CUBLAS_STATUS_SUCCESS)
+                continue;
+            cudaEventRecord(e0, nullptr);
+            for (int it = 0; it < 3; ++it) {
+                cublasLtMatmul(int8_lt.value, plan->op, alpha_d, sample_w, plan->la, sample_x, plan->lb,
+                               beta_d, sample_out, plan->lc, sample_out, plan->lc,
+                               &algos[a].algo, int8_ws.lt_ws.data(), kLtWsBytes, nullptr);
+            }
+            cudaEventRecord(e1, nullptr);
+            cudaEventSynchronize(e1);
+            float ms = 1e9f;
+            cudaEventElapsedTime(&ms, e0, e1);
+            if (ms < best_ms) {
+                best_ms = ms;
+                plan->algo = algos[a].algo;
+            }
+        }
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+    }
+    sm120_plans.emplace_back(std::move(plan));
+    return *sm120_plans.back();
+}
+#endif
+
+} // namespace
+
+bool nvfp4_sm120_tc_available() {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    static int avail = -1;
+    if (avail < 0) {
+        const char* dis = std::getenv("H3_DISABLE_SM120_NVFP4");
+        if (dis && dis[0] == '1') {
+            avail = 0;
+        } else {
+            int dev = 0, major = 0;
+            if (cudaGetDevice(&dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                major >= 12) {
+                avail = 1;
+            } else {
+                avail = 0;
+            }
+        }
+    }
+    return avail == 1;
+#else
+    return false;
+#endif
+}
+
+Tensor h3_nvfp4_swizzle_weight_scales(const Tensor& block_scales_fp8) {
+    if (block_scales_fp8.ndim() != 2 || block_scales_fp8.dtype() != DataType::FP8_E4M3 ||
+        block_scales_fp8.backend() != Backend::CUDA)
+        throw std::invalid_argument("h3_nvfp4_swizzle_weight_scales expects CUDA FP8_E4M3 [N, K/16]");
+    const int n = static_cast<int>(block_scales_fp8.size(0));
+    const int num_groups = static_cast<int>(block_scales_fp8.size(1));
+    const int n_sc = (n + 127) & ~127;
+    const int pad_groups = (num_groups + 3) & ~3;
+    Tensor out({int64_t(n_sc) * pad_groups}, DataType::FP8_E4M3, Backend::CUDA);
+    const int64_t total = int64_t(n_sc) * pad_groups;
+    swizzle_weight_scales_kernel<<<(total + 255) / 256, 256>>>(
+        static_cast<const uint8_t*>(block_scales_fp8.data()),
+        static_cast<uint8_t*>(out.data()),
+        n, n_sc, num_groups, pad_groups);
+    cuda_check(cudaGetLastError());
+    return out;
+}
+
+void h3_convrot_quantize_nvfp4_swizzled(const Tensor& input, Tensor& x_fp4, Tensor& x_scales, float act_gscale) {
+    const int m = static_cast<int>(input.size(0));
+    const int k = static_cast<int>(input.size(1));
+    const int m_pad = (m + 15) & ~15;
+    const int m_scale = (m_pad + 127) & ~127;
+    const float inv_gs = 1.0f / act_gscale;
+    if (input.dtype() == DataType::FP32) {
+        convrot_quantize_nvfp4_swizzled_kernel<float><<<m_scale, 256>>>(
+            static_cast<const float*>(input.data()),
+            static_cast<uint8_t*>(x_fp4.data()),
+            static_cast<uint8_t*>(x_scales.data()),
+            m, m_pad, k, inv_gs);
+    } else if (input.dtype() == DataType::BF16) {
+        convrot_quantize_nvfp4_swizzled_kernel<__nv_bfloat16><<<m_scale, 256>>>(
+            static_cast<const __nv_bfloat16*>(input.data()),
+            static_cast<uint8_t*>(x_fp4.data()),
+            static_cast<uint8_t*>(x_scales.data()),
+            m, m_pad, k, inv_gs);
+    } else {
+        throw std::invalid_argument("h3_convrot_quantize_nvfp4_swizzled expects FP32 or BF16 input");
+    }
+    cuda_check(cudaGetLastError());
+}
+
+void h3_rms_modulate_convrot_nvfp4_swizzled(const Tensor& input, const Tensor& norm_weight,
+                                            const Tensor& mods, const Tensor& indices, int mod_offset,
+                                            Tensor& x_fp4, Tensor& x_scales, float act_gscale) {
+    const int m = static_cast<int>(input.size(0));
+    const int k = static_cast<int>(input.size(1));
+    const int m_pad = (m + 15) & ~15;
+    const int m_scale = (m_pad + 127) & ~127;
+    rms_modulate_convrot_nvfp4_swizzled_kernel<<<m_scale, 256>>>(
+        static_cast<const float*>(input.data()),
+        static_cast<const float*>(norm_weight.data()),
+        static_cast<const float*>(mods.data()),
+        static_cast<const int*>(indices.data()),
+        mod_offset,
+        static_cast<uint8_t*>(x_fp4.data()),
+        static_cast<uint8_t*>(x_scales.data()),
+        m, m_pad, k, 1.0f / act_gscale);
+    cuda_check(cudaGetLastError());
+}
+
+const void* h3_nvfp4_gemm_sm120_raw(const Tensor& x_fp4, const Tensor& x_scales, int m,
+                                    const Tensor& packed_weight,
+                                    const Tensor& swizzled_weight_scales,
+                                    float alpha) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    const int n = static_cast<int>(packed_weight.size(0));
+    const int k = static_cast<int>(packed_weight.size(1)) * 2;
+    const int m_pad = (m + 15) & ~15;
+    const int64_t out_elems = int64_t(m_pad) * n;
+    if (sm120_ws.out_bf16_elems < out_elems) {
+        sm120_ws.out_bf16 = Tensor({out_elems}, DataType::BF16, Backend::CUDA);
+        sm120_ws.out_bf16_elems = out_elems;
+    }
+    if (!sm120_ws.scalars.data()) {
+        sm120_ws.scalars = Tensor({2}, DataType::FP32, Backend::CUDA);
+        cuda_check(cudaMemsetAsync(sm120_ws.scalars.data(), 0, 8, nullptr));
+    }
+    float* alpha_d = static_cast<float*>(sm120_ws.scalars.data());
+    const float* beta_d = alpha_d + 1;
+    set_device_scalar_kernel<<<1, 1>>>(alpha_d, alpha);
+
+    const void* sa_ptr = swizzled_weight_scales.data();
+    const void* sb_ptr = x_scales.data();
+    Nvfp4LtPlan& plan = get_sm120_nvfp4_plan(
+        m_pad, k, n, packed_weight.data(), x_fp4.data(), sm120_ws.out_bf16.data(),
+        sa_ptr, sb_ptr, alpha_d, beta_d);
+    if (cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sa_ptr, sizeof(sa_ptr)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sb_ptr, sizeof(sb_ptr)) != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error("cuBLASLt SM120 NVFP4 scale pointer update failed");
+    }
+    if (cublasLtMatmul(int8_lt.value, plan.op, alpha_d,
+                       packed_weight.data(), plan.la,
+                       x_fp4.data(), plan.lb,
+                       beta_d, sm120_ws.out_bf16.data(), plan.lc,
+                       sm120_ws.out_bf16.data(), plan.lc,
+                       &plan.algo, int8_ws.lt_ws.data(), kLtWsBytes, nullptr) != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error("cuBLASLt SM120 NVFP4 GEMM failed");
+    }
+    return sm120_ws.out_bf16.data();
+#else
+    (void)x_fp4; (void)x_scales; (void)m; (void)packed_weight; (void)swizzled_weight_scales; (void)alpha;
+    throw std::runtime_error("SM120 NVFP4 GEMM requires CUDA 12.8+");
+#endif
+}
+
+void h3_bf16_gated_residual_inplace(const void* src_bf16, const Tensor& bias,
+                                    Tensor& residual, const Tensor& mods,
+                                    const Tensor& indices, int mod_offset) {
+    const int m = static_cast<int>(residual.size(0));
+    const int n = static_cast<int>(residual.size(1));
+    dim3 block(128, 1);
+    dim3 grid(((n / 4) + 127) / 128, m);
+    bf16_gated_residual_kernel<<<grid, block>>>(
+        static_cast<const __nv_bfloat16*>(src_bf16),
+        bias.data() ? static_cast<const float*>(bias.data()) : nullptr,
+        static_cast<float*>(residual.data()),
+        static_cast<const float*>(mods.data()),
+        static_cast<const int*>(indices.data()),
+        mod_offset, m, n);
+    cuda_check(cudaGetLastError());
+}
+
+void h3_bf16_prepare_qkv_kvcache(const void* qkv_bf16, const Tensor& bias,
+                                 const Tensor& qnorm, const Tensor& knorm,
+                                 const Tensor& inv_freq, const Tensor& query_positions,
+                                 Tensor& q_rot_out, Tensor& k_out, Tensor& v_out,
+                                 int tokens, bool rope_k) {
+    bf16_prepare_qkv_kvcache_kernel<<<dim3(tokens, 56), 128>>>(
+        static_cast<const __nv_bfloat16*>(qkv_bf16),
+        bias.data() ? static_cast<const float*>(bias.data()) : nullptr,
+        static_cast<const float*>(qnorm.data()),
+        static_cast<const float*>(knorm.data()),
+        static_cast<const float*>(inv_freq.data()),
+        static_cast<const float*>(query_positions.data()),
+        static_cast<__nv_bfloat16*>(q_rot_out.data()),
+        static_cast<__nv_fp8_e4m3*>(k_out.data()),
+        static_cast<__nv_fp8_e4m3*>(v_out.data()),
+        tokens, rope_k);
+    cuda_check(cudaGetLastError());
+}
+
+void h3_bf16_swiglu_convrot_nvfp4_swizzled(const void* fc1_bf16, const Tensor& fc1_bias,
+                                           int m, int inner_k,
+                                           Tensor& x_fp4_out, Tensor& x_scales_out, float act_gscale) {
+    const int m_pad = (m + 15) & ~15;
+    const int m_scale = (m_pad + 127) & ~127;
+    bf16_swiglu_convrot_nvfp4_swizzled_kernel<<<m_scale, 256>>>(
+        static_cast<const __nv_bfloat16*>(fc1_bf16),
+        fc1_bias.data() ? static_cast<const float*>(fc1_bias.data()) : nullptr,
+        m, m_pad, inner_k, 1.0f / act_gscale,
+        static_cast<uint8_t*>(x_fp4_out.data()),
+        static_cast<uint8_t*>(x_scales_out.data()));
+    cuda_check(cudaGetLastError());
+}
+
+Tensor h3_convrot_linear_nvfp4_sm120_tc(const Tensor& input, const Tensor& packed_weight,
+                                        const Tensor& swizzled_weight_scales, float global_scale,
+                                        const Tensor& bias) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    const int m = static_cast<int>(input.size(0));
+    const int k = static_cast<int>(input.size(1));
+    const int n = static_cast<int>(packed_weight.size(0));
+    const int m_pad = (m + 15) & ~15;
+    const int m_scale = (m_pad + 127) & ~127;
+    const int64_t fp4_bytes = int64_t(m_pad) * (k / 2);
+    const int64_t sc_bytes = int64_t(m_scale) * (k / 16);
+    if (sm120_ws.x_fp4_bytes < fp4_bytes) {
+        sm120_ws.x_fp4 = Tensor({fp4_bytes}, DataType::UINT8, Backend::CUDA);
+        sm120_ws.x_fp4_bytes = fp4_bytes;
+    }
+    if (sm120_ws.x_scales_bytes < sc_bytes) {
+        sm120_ws.x_scales = Tensor({sc_bytes}, DataType::FP8_E4M3, Backend::CUDA);
+        sm120_ws.x_scales_bytes = sc_bytes;
+    }
+    Tensor x_fp4_v = sm120_ws.x_fp4.slice_first_dim(0, fp4_bytes);
+    Tensor x_sc_v = sm120_ws.x_scales.slice_first_dim(0, sc_bytes);
+    constexpr float act_gscale = 1.0f / 16.0f;
+    h3_convrot_quantize_nvfp4_swizzled(input, x_fp4_v, x_sc_v, act_gscale);
+    const void* out_bf16 = h3_nvfp4_gemm_sm120_raw(
+        x_fp4_v, x_sc_v, m, packed_weight, swizzled_weight_scales, global_scale * act_gscale);
+    Tensor out({m, n}, DataType::FP32, Backend::CUDA);
+    dim3 block(128, 1);
+    dim3 grid(((n + 3) / 4 + 127) / 128, m);
+    bf16_to_fp32_bias_kernel<<<grid, block>>>(
+        static_cast<const __nv_bfloat16*>(out_bf16),
+        bias.data() ? static_cast<const float*>(bias.data()) : nullptr,
+        static_cast<float*>(out.data()), m, n);
+    cuda_check(cudaGetLastError());
+    return out;
+#else
+    (void)input; (void)packed_weight; (void)swizzled_weight_scales; (void)global_scale; (void)bias;
+    throw std::runtime_error("SM120 NVFP4 linear requires CUDA 12.8+");
+#endif
+}
+
 } // namespace h3::cuda

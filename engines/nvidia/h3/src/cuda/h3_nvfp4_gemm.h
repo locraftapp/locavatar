@@ -79,4 +79,50 @@ Tensor h3_convrot_linear_nvfp4_int8_tc(const Tensor& input, const Tensor& packed
 void h3_renoise_inplace_gpu(Tensor& x, const Tensor& velocity,
                             float sigma, float sigma_next, uint64_t seed, uint64_t step_salt);
 
+// ============================================================================
+// Blackwell SM 12.0+ native hardware NVFP4 (CUDA_R_4F_E2M1 + VEC16_UE4M3) path
+// ============================================================================
+
+// True on Blackwell SM 12.0+ with CUDA 12.8+ unless H3_DISABLE_SM120_NVFP4=1.
+bool nvfp4_sm120_tc_available();
+
+// Swizzles linear FP8 block-16 scales [N, K/16] into Blackwell SWIZZLE_32_4_4 layout once.
+Tensor h3_nvfp4_swizzle_weight_scales(const Tensor& block_scales_fp8);
+
+// Single-pass register-only ConvRot-256 + Block-16 NVFP4 + SWIZZLE_32_4_4 quantization.
+void h3_convrot_quantize_nvfp4_swizzled(const Tensor& input, Tensor& x_fp4, Tensor& x_scales, float act_gscale);
+
+// Single-pass fused RMSNorm + AdaLN Modulate + ConvRot-256 + Block-16 NVFP4 + SWIZZLE_32_4_4.
+void h3_rms_modulate_convrot_nvfp4_swizzled(const Tensor& input, const Tensor& norm_weight,
+                                            const Tensor& mods, const Tensor& indices, int mod_offset,
+                                            Tensor& x_fp4, Tensor& x_scales, float act_gscale);
+
+// Autotuned Blackwell cuBLASLt native NVFP4 GEMM writing BF16 [m_pad, N] into reusable scratch.
+const void* h3_nvfp4_gemm_sm120_raw(const Tensor& x_fp4, const Tensor& x_scales, int m,
+                                    const Tensor& packed_weight,
+                                    const Tensor& swizzled_weight_scales,
+                                    float alpha);
+
+// Fused BF16 epilogue: gated residual add directly into FP32 `residual` [M, N].
+void h3_bf16_gated_residual_inplace(const void* src_bf16, const Tensor& bias,
+                                    Tensor& residual, const Tensor& mods,
+                                    const Tensor& indices, int mod_offset);
+
+// Fused BF16 epilogue: QKV [M, 21504] -> QK-RMSNorm + 3D MRoPE(Q) + FP8 K & V.
+void h3_bf16_prepare_qkv_kvcache(const void* qkv_bf16, const Tensor& bias,
+                                 const Tensor& qnorm, const Tensor& knorm,
+                                 const Tensor& inv_freq, const Tensor& query_positions,
+                                 Tensor& q_rot_out, Tensor& k_out, Tensor& v_out,
+                                 int tokens, bool rope_k);
+
+// Fused BF16 epilogue: FC1 [M, 2*K] -> bias + SwiGLU + ConvRot-256 + Block-16 NVFP4 + SWIZZLE_32_4_4.
+void h3_bf16_swiglu_convrot_nvfp4_swizzled(const void* fc1_bf16, const Tensor& fc1_bias,
+                                           int m, int inner_k,
+                                           Tensor& x_fp4_out, Tensor& x_scales_out, float act_gscale);
+
+// Standalone Blackwell native NVFP4 linear (returns FP32 [M, N] for prefill / generic path).
+Tensor h3_convrot_linear_nvfp4_sm120_tc(const Tensor& input, const Tensor& packed_weight,
+                                        const Tensor& swizzled_weight_scales, float global_scale,
+                                        const Tensor& bias);
+
 } // namespace h3::cuda

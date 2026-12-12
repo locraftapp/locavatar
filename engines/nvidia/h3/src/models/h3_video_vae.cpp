@@ -1,6 +1,7 @@
 #include "h3_video_vae.h"
 #include "core/ops.h"
 #include "cuda/h3_kernels.h"
+#include "cuda/flash_attention.h"
 #include "cuda/h3_nvfp4_gemm.h"
 #include "cuda/h3_conv.h"
 #include "cuda/kernels.h"
@@ -399,19 +400,137 @@ Tensor H3VideoVAE::decode_chunk(const Tensor& latents, const Progress& progress,
     copy_cuda(hidden.data(), rows.data(), rows.size_bytes());
     copy_cuda(static_cast<float*>(hidden.data()) + count * 2048, registers.data(), registers.size_bytes());
     rows = Tensor(); registers = Tensor();
-    Tensor positions = zeros({count + 5, 3}, DataType::FP32, Backend::CPU);
-    auto* pos = static_cast<float*>(positions.data());
-    constexpr double two_pi = 6.28318530717958647692;
-    for (int ft = 0; ft < t; ++ft) for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
-        const int row = (ft * h + y) * w + x;
-        pos[row * 3] = float((2 * ((ft + 0.5) / t) - 1) * two_pi);
-        pos[row * 3 + 1] = float((2 * ((y + 0.5) / h) - 1) * two_pi);
-        pos[row * 3 + 2] = float((2 * ((x + 0.5) / w) - 1) * two_pi);
+    Tensor positions, inv;
+    if (fast_scratch_.t == t && fast_scratch_.h == h && fast_scratch_.w == w &&
+        fast_scratch_.positions.data() && fast_scratch_.inv.data()) {
+        positions = fast_scratch_.positions;
+        inv = fast_scratch_.inv;
+    } else {
+        positions = zeros({count + 5, 3}, DataType::FP32, Backend::CPU);
+        auto* pos = static_cast<float*>(positions.data());
+        constexpr double two_pi = 6.28318530717958647692;
+        for (int ft = 0; ft < t; ++ft) for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+            const int row = (ft * h + y) * w + x;
+            pos[row * 3] = float((2 * ((ft + 0.5) / t) - 1) * two_pi);
+            pos[row * 3 + 1] = float((2 * ((y + 0.5) / h) - 1) * two_pi);
+            pos[row * 3 + 2] = float((2 * ((x + 0.5) / w) - 1) * two_pi);
+        }
+        inv = Tensor({8}, DataType::FP32, Backend::CPU);
+        for (int i = 0; i < 8; ++i) static_cast<float*>(inv.data())[i] = float(std::pow(100.0, -double(i) / 8));
+        inv = inv.to_cuda(); positions = positions.to_cuda();
+        fast_scratch_.t = t; fast_scratch_.h = h; fast_scratch_.w = w;
+        fast_scratch_.positions = positions; fast_scratch_.inv = inv;
     }
-    Tensor inv({8}, DataType::FP32, Backend::CPU);
-    for (int i = 0; i < 8; ++i) static_cast<float*>(inv.data())[i] = float(std::pow(100.0, -double(i) / 8));
-    inv = inv.to_cuda(); positions = positions.to_cuda();
-    for (int i = 0; i < decoder_blocks_; ++i) {
+
+    static const bool disable_fast_vae_bf16 = []() {
+        const char* e = std::getenv("H3_DISABLE_FAST_VAE_BF16");
+        return e && e[0] == '1';
+    }();
+    static const bool disable_vae_sage = []() {
+        const char* e = std::getenv("H3_DISABLE_VAE_SAGE");
+        return e && e[0] == '1';
+    }();
+    const bool use_fast_bf16 = fast_decoder_ && !disable_fast_vae_bf16 &&
+                               std::string(cuda::linear_math_mode()) != "fp32";
+    if (use_fast_bf16) {
+        const int n_tokens = count + 5;
+        const int n_pad = (n_tokens + 15) & ~15;
+        auto& fs = fast_scratch_;
+        if (fs.tokens != n_tokens || !fs.ff_bf16.data()) {
+            fs.tokens = n_tokens;
+            fs.norm_bf16   = Tensor({n_tokens, 2048}, DataType::BF16, Backend::CUDA);
+            fs.qkv_bf16    = Tensor({n_pad, 6144}, DataType::BF16, Backend::CUDA);
+            fs.q_bf16      = Tensor({32, n_tokens, 64}, DataType::BF16, Backend::CUDA);
+            fs.k_bf16      = Tensor({32, n_tokens, 64}, DataType::BF16, Backend::CUDA);
+            fs.v_bf16      = Tensor({32, n_tokens, 64}, DataType::BF16, Backend::CUDA);
+            fs.branch_bf16 = Tensor({n_pad, 2048}, DataType::BF16, Backend::CUDA);
+            fs.ff_bf16     = Tensor({n_pad, 16384}, DataType::BF16, Backend::CUDA);
+            fs.act_bf16    = Tensor({n_tokens, 8192}, DataType::BF16, Backend::CUDA);
+        }
+        const bool use_sage = !disable_vae_sage && std::string(cuda::attention_backend()) == "sage-int8";
+        const bool use_fp8 = cache_weights_ && cuda::h3_fp8_vae_gemm_available();
+        auto load_fp8_w = [&](const std::string& key, const Tensor& w_bf16) -> const std::pair<Tensor, float>& {
+            auto it = fs.fp8_weights.find(key);
+            if (it != fs.fp8_weights.end()) return it->second;
+            Tensor w_fp8;
+            float sc = 1.0f;
+            cuda::h3_quantize_bf16_to_fp8_weight(w_bf16, w_fp8, sc);
+            // Release redundant BF16 weight copy from device_weights_ once FP8 is cached.
+            device_weights_.erase(key);
+            return fs.fp8_weights.emplace(key, std::make_pair(std::move(w_fp8), sc)).first->second;
+        };
+        auto run_gemm = [&](const Tensor& x_bf16, const std::string& w_key, const std::function<Tensor()>& load_w, Tensor& out_pad) {
+            if (use_fp8) {
+                auto it = fs.fp8_weights.find(w_key);
+                if (it != fs.fp8_weights.end()) {
+                    cuda::h3_bf16_x_fp8_gemm_into(x_bf16, it->second.first, it->second.second, out_pad);
+                    return;
+                }
+                const auto& [w_fp8, sc] = load_fp8_w(w_key, load_w());
+                cuda::h3_bf16_x_fp8_gemm_into(x_bf16, w_fp8, sc, out_pad);
+            } else {
+                cuda::h3_bf16_gemm_into(x_bf16, load_w(), out_pad);
+            }
+        };
+        Tensor qkv_view = fs.qkv_bf16.slice_first_dim(0, n_tokens);
+        Tensor branch_view = fs.branch_bf16.slice_first_dim(0, n_tokens);
+        Tensor ff_view = fs.ff_bf16.slice_first_dim(0, n_tokens);
+        for (int i = 0; i < decoder_blocks_; ++i) {
+            const auto prefix = "decoder.transformer_blocks." + std::to_string(i);
+            const std::string w_key = prefix + ".attn.fused_qkv.weight";
+            const std::string b_key = prefix + ".attn.fused_qkv.bias:float";
+            Tensor qkv_b;
+            auto bi = cache_weights_ ? device_weights_.find(b_key) : device_weights_.end();
+            if (bi != device_weights_.end()) {
+                qkv_b = bi->second;
+            } else {
+                auto bq = weights_.get_tensor_as_float(prefix + ".attn.to_q.bias").to_cuda();
+                auto bk = weights_.get_tensor_as_float(prefix + ".attn.to_k.bias").to_cuda();
+                auto bv = weights_.get_tensor_as_float(prefix + ".attn.to_v.bias").to_cuda();
+                qkv_b = Tensor({bq.size(0) * 3}, DataType::FP32, Backend::CUDA);
+                const size_t b_bytes = bq.size_bytes();
+                copy_cuda(qkv_b.data(), bq.data(), b_bytes);
+                copy_cuda(static_cast<char*>(qkv_b.data()) + b_bytes, bk.data(), b_bytes);
+                copy_cuda(static_cast<char*>(qkv_b.data()) + 2 * b_bytes, bv.data(), b_bytes);
+                if (cache_weights_) device_weights_[b_key] = qkv_b;
+            }
+            auto load_qkv_w = [&]() -> Tensor {
+                auto wi = cache_weights_ ? device_weights_.find(w_key) : device_weights_.end();
+                if (wi != device_weights_.end()) return wi->second;
+                auto wq = weights_.get_tensor(prefix + ".attn.to_q.weight").to_cuda();
+                auto wk = weights_.get_tensor(prefix + ".attn.to_k.weight").to_cuda();
+                auto wv = weights_.get_tensor(prefix + ".attn.to_v.weight").to_cuda();
+                Tensor qkv_w({wq.size(0) * 3, wq.size(1)}, wq.dtype(), Backend::CUDA);
+                const size_t w_bytes = wq.size_bytes();
+                copy_cuda(qkv_w.data(), wq.data(), w_bytes);
+                copy_cuda(static_cast<char*>(qkv_w.data()) + w_bytes, wk.data(), w_bytes);
+                copy_cuda(static_cast<char*>(qkv_w.data()) + 2 * w_bytes, wv.data(), w_bytes);
+                if (cache_weights_ && !use_fp8) device_weights_[w_key] = qkv_w;
+                return qkv_w;
+            };
+            // Attention sub-block (FP8/BF16 GEMMs + fused norm/bias/RoPE + Sage/Flash BF16 + FP32 residual)
+            cuda::h3_rms_norm_to_bf16(hidden, load_float(prefix + ".norm1.weight"), fs.norm_bf16);
+            run_gemm(fs.norm_bf16, w_key, load_qkv_w, fs.qkv_bf16);
+            cuda::h3_vae_prepare_qkv_bf16(qkv_view, qkv_b, inv, positions, fs.q_bf16, fs.k_bf16, fs.v_bf16);
+            Tensor attended_bf16 = use_sage
+                ? cuda::sage_attention_heads_bf16_output(fs.q_bf16, fs.k_bf16, fs.v_bf16)
+                : cuda::flash_attention_heads_bf16_output(fs.q_bf16, fs.k_bf16, fs.v_bf16);
+            const std::string out_w_key = prefix + ".attn.to_out.weight";
+            run_gemm(attended_bf16, out_w_key, [&]() { return load_weight(out_w_key); }, fs.branch_bf16);
+            cuda::h3_scaled_residual_bias_bf16_inplace(
+                hidden, branch_view, load_float(prefix + ".attn.to_out.bias"), load_float(prefix + ".scale1"));
+            // FFN sub-block (FP8/BF16 GEMMs + fused norm/bias/SwiGLU + FP32 residual)
+            cuda::h3_rms_norm_to_bf16(hidden, load_float(prefix + ".norm2.weight"), fs.norm_bf16);
+            const std::string w1_key = prefix + ".ff.w1.weight";
+            run_gemm(fs.norm_bf16, w1_key, [&]() { return load_weight(w1_key); }, fs.ff_bf16);
+            cuda::h3_swiglu_bias_bf16(ff_view, load_float(prefix + ".ff.w1.bias"), fs.act_bf16, true);
+            const std::string w2_key = prefix + ".ff.w2.weight";
+            run_gemm(fs.act_bf16, w2_key, [&]() { return load_weight(w2_key); }, fs.branch_bf16);
+            cuda::h3_scaled_residual_bias_bf16_inplace(
+                hidden, branch_view, load_float(prefix + ".ff.w2.bias"), load_float(prefix + ".scale2"));
+            if (progress) progress(i, hidden);
+        }
+    } else for (int i = 0; i < decoder_blocks_; ++i) {
         const auto prefix = "decoder.transformer_blocks." + std::to_string(i);
         auto normalized_hidden = norm(hidden, prefix + ".norm1");
         Tensor qkv;
@@ -470,13 +589,10 @@ Tensor H3VideoVAE::decode_chunk(const Tensor& latents, const Progress& progress,
         hidden = cuda::scaled_residual(hidden, branch, load_float(prefix + ".scale2"));
         if (progress) progress(i, hidden);
     }
-    auto normalized = ops::layer_norm(hidden, load_float("decoder.norm_out.weight"), load_float("decoder.norm_out.bias"), 1e-5f);
+    auto normalized = ops::layer_norm(hidden.slice_first_dim(0, count), load_float("decoder.norm_out.weight"), load_float("decoder.norm_out.bias"), 1e-5f);
     hidden = Tensor();
-    auto all_patches = project(normalized, "decoder.proj_out");
+    auto patches = project(normalized, "decoder.proj_out");
     normalized = Tensor();
-    Tensor patches({count, 3072}, DataType::FP32, Backend::CUDA);
-    copy_cuda(patches.data(), all_patches.data(), patches.size_bytes());
-    all_patches = Tensor();
     return cuda::vae_unpatchify_pixels(patches, t, h, w, finalize);
 }
 

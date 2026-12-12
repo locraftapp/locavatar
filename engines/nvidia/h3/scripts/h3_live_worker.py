@@ -133,6 +133,7 @@ class NanoVSRGpuUpscaler:
         self.torch = torch
         self.F = F
         self.device = torch.device(device)
+        torch.backends.cudnn.benchmark = True
         st = self._load_st(weights_path)
 
         def fold_bn(bn_prefix: str, kernel):
@@ -163,6 +164,21 @@ class NanoVSRGpuUpscaler:
                 st[f"{prefix}.bias"].to(self.device, torch.float16),
             )
 
+        def fold_rgb_downsample(weight):
+            # Exact match to vidu-s3/src/models/nanovsr.cpp:fold_rgb_downsample().
+            # Folds 2x2 average pooling + PixelShuffle(2) into conv_last so 2x runs at 2x resolution (4x fewer pixels).
+            out_c, in_c = weight.shape[0], weight.shape[1]
+            folded = torch.zeros((out_c, in_c, 4, 3, 3), dtype=weight.dtype)
+            for py in range(2):
+                for px in range(2):
+                    for ky in range(3):
+                        for kx in range(3):
+                            y = py + ky + 1
+                            x = px + kx + 1
+                            phase = (y % 2) * 2 + (x % 2)
+                            folded[:, :, phase, y // 2, x // 2] += 0.25 * weight[:, :, ky, kx]
+            return folded.flatten(1, 2)
+
         self.extract = fuse_rep("feat_extract")
         self.fwd = [fuse_rep(f"forward_net.{i}") for i in range(12)]
         self.bwd = [fuse_rep(f"backward_net.{i}") for i in range(12)]
@@ -170,8 +186,15 @@ class NanoVSRGpuUpscaler:
         self.up1 = conv_wb("upsample1.conv")
         self.up2 = conv_wb("upsample2.conv")
         self.last = conv_wb("conv_last")
+        w_last_2x = fold_rgb_downsample(st["conv_last.weight"])
+        self.last_2x = (
+            w_last_2x.to(self.device, torch.float16).contiguous(memory_format=torch.channels_last),
+            st["conv_last.bias"].to(self.device, torch.float16),
+        )
         self.p1 = st["upsample1.prelu.weight"].to(self.device, torch.float16)
         self.p2 = st["upsample2.prelu.weight"].to(self.device, torch.float16)
+        self.p2_per_phase = self.p2 if self.p2.numel() == 1 else self.p2.repeat_interleave(4)
+        self._pinned_out = None
 
     def _load_st(self, path: Path) -> dict:
         torch = self.torch
@@ -193,22 +216,28 @@ class NanoVSRGpuUpscaler:
 
     def upscale(self, rgb_bytes: bytes, count: int, src_w: int, src_h: int, scale: int) -> bytes:
         torch, F = self.torch, self.F
-        rgb_u8 = np.frombuffer(rgb_bytes, dtype=np.uint8).copy().reshape(count, src_h, src_w, 3)
-        out_u8 = np.empty((count, src_h * scale, src_w * scale, 3), dtype=np.uint8)
+        dst_h, dst_w = src_h * scale, src_w * scale
+        # Read-only zero-copy tensor from bytes (no extra CPU copy, no numpy warning)
+        src_cpu = torch.frombuffer(bytearray(rgb_bytes), dtype=torch.uint8).view(count, src_h, src_w, 3)
+        if self._pinned_out is None or tuple(self._pinned_out.shape) != (count, dst_h, dst_w, 3):
+            self._pinned_out = torch.empty((count, dst_h, dst_w, 3), dtype=torch.uint8, pin_memory=True)
 
         def conv2d(x, wb):
             w, b = wb
             p = w.shape[2] // 2
             return F.conv2d(x, w, b, padding=p)
 
+        # Process full 17-frame streaming chunks in one pass, with N=1 spatial upsample
+        # to keep peak PyTorch VRAM under ~900 MiB alongside H3 DiT.
+        chunk_len = 17
         with torch.inference_mode():
-            for start in range(0, count, 15):
-                end = min(count, start + 15)
-                chunk = torch.from_numpy(rgb_u8[start:end]).to(self.device, non_blocking=True)
+            for start in range(0, count, chunk_len):
+                end = min(count, start + chunk_len)
+                L = end - start
+                chunk = src_cpu[start:end].to(self.device, non_blocking=True)
                 x = (chunk.permute(0, 3, 1, 2).to(torch.float16) * (1.0 / 255.0)).contiguous(
                     memory_format=torch.channels_last
                 )
-                L = x.shape[0]
                 feats = F.leaky_relu(conv2d(x, self.extract), 0.1, inplace=True)
 
                 ctx_f = [None] * L
@@ -228,25 +257,24 @@ class NanoVSRGpuUpscaler:
                     ctx_b[i] = h
                     prev = h
 
+                out_gpu = torch.empty((L, dst_h, dst_w, 3), dtype=torch.uint8, device=self.device)
                 for i in range(L):
                     joined = torch.cat([ctx_f[i], ctx_b[i]], dim=1)
                     h = conv2d(joined, self.fusion)
                     h = F.prelu(F.pixel_shuffle(conv2d(h, self.up1), 2), self.p1)
-                    h = F.prelu(F.pixel_shuffle(conv2d(h, self.up2), 2), self.p2)
-                    y4 = conv2d(h, self.last)
                     if scale == 2:
-                        y = F.avg_pool2d(y4, 2, 2) + F.interpolate(
+                        h = F.prelu(conv2d(h, self.up2), self.p2_per_phase)
+                        y = conv2d(h, self.last_2x) + F.interpolate(
                             x[i : i + 1], scale_factor=2, mode="bilinear", align_corners=False
                         )
                     else:
-                        y = y4 + F.interpolate(
+                        h = F.prelu(F.pixel_shuffle(conv2d(h, self.up2), 2), self.p2)
+                        y = conv2d(h, self.last) + F.interpolate(
                             x[i : i + 1], scale_factor=scale, mode="bilinear", align_corners=False
                         )
-                    out_u8[start + i] = (
-                        (y.clamp_(0.0, 1.0) * 255.0).round().to(torch.uint8)[0].permute(1, 2, 0).cpu().numpy()
-                    )
-            torch.cuda.synchronize(self.device)
-        return out_u8.tobytes()
+                    out_gpu[i] = (y.clamp_(0.0, 1.0) * 255.0).round().to(torch.uint8)[0].permute(1, 2, 0)
+                self._pinned_out[start:end].copy_(out_gpu, non_blocking=False)
+        return memoryview(self._pinned_out.numpy()).tobytes()
 
 
 def upscale_rgb_bilinear(rgb: bytes, count: int, src_w: int, src_h: int, dst_w: int, dst_h: int) -> bytes:
@@ -282,6 +310,7 @@ def main() -> None:
     ap.add_argument("--h3-math-mode", default="auto")
     ap.add_argument("--h3-attention", default="sage-int8")
     ap.add_argument("--force-vae", action="store_true", default=False)
+    ap.add_argument("--no-reuse-last-step-kv", action="store_true", default=False)
     ap.add_argument("--nanovsr", type=Path, default=None)
     ap.add_argument("--weight-cache", type=Path, default=None)
     args, _unknown = ap.parse_known_args()
@@ -352,6 +381,18 @@ def main() -> None:
     ra.prompt = base_prompt
     ra.ic = False
 
+    # Choose single-tile FAST8 VAE size automatically based on GPU VRAM
+    vram_gib = 24.0
+    try:
+        import torch as _t
+        if _t.cuda.is_available():
+            vram_gib = _t.cuda.get_device_properties(0).total_memory / (1024.0 ** 3)
+    except Exception:
+        pass
+    max_lat = max(width // 16, height // 16)
+    max_tile = 64 if vram_gib >= 26.0 else (48 if vram_gib >= 22.0 else 32)
+    auto_vae_tile = min(max_tile, max(16, ((max_lat + 15) // 16) * 16)) if max_lat <= max_tile else 16
+
     base_request: dict = {
         "prompt": base_prompt,
         "width": width,
@@ -367,7 +408,8 @@ def main() -> None:
         "math_mode": math_mode,
         "attention_backend": args.h3_attention,
         "qwen_weight_loading": "mmap",
-        "video_vae_tile_size": 32 if max(width // 16, height // 16) <= 32 else 16,
+        "video_vae_tile_size": auto_vae_tile,
+        "reuse_last_step_kv": (not args.no_reuse_last_step_kv),
         "dit_weight_cache_mib": 12288,
         "dit_weight_cache_reserve_mib": 7680,
         "mlp_chunk_rows": 1024,
@@ -500,14 +542,14 @@ def main() -> None:
                 if ev_type == "chunk":
                     rgb_bytes_len = int(ev["rgb_bytes"])
                     chunk_frames = int(ev["frames"])
-                    remaining = rgb_bytes_len
-                    buf = bytearray()
-                    while remaining > 0:
-                        part = daemon.stdout.read(remaining)
-                        if not part:
+                    buf = bytearray(rgb_bytes_len)
+                    mv = memoryview(buf)
+                    got = 0
+                    while got < rgb_bytes_len:
+                        n = daemon.stdout.readinto(mv[got:])
+                        if not n:
                             raise RuntimeError("Unexpected EOF reading chunk RGB from h3_stream_daemon")
-                        buf.extend(part)
-                        remaining -= len(part)
+                        got += n
                     chunk_rgb = bytes(buf)
 
                     with cancel_lock:

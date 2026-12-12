@@ -62,6 +62,12 @@ private:
     bool host_preload_mapped_ = false;
     size_t host_preload_mapped_page_bytes_ = 0;
     size_t host_preload_bytes_ = 0, host_preload_remaining_bytes_ = 0, host_preload_hits_ = 0;
+    struct FastVaeScratch {
+        int t = 0, h = 0, w = 0, tokens = 0;
+        Tensor positions, inv;
+        Tensor norm_bf16, qkv_bf16, q_bf16, k_bf16, v_bf16, branch_bf16, ff_bf16, act_bf16;
+        std::unordered_map<std::string, std::pair<Tensor, float>> fp8_weights;
+    } fast_scratch_;
     Tensor load_weight(const std::string& name);
     Tensor project(const Tensor& x, const std::string& prefix);
     Tensor norm(const Tensor& x, const std::string& prefix);

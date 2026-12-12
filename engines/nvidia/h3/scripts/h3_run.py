@@ -141,6 +141,17 @@ def build_request(args: argparse.Namespace, out: Path) -> tuple[Path, bool]:
     ra.prompt = args.prompt.strip()
     ra.ic = False
 
+    vram_gib = 24.0
+    try:
+        import torch as _t
+        if _t.cuda.is_available():
+            vram_gib = _t.cuda.get_device_properties(0).total_memory / (1024.0 ** 3)
+    except Exception:
+        pass
+    max_lat = max(args.width // 16, args.height // 16)
+    max_tile = 64 if vram_gib >= 26.0 else (48 if vram_gib >= 22.0 else 32)
+    auto_vae_tile = min(max_tile, max(16, ((max_lat + 15) // 16) * 16)) if max_lat <= max_tile else 16
+
     request: dict = {
         "prompt": args.prompt.strip(),
         "width": args.width,
@@ -158,7 +169,7 @@ def build_request(args: argparse.Namespace, out: Path) -> tuple[Path, bool]:
         "math_mode": math_mode,
         "attention_backend": args.attention_backend,
         "qwen_weight_loading": "mmap",
-        "video_vae_tile_size": 16,
+        "video_vae_tile_size": auto_vae_tile,
         "dit_weight_cache_mib": args.dit_weight_cache_mib,
         "dit_weight_cache_reserve_mib": args.dit_weight_cache_reserve_mib,
         "mlp_chunk_rows": args.mlp_chunk_rows,

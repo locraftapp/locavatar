@@ -852,3 +852,130 @@ void launch_quant_qk_per_thread_int8(
 }
 
 } // namespace jasna_ltx::sage_attention
+
+namespace {
+__global__ void extract_k_anchor_vec_kernel(const nv_bfloat16 *__restrict__ k_in,
+                                            const int *__restrict__ anchor_indices,
+                                            float *__restrict__ anchor_vec_out,
+                                            int Lk) {
+  const int h = blockIdx.x;
+  const int d = threadIdx.x;
+  const int idx = anchor_indices[h];
+  if (idx >= 0 && idx < Lk) {
+    anchor_vec_out[h * 128 + d] =
+        static_cast<float>(k_in[(static_cast<int64_t>(h) * Lk + idx) * 128 + d]);
+  } else {
+    anchor_vec_out[h * 128 + d] = 0.0f;
+  }
+}
+
+// Fused Q + K-tail (C=128, BLKQ=128, WARPQ=32, BLKK=128, WARPK=128, ROTATION=128)
+// using pre-extracted per-head anchor_vec [H, 128] FP32.
+__global__ void quant_qk_tail_c128_kernel(
+    const nv_bfloat16 *__restrict__ q_in, int8_t *__restrict__ q_out,
+    float *__restrict__ q_sc, const nv_bfloat16 *__restrict__ k_tail_in,
+    int8_t *__restrict__ k_out_full, float *__restrict__ k_sc_full,
+    const float *__restrict__ anchor_vec, int Lq, int k_prefix_full,
+    int tail_len, int total_Lk, int q_oblk, int q_sc_per_h, int k_sc_per_h) {
+  const int h = blockIdx.y;
+  if (blockIdx.x < q_oblk) {
+    const int64_t q_off = static_cast<int64_t>(h) * Lq * 128;
+    process_q<nv_bfloat16, 4, 128, 32, 1, 128, true>(
+        q_in + q_off, q_out + q_off, q_sc + h * q_sc_per_h, blockIdx.x, Lq, 128, 128);
+    return;
+  }
+  const int local_oblk = blockIdx.x - q_oblk;
+  const int global_oblk = (k_prefix_full >> 7) + local_oblk;
+  const int lane = threadIdx.x & 31;
+  const int wid = threadIdx.x >> 5;
+  const int otld = wid;
+  const int ch = lane << 2;
+
+  const nv_bfloat16 *k_head = k_tail_in + static_cast<int64_t>(h) * tail_len * 128;
+  int8_t *k_out_head = k_out_full + static_cast<int64_t>(h) * total_Lk * 128;
+  float *k_sc_head = k_sc_full + static_cast<int64_t>(h) * k_sc_per_h;
+  const float4 b4 = *reinterpret_cast<const float4 *>(anchor_vec + h * 128 + ch);
+  const float bias[4] = {b4.x, b4.y, b4.z, b4.w};
+
+  float v[32 * 4];
+#pragma unroll
+  for (int i = 0; i < 32 * 4; ++i) v[i] = 0.f;
+
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+      const int n_local = local_oblk * 128 + j * 8 + otld * 2 + p;
+      const int vi = (j * 2 + p) * 4;
+      if (n_local < tail_len) {
+        VectorLoader4<nv_bfloat16>::load(&k_head[static_cast<int64_t>(n_local) * 128 + ch], &v[vi]);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) v[vi + c] -= bias[c];
+      }
+    }
+  }
+
+  float mx = 0.f;
+#pragma unroll
+  for (int j = 0; j < 32; ++j) {
+    convrot128(&v[j * 4]);
+    mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v[j * 4]), fabsf(v[j * 4 + 1])),
+                         fmaxf(fabsf(v[j * 4 + 2]), fabsf(v[j * 4 + 3]))));
+  }
+  mx = warp_reduce_fmax(mx);
+  const float sc = mx / 127.f + 1e-7f;
+  const float inv_sc = 1.f / sc;
+
+  if (lane == 0) k_sc_head[global_oblk * 4 + otld] = sc;
+
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+      const int n_local = local_oblk * 128 + j * 8 + otld * 2 + p;
+      const int vi = (j * 2 + p) * 4;
+      if (n_local < tail_len) {
+        const int n_global = k_prefix_full + n_local;
+        store4_i8(&k_out_head[static_cast<int64_t>(n_global) * 128 + ch],
+                  quant_int8_rcp(v[vi], inv_sc),
+                  quant_int8_rcp(v[vi + 1], inv_sc),
+                  quant_int8_rcp(v[vi + 2], inv_sc),
+                  quant_int8_rcp(v[vi + 3], inv_sc));
+      }
+    }
+  }
+}
+} // namespace
+
+namespace jasna_ltx::sage_attention {
+void launch_extract_k_anchor_vec(const void *k_bf16, const void *anchor_indices,
+                                 float *anchor_vec_out, int H, int Lk,
+                                 cudaStream_t stream) {
+  extract_k_anchor_vec_kernel<<<H, 128, 0, stream>>>(
+      static_cast<const nv_bfloat16 *>(k_bf16),
+      static_cast<const int *>(anchor_indices), anchor_vec_out, Lk);
+  cudaError_t err = cudaGetLastError();
+  if (err != cudaSuccess)
+    throw std::runtime_error(std::string("extract_k_anchor_vec failed: ") + cudaGetErrorString(err));
+}
+
+void launch_quant_qk_tail_c128_int8(
+    const void *q_bf16, void *q_int8, void *q_scale,
+    const void *k_tail_bf16, void *k_int8_full, void *k_scale_full,
+    const float *anchor_vec, int H, int Lq, int k_prefix_full, int tail_len,
+    int total_Lk, cudaStream_t stream) {
+  const int q_oblk = ((Lq + 127) / 128) * 4;
+  const int k_tail_oblk = (tail_len + 127) / 128;
+  const int q_sc_per_h = q_oblk * 8;
+  const int k_sc_per_h = ((total_Lk + 127) / 128) * 4;
+  dim3 g(q_oblk + k_tail_oblk, H, 1);
+  quant_qk_tail_c128_kernel<<<g, 128, 0, stream>>>(
+      static_cast<const nv_bfloat16 *>(q_bf16), static_cast<int8_t *>(q_int8),
+      static_cast<float *>(q_scale), static_cast<const nv_bfloat16 *>(k_tail_bf16),
+      static_cast<int8_t *>(k_int8_full), static_cast<float *>(k_scale_full),
+      anchor_vec, Lq, k_prefix_full, tail_len, total_Lk, q_oblk, q_sc_per_h, k_sc_per_h);
+  cudaError_t err = cudaGetLastError();
+  if (err != cudaSuccess)
+    throw std::runtime_error(std::string("quant_qk_tail_c128 failed: ") + cudaGetErrorString(err));
+}
+} // namespace jasna_ltx::sage_attention
