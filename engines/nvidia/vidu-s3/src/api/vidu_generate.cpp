@@ -20,6 +20,7 @@
 #include <mutex>
 #include <optional>
 #include <openssl/sha.h>
+#include <set>
 #include <thread>
 
 namespace {
@@ -1035,9 +1036,6 @@ int batch_daemon(Options args) {
     const vidu::AvatarMiniBundle bundle(args.root);
     int device = 0;
     cuda_check(cudaGetDevice(&device));
-    int managed = 0;
-    cuda_check(cudaDeviceGetAttribute(&managed, cudaDevAttrConcurrentManagedAccess, device));
-    if (!managed) throw std::runtime_error("Batch daemon needs CUDA concurrent managed memory");
 
     struct CachedPrompt {
         std::vector<Caption> segments;
@@ -1047,39 +1045,65 @@ int batch_daemon(Options args) {
     };
     std::map<std::string, CachedPrompt> prompt_cache;
 
-    bool models_loaded = false;
+    struct PendingRefine {
+        Options run_opt;
+        std::string prompt_key;
+        fs::path out_1x, out_2x;
+        Tensor waveform, codes_cpu, anchor_high_cpu;
+        std::vector<Tensor> low_cpu;
+        double audio_s = 0.0, encode_pixels_s = 0.0, backbone_s = 0.0;
+        double vram_audio_mib = 0.0, vram_pixels_mib = 0.0, vram_backbone_mib = 0.0;
+    };
+    std::map<std::string, PendingRefine> pending_jobs;
+
     Model dac(nullptr, vidu_dac_close);
     Model speech(nullptr, vidu_wav2vec_close);
     Model anchor_encoder(nullptr, vidu_video_vae_close);
-    std::optional<h3::CudaWeightSet> backbone_weights;
     Model denoiser(nullptr, vidu_backbone_close);
-    std::optional<h3::CudaWeightSet> refiner_weights;
     std::optional<Refinement> refinement;
     std::optional<vidu::NanoVsr> upscaler;
-    double model_load_s = 0.0;
+    std::set<std::pair<int, int>> warmed_sr_shapes;
     double text_load_s = 0.0;
     double vram_text_mib = 0.0;
 
-    auto ensure_models = [&]() {
-        if (models_loaded) return;
-        const auto t0 = Clock::now();
-        Timing setup{.benchmark = false};
+    auto unload_all_cuda = [&]() {
+        denoiser.reset();
+        dac.reset();
+        speech.reset();
+        anchor_encoder.reset();
+        refinement.reset();
+        upscaler.reset();
+        h3::release_cuda_tensor_cache();
+        c10::cuda::CUDACachingAllocator::emptyCache();
+    };
+
+    auto ensure_backbone_stage = [&]() {
+        if (denoiser) return;
+        refinement.reset();
+        upscaler.reset();
+        h3::release_cuda_tensor_cache();
+        c10::cuda::CUDACachingAllocator::emptyCache();
         dac = handle(vidu_dac_open_with_math(bundle.component("audio_vae").c_str(), 1), vidu_dac_close, true);
         speech = handle(vidu_wav2vec_open(bundle.component("wav2vec").c_str()), vidu_wav2vec_close);
         anchor_encoder = handle(vidu_video_vae_open(bundle.component("video_vae").c_str(), false), vidu_video_vae_close);
-        backbone_weights.emplace();
         denoiser = handle(vidu_backbone_open_with_attention(args.root.c_str(), args.backbone_math), vidu_backbone_close, true);
-        backbone_weights->finish_allocation();
-        backbone_weights->prefetch(cudaCpuDeviceId);
-        refiner_weights.emplace();
+        h3::release_cuda_tensor_cache();
+        c10::cuda::CUDACachingAllocator::emptyCache();
+    };
+
+    auto ensure_refiner_stage = [&]() {
+        if (refinement) return;
+        denoiser.reset();
+        dac.reset();
+        speech.reset();
+        anchor_encoder.reset();
+        h3::release_cuda_tensor_cache();
+        c10::cuda::CUDACachingAllocator::emptyCache();
+        Timing setup{.benchmark = false};
         refinement.emplace(open_refinement(args, bundle, setup));
-        refiner_weights->finish_allocation();
-        refiner_weights->prefetch(cudaCpuDeviceId);
         if (!args.nanovsr.empty()) upscaler.emplace(args.nanovsr);
         h3::release_cuda_tensor_cache();
         c10::cuda::CUDACachingAllocator::emptyCache();
-        model_load_s = seconds(t0);
-        models_loaded = true;
     };
 
     live_message({{"event", "batch_daemon_started"}});
@@ -1136,211 +1160,261 @@ int batch_daemon(Options args) {
             continue;
         }
         if (cmd == "load_models") {
-            ensure_models();
-            live_message({{"event", "ready"}, {"model_load_s", model_load_s}, {"vram_idle_mib", vram_used_mib()}});
+            const auto t0 = Clock::now();
+            ensure_backbone_stage();
+            live_message({{"event", "ready"}, {"model_load_s", seconds(t0)}, {"vram_idle_mib", vram_used_mib()}});
             continue;
         }
-        if (cmd == "run") {
-            ensure_models();
+        if (cmd == "unload_models") {
+            unload_all_cuda();
+            live_message({{"event", "unloaded"}, {"vram_idle_mib", vram_used_mib()}});
+            continue;
+        }
+        auto run_backbone_impl = [&](const json& m) -> PendingRefine {
+            ensure_backbone_stage();
+            PendingRefine p;
+            p.run_opt = args;
+            p.run_opt.image = m.at("image").get<std::string>();
+            p.run_opt.audio = m.at("audio").get<std::string>();
+            p.run_opt.width = m.at("width").get<int>();
+            p.run_opt.height = m.at("height").get<int>();
+            p.run_opt.duration = m.value("duration", 5.0);
+            p.run_opt.seed = m.value("seed", int64_t(42));
+            p.run_opt.exact = true;
+            p.prompt_key = m.at("prompt_key").get<std::string>();
+            p.out_1x = m.at("output_1x").get<std::string>();
+            p.out_2x = (m.contains("output_2x") && !m.at("output_2x").is_null())
+                ? fs::path(m.at("output_2x").get<std::string>()) : fs::path();
+            if (!p.out_1x.parent_path().empty()) fs::create_directories(p.out_1x.parent_path());
+            if (!p.out_2x.empty() && !p.out_2x.parent_path().empty()) fs::create_directories(p.out_2x.parent_path());
+
+            const auto& cp = prompt_cache.at(p.prompt_key);
+            const auto samples = std::llround(p.run_opt.duration * sample_rate);
+            p.waveform = media::audio(p.run_opt.audio, samples, tmp);
+            Timing timing{.benchmark = false};
+
+            auto [codes, audio] = encode_audio(bundle, p.waveform, timing, &dac, &speech);
+            sync();
+            p.vram_audio_mib = vram_used_mib();
+
+            auto low_img = media::image(p.run_opt.image, p.run_opt.width / 2, p.run_opt.height / 2, tmp);
+            auto high_img = media::image(p.run_opt.image, p.run_opt.width, p.run_opt.height, tmp);
+            const auto px_t0 = Clock::now();
+            Anchors anchors{encode_image(anchor_encoder.get(), low_img), encode_image(anchor_encoder.get(), high_img), {}};
+            sync();
+            p.encode_pixels_s = seconds(px_t0);
+            p.vram_pixels_mib = vram_used_mib();
+
+            std::vector<Tensor> gpu_embeds;
+            gpu_embeds.reserve(cp.cpu_embeds.size());
+            for (const auto& t : cp.cpu_embeds) gpu_embeds.push_back(t.to(gpu(at::kBFloat16)));
+            auto generated = backbone(p.run_opt, anchors, audio, cp.segments, gpu_embeds, {}, timing, &denoiser);
+            sync();
+            p.vram_backbone_mib = vram_used_mib();
+            vidu_backbone_reset(denoiser.get());
+
+            p.low_cpu.reserve(generated.latents.size());
+            for (auto& l : generated.latents) p.low_cpu.push_back(l.cpu());
+            p.codes_cpu = codes.cpu();
+            p.anchor_high_cpu = anchors.high.cpu();
+            p.audio_s = timing.stages.contains("audio_conditioning")
+                ? timing.stages["audio_conditioning"]["first_pass_seconds"].get<double>() : 0.0;
+            p.backbone_s = timing.stages.contains("backbone")
+                ? timing.stages["backbone"]["first_pass_seconds"].get<double>() : 0.0;
+
+            generated.latents.clear();
+            gpu_embeds.clear();
+            audio = Tensor();
+            codes = Tensor();
+            anchors.low = Tensor();
+            anchors.high = Tensor();
+            h3::release_cuda_tensor_cache();
+            c10::cuda::CUDACachingAllocator::emptyCache();
+            return p;
+        };
+
+        auto run_refiner_impl = [&](PendingRefine p) -> json {
+            ensure_refiner_stage();
+            const auto wall_t0 = Clock::now();
+            const auto& cp = prompt_cache.at(p.prompt_key);
+            const auto& run_opt = p.run_opt;
+            const int64_t final_frames = std::llround(run_opt.duration * fps);
+            const bool keep_gpu = !p.out_2x.empty();
+            Tensor frames = at::empty({final_frames, 3, run_opt.height, run_opt.width},
+                                      keep_gpu ? gpu() : at::TensorOptions().dtype(at::kFloat));
+            Tensor codes = p.codes_cpu.to(gpu());
+            const auto ref_stage_t0 = Clock::now();
+            double ref_infer_s = 0.0, lvae_dec_s = 0.0, fb_enc_s = 0.0;
+            double vram_refiner_mib = 0.0;
+            {
+                vidu_refiner_reset(refinement->model.get());
+                vidu_video_vae_reset(refinement->decoder.get());
+                const int bb_h = run_opt.height / 32, bb_w = run_opt.width / 32;
+                auto first = at::cat({p.low_cpu[0], p.low_cpu[1]}, 2);
+                auto anchor = p.anchor_high_cpu.to(gpu());
+                int64_t start = 0, decoded = 0;
+                for (size_t idx = 1; idx < p.low_cpu.size(); ++idx) {
+                    const auto input = (idx == 1 ? first : p.low_cpu[idx]).to(gpu());
+                    auto sound = codes.narrow(2, head_tokens + (idx - 1) * chunk_tokens, chunk_tokens)
+                                      .squeeze(0).transpose(0, 1).contiguous();
+                    const int fcnt = input.size(2);
+                    const auto rt0 = Clock::now();
+                    auto state = at::empty({1, 48, fcnt, 2 * bb_h, 2 * bb_w}, gpu());
+                    checked(vidu_refiner_infer(refinement->model.get(), input.const_data_ptr(), sound.const_data_ptr(),
+                                               anchor.const_data_ptr(), state.data_ptr(), fcnt, bb_h, bb_w,
+                                               chunk_tokens, start, run_opt.seed), true);
+                    auto latent = state.to(at::kBFloat16);
+                    sync();
+                    ref_infer_s += seconds(rt0);
+                    vram_refiner_mib = std::max(vram_refiner_mib, vram_used_mib());
+
+                    const int pixels = fcnt * 4 - (idx == 1 ? 3 : 0);
+                    const auto lt0 = Clock::now();
+                    auto dec_gpu = at::empty({pixels, 3, run_opt.height, run_opt.width}, gpu());
+                    checked(vidu_video_vae_decode(refinement->decoder.get(), latent.data_ptr(), dec_gpu.data_ptr(),
+                                                  fcnt, 2 * bb_h, 2 * bb_w, true));
+                    sync();
+                    lvae_dec_s += seconds(lt0);
+                    vram_refiner_mib = std::max(vram_refiner_mib, vram_used_mib());
+
+                    if (idx + 1 < p.low_cpu.size()) {
+                        const auto ft0 = Clock::now();
+                        anchor = encode_image(refinement->encoder.get(), dec_gpu.narrow(0, pixels - 1, 1).unsqueeze(2));
+                        sync();
+                        fb_enc_s += seconds(ft0);
+                    }
+                    const int64_t emit_cnt = std::min<int64_t>(pixels, final_frames - decoded);
+                    if (emit_cnt > 0) {
+                        frames.narrow(0, decoded, emit_cnt).copy_(
+                            keep_gpu ? dec_gpu.narrow(0, 0, emit_cnt) : dec_gpu.narrow(0, 0, emit_cnt).cpu());
+                    }
+                    start += fcnt;
+                    decoded += pixels;
+                }
+                vidu_video_vae_reset(refinement->decoder.get());
+            }
+            const double refiner_stage_s = seconds(ref_stage_t0);
+            codes = Tensor();
+            h3::release_cuda_tensor_cache();
+            c10::cuda::CUDACachingAllocator::emptyCache();
+
+            const auto mux1_t0 = Clock::now();
+            media::mux(p.out_1x, frames, p.waveform, tmp);
+            const double mux_1x_s = seconds(mux1_t0);
+
+            double nanovsr_2x_s = 0.0, mux_2x_s = 0.0, vram_nanovsr_mib = 0.0;
+            if (!p.out_2x.empty() && upscaler) {
+                const std::pair<int, int> sr_shape{run_opt.height, run_opt.width};
+                if (!warmed_sr_shapes.contains(sr_shape)) {
+                    (void)upscaler->upscale(frames.narrow(0, 0, std::min<int64_t>(15, final_frames)), 2);
+                    sync();
+                    warmed_sr_shapes.insert(sr_shape);
+                }
+                const auto sr_t0 = Clock::now();
+                auto frames_2x = upscaler->upscale_windows(frames, 2, 15);
+                sync();
+                nanovsr_2x_s = seconds(sr_t0);
+                vram_nanovsr_mib = vram_used_mib();
+                frames = Tensor();
+                c10::cuda::CUDACachingAllocator::emptyCache();
+                const auto mux2_t0 = Clock::now();
+                media::mux(p.out_2x, frames_2x, p.waveform, tmp);
+                mux_2x_s = seconds(mux2_t0);
+                frames_2x = Tensor();
+                h3::release_cuda_tensor_cache();
+                c10::cuda::CUDACachingAllocator::emptyCache();
+            } else {
+                frames = Tensor();
+                h3::release_cuda_tensor_cache();
+                c10::cuda::CUDACachingAllocator::emptyCache();
+            }
+
+            const double gen_1x_s = cp.text_encode_s + p.audio_s + p.encode_pixels_s + p.backbone_s + refiner_stage_s;
+            const double gen_2x_s = gen_1x_s + nanovsr_2x_s;
+            return {
+                {"event", "done"},
+                {"status", "passed"},
+                {"width", run_opt.width},
+                {"height", run_opt.height},
+                {"frames", final_frames},
+                {"fps", fps},
+                {"stages", {
+                    {"text_encode_s", cp.text_encode_s},
+                    {"audio_encode_s", p.audio_s},
+                    {"encode_pixels_s", p.encode_pixels_s},
+                    {"backbone_prefetch_s", 0.0},
+                    {"backbone_s", p.backbone_s},
+                    {"refiner_prefetch_s", 0.0},
+                    {"refiner_infer_s", ref_infer_s},
+                    {"lightvae_decode_s", lvae_dec_s},
+                    {"feedback_encode_s", fb_enc_s},
+                    {"refiner_stage_s", refiner_stage_s},
+                    {"mux_1x_s", mux_1x_s},
+                    {"nanovsr_2x_s", nanovsr_2x_s},
+                    {"mux_2x_s", mux_2x_s},
+                    {"gen_1x_s", gen_1x_s},
+                    {"gen_2x_s", gen_2x_s},
+                    {"wall_s", seconds(wall_t0)}
+                }},
+                {"vram_mib", {
+                    {"text_encoder", cp.vram_mib},
+                    {"audio", p.vram_audio_mib},
+                    {"encode_pixels", p.vram_pixels_mib},
+                    {"backbone", p.vram_backbone_mib},
+                    {"refiner_decode", vram_refiner_mib},
+                    {"nanovsr_2x", vram_nanovsr_mib},
+                    {"peak", std::max({cp.vram_mib, p.vram_audio_mib, p.vram_pixels_mib, p.vram_backbone_mib, vram_refiner_mib, vram_nanovsr_mib})}
+                }},
+                {"fps_1x", double(final_frames) / std::max(gen_1x_s, 1e-6)},
+                {"fps_2x", nanovsr_2x_s > 0.0 ? (double(final_frames) / std::max(gen_2x_s, 1e-6)) : 0.0},
+                {"output_1x", p.out_1x.string()},
+                {"output_2x", p.out_2x.string()}
+            };
+        };
+
+        if (cmd == "run_backbone") {
             try {
-                const auto wall_t0 = Clock::now();
-                Options run_opt = args;
-                run_opt.image = msg.at("image").get<std::string>();
-                run_opt.audio = msg.at("audio").get<std::string>();
-                run_opt.width = msg.at("width").get<int>();
-                run_opt.height = msg.at("height").get<int>();
-                run_opt.duration = msg.value("duration", 5.0);
-                run_opt.seed = msg.value("seed", int64_t(42));
-                run_opt.exact = true;
-                const std::string prompt_key = msg.at("prompt_key").get<std::string>();
-                const fs::path out_1x = msg.at("output_1x").get<std::string>();
-                const fs::path out_2x = (msg.contains("output_2x") && !msg.at("output_2x").is_null())
-                    ? fs::path(msg.at("output_2x").get<std::string>()) : fs::path();
-                if (!out_1x.parent_path().empty()) fs::create_directories(out_1x.parent_path());
-                if (!out_2x.empty() && !out_2x.parent_path().empty()) fs::create_directories(out_2x.parent_path());
-
-                const auto& cp = prompt_cache.at(prompt_key);
-                const auto samples = std::llround(run_opt.duration * sample_rate);
-                const auto waveform = media::audio(run_opt.audio, samples, tmp);
-                Timing timing{.benchmark = false};
-
-                // 1. Audio conditioning
-                auto [codes, audio] = encode_audio(bundle, waveform, timing, &dac, &speech);
-                sync();
-                const double vram_audio_mib = vram_used_mib();
-
-                // 2. Portrait anchors (low + high) via resident video_vae encoder
-                const auto px_t0 = Clock::now();
-                auto low_img = media::image(run_opt.image, run_opt.width / 2, run_opt.height / 2, tmp);
-                auto high_img = media::image(run_opt.image, run_opt.width, run_opt.height, tmp);
-                Anchors anchors{encode_image(anchor_encoder.get(), low_img), encode_image(anchor_encoder.get(), high_img), {}};
-                sync();
-                const double encode_pixels_s = seconds(px_t0);
-                const double vram_pixels_mib = vram_used_mib();
-
-                // 3. Backbone (prefetch weights to GPU)
-                const auto bb_pf_t0 = Clock::now();
-                backbone_weights->prefetch(device);
-                const double backbone_prefetch_s = seconds(bb_pf_t0);
-                std::vector<Tensor> gpu_embeds;
-                gpu_embeds.reserve(cp.cpu_embeds.size());
-                for (const auto& t : cp.cpu_embeds) gpu_embeds.push_back(t.to(gpu(at::kBFloat16)));
-                auto generated = backbone(run_opt, anchors, audio, cp.segments, gpu_embeds, {}, timing, &denoiser);
-                sync();
-                const double vram_backbone_mib = vram_used_mib();
-                vidu_backbone_reset(denoiser.get());
-                std::vector<Tensor> low_cpu;
-                low_cpu.reserve(generated.latents.size());
-                for (auto& l : generated.latents) low_cpu.push_back(l.cpu());
-                generated.latents.clear();
-                gpu_embeds.clear();
-                audio = Tensor();
-                anchors.low = Tensor();
-                backbone_weights->prefetch(cudaCpuDeviceId);
-                h3::release_cuda_tensor_cache();
-                c10::cuda::CUDACachingAllocator::emptyCache();
-
-                // 4. Refiner + LightVAE decode + Feedback encode (chunk-by-chunk to CPU to save VRAM at 640/768!)
-                const auto ref_pf_t0 = Clock::now();
-                refiner_weights->prefetch(device);
-                const double refiner_prefetch_s = seconds(ref_pf_t0);
-
-                const int64_t final_frames = std::llround(run_opt.duration * fps);
-                Tensor frames_cpu = at::empty({final_frames, 3, run_opt.height, run_opt.width}, at::kFloat);
-                const auto ref_stage_t0 = Clock::now();
-                double ref_infer_s = 0.0, lvae_dec_s = 0.0, fb_enc_s = 0.0;
-                double vram_refiner_mib = 0.0;
-                {
-                    vidu_refiner_reset(refinement->model.get());
-                    vidu_video_vae_reset(refinement->decoder.get());
-                    const int bb_h = run_opt.height / 32, bb_w = run_opt.width / 32;
-                    auto first = at::cat({low_cpu[0], low_cpu[1]}, 2);
-                    auto anchor = anchors.high;
-                    int64_t start = 0, decoded = 0;
-                    for (size_t idx = 1; idx < low_cpu.size(); ++idx) {
-                        const auto input = (idx == 1 ? first : low_cpu[idx]).to(gpu());
-                        auto sound = codes.narrow(2, head_tokens + (idx - 1) * chunk_tokens, chunk_tokens)
-                                          .squeeze(0).transpose(0, 1).contiguous();
-                        const int fcnt = input.size(2);
-                        const auto rt0 = Clock::now();
-                        auto state = at::empty({1, 48, fcnt, 2 * bb_h, 2 * bb_w}, gpu());
-                        checked(vidu_refiner_infer(refinement->model.get(), input.const_data_ptr(), sound.const_data_ptr(),
-                                                   anchor.const_data_ptr(), state.data_ptr(), fcnt, bb_h, bb_w,
-                                                   chunk_tokens, start, run_opt.seed), true);
-                        auto latent = state.to(at::kBFloat16);
-                        sync();
-                        ref_infer_s += seconds(rt0);
-                        vram_refiner_mib = std::max(vram_refiner_mib, vram_used_mib());
-
-                        const int pixels = fcnt * 4 - (idx == 1 ? 3 : 0);
-                        const auto lt0 = Clock::now();
-                        auto dec_gpu = at::empty({pixels, 3, run_opt.height, run_opt.width}, gpu());
-                        checked(vidu_video_vae_decode(refinement->decoder.get(), latent.data_ptr(), dec_gpu.data_ptr(),
-                                                      fcnt, 2 * bb_h, 2 * bb_w, true));
-                        sync();
-                        lvae_dec_s += seconds(lt0);
-                        vram_refiner_mib = std::max(vram_refiner_mib, vram_used_mib());
-
-                        if (idx + 1 < low_cpu.size()) {
-                            const auto ft0 = Clock::now();
-                            anchor = encode_image(refinement->encoder.get(), dec_gpu.narrow(0, pixels - 1, 1).unsqueeze(2));
-                            sync();
-                            fb_enc_s += seconds(ft0);
-                        }
-                        const int64_t emit_cnt = std::min<int64_t>(pixels, final_frames - decoded);
-                        if (emit_cnt > 0) {
-                            frames_cpu.narrow(0, decoded, emit_cnt).copy_(dec_gpu.narrow(0, 0, emit_cnt).cpu());
-                        }
-                        start += fcnt;
-                        decoded += pixels;
-                    }
-                    vidu_video_vae_reset(refinement->decoder.get());
-                }
-                const double refiner_stage_s = seconds(ref_stage_t0);
-                anchors.high = Tensor();
-                codes = Tensor();
-                refiner_weights->prefetch(cudaCpuDeviceId);
-                h3::release_cuda_tensor_cache();
-                c10::cuda::CUDACachingAllocator::emptyCache();
-
-                // 5. Mux 1x MP4
-                const auto mux1_t0 = Clock::now();
-                media::mux(out_1x, frames_cpu, waveform, tmp);
-                const double mux_1x_s = seconds(mux1_t0);
-
-                // 6. Optional NanoVSR 2x + Mux 2x MP4
-                double nanovsr_2x_s = 0.0, mux_2x_s = 0.0, vram_nanovsr_mib = 0.0;
-                if (!out_2x.empty() && upscaler) {
-                    const auto sr_t0 = Clock::now();
-                    Tensor frames_2x_cpu = at::empty({final_frames, 3, run_opt.height * 2, run_opt.width * 2}, at::kFloat);
-                    for (int64_t pos = 0; pos < final_frames; pos += 15) {
-                        const int64_t cnt = std::min<int64_t>(15, final_frames - pos);
-                        auto win_gpu = frames_cpu.narrow(0, pos, cnt).to(gpu());
-                        auto up_gpu = upscaler->upscale(win_gpu, 2);
-                        sync();
-                        vram_nanovsr_mib = std::max(vram_nanovsr_mib, vram_used_mib());
-                        frames_2x_cpu.narrow(0, pos, cnt).copy_(up_gpu.cpu());
-                    }
-                    nanovsr_2x_s = seconds(sr_t0);
-                    c10::cuda::CUDACachingAllocator::emptyCache();
-                    const auto mux2_t0 = Clock::now();
-                    media::mux(out_2x, frames_2x_cpu, waveform, tmp);
-                    mux_2x_s = seconds(mux2_t0);
-                }
-
-                const double audio_s = timing.stages.contains("audio_conditioning")
-                    ? timing.stages["audio_conditioning"]["first_pass_seconds"].get<double>() : 0.0;
-                const double backbone_s = timing.stages.contains("backbone")
-                    ? timing.stages["backbone"]["first_pass_seconds"].get<double>() : 0.0;
-                const double gen_1x_s = cp.text_encode_s + audio_s + encode_pixels_s + backbone_s + refiner_stage_s;
-                const double gen_2x_s = gen_1x_s + nanovsr_2x_s;
-
-                live_message({
-                    {"event", "done"},
-                    {"status", "passed"},
-                    {"width", run_opt.width},
-                    {"height", run_opt.height},
-                    {"frames", final_frames},
-                    {"fps", fps},
-                    {"stages", {
-                        {"text_encode_s", cp.text_encode_s},
-                        {"audio_encode_s", audio_s},
-                        {"encode_pixels_s", encode_pixels_s},
-                        {"backbone_prefetch_s", backbone_prefetch_s},
-                        {"backbone_s", backbone_s},
-                        {"refiner_prefetch_s", refiner_prefetch_s},
-                        {"refiner_infer_s", ref_infer_s},
-                        {"lightvae_decode_s", lvae_dec_s},
-                        {"feedback_encode_s", fb_enc_s},
-                        {"refiner_stage_s", refiner_stage_s},
-                        {"mux_1x_s", mux_1x_s},
-                        {"nanovsr_2x_s", nanovsr_2x_s},
-                        {"mux_2x_s", mux_2x_s},
-                        {"gen_1x_s", gen_1x_s},
-                        {"gen_2x_s", gen_2x_s},
-                        {"wall_s", seconds(wall_t0)}
-                    }},
-                    {"vram_mib", {
-                        {"text_encoder", cp.vram_mib},
-                        {"audio", vram_audio_mib},
-                        {"encode_pixels", vram_pixels_mib},
-                        {"backbone", vram_backbone_mib},
-                        {"refiner_decode", vram_refiner_mib},
-                        {"nanovsr_2x", vram_nanovsr_mib},
-                        {"peak", std::max({cp.vram_mib, vram_audio_mib, vram_pixels_mib, vram_backbone_mib, vram_refiner_mib, vram_nanovsr_mib})}
-                    }},
-                    {"fps_1x", double(final_frames) / std::max(gen_1x_s, 1e-6)},
-                    {"fps_2x", nanovsr_2x_s > 0.0 ? (double(final_frames) / std::max(gen_2x_s, 1e-6)) : 0.0},
-                    {"output_1x", out_1x.string()},
-                    {"output_2x", out_2x.string()}
-                });
+                const std::string job_id = msg.at("job_id").get<std::string>();
+                auto p = run_backbone_impl(msg);
+                const double bb_s = p.backbone_s;
+                const double bb_vram = p.vram_backbone_mib;
+                pending_jobs[job_id] = std::move(p);
+                live_message({{"event", "backbone_done"}, {"status", "passed"}, {"job_id", job_id},
+                              {"backbone_s", bb_s}, {"vram_backbone_mib", bb_vram}});
             } catch (const std::exception& err) {
-                if (backbone_weights) backbone_weights->prefetch(cudaCpuDeviceId);
-                if (refiner_weights) refiner_weights->prefetch(cudaCpuDeviceId);
                 h3::release_cuda_tensor_cache();
                 c10::cuda::CUDACachingAllocator::emptyCache();
                 live_message({{"event", "error"}, {"status", "failed"}, {"error", err.what()}});
             }
+            continue;
+        }
+        if (cmd == "run_refiner") {
+            try {
+                const std::string job_id = msg.at("job_id").get<std::string>();
+                auto it = pending_jobs.find(job_id);
+                if (it == pending_jobs.end()) throw std::runtime_error("Unknown pending job_id: " + job_id);
+                auto p = std::move(it->second);
+                pending_jobs.erase(it);
+                auto res = run_refiner_impl(std::move(p));
+                res["job_id"] = job_id;
+                live_message(res);
+            } catch (const std::exception& err) {
+                h3::release_cuda_tensor_cache();
+                c10::cuda::CUDACachingAllocator::emptyCache();
+                live_message({{"event", "error"}, {"status", "failed"}, {"error", err.what()}});
+            }
+            continue;
+        }
+        if (cmd == "run") {
+            try {
+                auto p = run_backbone_impl(msg);
+                live_message(run_refiner_impl(std::move(p)));
+            } catch (const std::exception& err) {
+                h3::release_cuda_tensor_cache();
+                c10::cuda::CUDACachingAllocator::emptyCache();
+                live_message({{"event", "error"}, {"status", "failed"}, {"error", err.what()}});
+            }
+            continue;
         }
     }
     return 0;

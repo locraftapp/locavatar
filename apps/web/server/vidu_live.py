@@ -1628,6 +1628,9 @@ def main():
     app.router.add_get("/", index)
     app.router.add_get("/avatar-live.html", index)
     app.router.add_static("/assets", config.dist / "assets")
+    bench_dir = os.environ.get("LOCAVATAR_BENCHMARK_DIR", "").strip()
+    if bench_dir and Path(bench_dir).is_dir():
+        app.router.add_static("/benchmark", Path(bench_dir).resolve(), show_index=True)
     web.run_app(app, host=config.host, port=config.port, access_log_format='%a %t "%r" %s %b')
 
 

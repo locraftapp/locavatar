@@ -949,7 +949,7 @@ struct PersistentEngine {
 
         // Resident FAST8 Video VAE streaming state (bit-exact 7-latent window / 5-stride overlap blend).
         const int vae_windows = !use_dwd ? std::max(1, (total_frames - 5) / 17) : 0;
-        const int vae_tile_size = req.value("video_vae_tile_size", 32);
+        const int vae_tile_size = req.value("video_vae_tile_size", 16);
         const bool async_vae = !use_dwd && req.value("async_vae", true);
         H3VideoVAE* active_vae = nullptr;
         if (!use_dwd) {

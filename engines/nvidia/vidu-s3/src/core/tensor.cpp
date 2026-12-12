@@ -141,6 +141,14 @@ void release_cuda_tensor_cache() {
     }
     cuda_cache.clear();
     cuda_cache_bytes = 0;
+    // Actually return freed pool blocks to the CUDA driver so Unified Memory
+    // weight sets (Backbone/Refiner) in --batch-daemon / --live-worker never
+    // thrash over PCIe against hoarded default-pool pages.
+    cudaStreamSynchronize(nullptr);
+    cudaMemPool_t pool = nullptr;
+    if (cudaDeviceGetDefaultMemPool(&pool, prev) == cudaSuccess && pool) {
+        cudaMemPoolTrimTo(pool, 0);
+    }
 }
 
 float fp8_e4m3_to_float(uint8_t value) {

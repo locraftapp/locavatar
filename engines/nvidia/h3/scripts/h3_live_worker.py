@@ -318,6 +318,7 @@ def main() -> None:
     ap.add_argument("--h3-math-mode", default="auto")
     ap.add_argument("--h3-attention", default="sage-int8")
     ap.add_argument("--force-vae", action="store_true", default=False)
+    ap.add_argument("--reuse-last-step-kv", action="store_true", default=False)
     ap.add_argument("--no-reuse-last-step-kv", action="store_true", default=False)
     ap.add_argument("--nanovsr", type=Path, default=None)
     ap.add_argument("--weight-cache", type=Path, default=None)
@@ -389,17 +390,11 @@ def main() -> None:
     ra.prompt = base_prompt
     ra.ic = False
 
-    # Choose single-tile FAST8 VAE size automatically based on GPU VRAM
-    vram_gib = 24.0
-    try:
-        import torch as _t
-        if _t.cuda.is_available():
-            vram_gib = _t.cuda.get_device_properties(0).total_memory / (1024.0 ** 3)
-    except Exception:
-        pass
-    max_lat = max(width // 16, height // 16)
-    max_tile = 64 if vram_gib >= 26.0 else (48 if vram_gib >= 22.0 else 32)
-    auto_vae_tile = min(max_tile, max(16, ((max_lat + 15) // 16) * 16)) if max_lat <= max_tile else 16
+    # MiniMax H3 ViT Video VAE (both FP16 and FAST8) uses tile-normalized [-2pi, +2pi] RoPE
+    # trained on 16x16 latent tiles (256x256 px, matching the encoder). Larger tiles compress
+    # spatial RoPE frequency and cause 16x16 mosaic seams (~6-7.6 dB PSNR drop), whereas
+    # tile=16 with async dual-stream FAST8 FP8 overlaps cleanly with DiT at ~31.5 dB PSNR.
+    auto_vae_tile = 16
 
     base_request: dict = {
         "prompt": base_prompt,
@@ -417,7 +412,7 @@ def main() -> None:
         "attention_backend": args.h3_attention,
         "qwen_weight_loading": "mmap",
         "video_vae_tile_size": auto_vae_tile,
-        "reuse_last_step_kv": (not args.no_reuse_last_step_kv),
+        "reuse_last_step_kv": bool(args.reuse_last_step_kv and not args.no_reuse_last_step_kv),
         "dit_weight_cache_mib": 12288,
         "dit_weight_cache_reserve_mib": 7680,
         "mlp_chunk_rows": 1024,
