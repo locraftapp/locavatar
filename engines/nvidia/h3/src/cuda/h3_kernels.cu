@@ -25,8 +25,15 @@ void blas_check(cublasStatus_t status) {
 }
 struct Handle {
     cublasHandle_t value = nullptr;
+    cudaStream_t bound_stream = nullptr;
     Handle() { blas_check(cublasCreate(&value)); }
     ~Handle() { if (value) cublasDestroy(value); }
+    void bind_stream(cudaStream_t s) {
+        if (bound_stream != s) {
+            blas_check(cublasSetStream(value, s));
+            bound_stream = s;
+        }
+    }
 };
 // Native work uses one host thread and the default stream. Retain each
 // thread's attention/ConvRot handle; callers still set the required math mode.
@@ -38,7 +45,8 @@ thread_local Handle persistent_handle;
 // host/device boundaries instead.
 void finish() {
     check(cudaGetLastError());
-    if (std::string(linear_math_mode()) == "fp32") check(cudaStreamSynchronize(nullptr));
+    if (std::string(linear_math_mode()) == "fp32")
+        check(cudaStreamSynchronize(static_cast<cudaStream_t>(current_cuda_stream())));
 }
 
 __global__ void rms_kernel(const float* x, const float* weight, float* out, int width, float eps) {
@@ -221,7 +229,8 @@ __global__ void patch_kernel(const float* source, float* target, int64_t count, 
 Tensor h3_rms_norm(const Tensor& x, const Tensor& weight, float eps) {
     if (weight.numel() != x.size(-1)) throw std::invalid_argument("H3 RMSNorm weight mismatch");
     Tensor out(x.shape(), DataType::FP32, Backend::CUDA);
-    rms_kernel<<<x.numel() / x.size(-1), 256>>>(static_cast<const float*>(x.data()), static_cast<const float*>(weight.data()), static_cast<float*>(out.data()), x.size(-1), eps);
+    const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
+    rms_kernel<<<x.numel() / x.size(-1), 256, 0, stream>>>(static_cast<const float*>(x.data()), static_cast<const float*>(weight.data()), static_cast<float*>(out.data()), x.size(-1), eps);
     finish();
     return out;
 }
@@ -293,7 +302,8 @@ void h3_gated_residual_inplace(Tensor& x, const Tensor& branch, const Tensor& mo
 Tensor h3_swiglu(const Tensor& x, bool value_first) {
     if (x.ndim() != 2 || x.size(1) <= 0 || x.size(1) % 2) throw std::invalid_argument("SwiGLU requires an even feature width");
     Tensor out({x.size(0), x.size(1) / 2}, DataType::FP32, Backend::CUDA);
-    swiglu_kernel<<<(out.numel() + 255) / 256, 256>>>(static_cast<const float*>(x.data()), static_cast<float*>(out.data()), out.numel(), x.size(1) / 2, value_first);
+    const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
+    swiglu_kernel<<<(out.numel() + 255) / 256, 256, 0, stream>>>(static_cast<const float*>(x.data()), static_cast<float*>(out.data()), out.numel(), x.size(1) / 2, value_first);
     finish();
     return out;
 }
@@ -318,10 +328,11 @@ Tensor transformer_attention(const Tensor& qkv, int head_count, int head_dim,
     const bool use_flash = !per_head && std::string(linear_math_mode()) != "fp32" &&
         (backend == "flash-bf16" || backend == "sage-int8") &&
         ((head_count <= 56 && 56 % head_count == 0 && head_dim == 128) || (head_count == 32 && head_dim == 64));
+    const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
     if (use_flash) {
         Tensor q({head_count, tokens, head_dim}, DataType::BF16, Backend::CUDA);
         Tensor k(q.shape(), DataType::BF16, Backend::CUDA), v(q.shape(), DataType::BF16, Backend::CUDA);
-        prepare_qkv_t<__nv_bfloat16><<<dim3(tokens, head_count), head_dim>>>(
+        prepare_qkv_t<__nv_bfloat16><<<dim3(tokens, head_count), head_dim, 0, stream>>>(
             static_cast<const float*>(qkv.data()), static_cast<const float*>(qn.data()), static_cast<const float*>(kn.data()),
             static_cast<const float*>(inv.data()), positions ? static_cast<const float*>(positions->data()) : nullptr,
             static_cast<__nv_bfloat16*>(q.data()), static_cast<__nv_bfloat16*>(k.data()), static_cast<__nv_bfloat16*>(v.data()),
@@ -338,7 +349,7 @@ Tensor transformer_attention(const Tensor& qkv, int head_count, int head_dim,
     }
     Tensor q({head_count, tokens, head_dim}, DataType::FP32, Backend::CUDA);
     Tensor k(q.shape(), DataType::FP32, Backend::CUDA), v(q.shape(), DataType::FP32, Backend::CUDA);
-    prepare_qkv_t<float><<<dim3(tokens, head_count), head_dim>>>(static_cast<const float*>(qkv.data()), static_cast<const float*>(qn.data()), static_cast<const float*>(kn.data()), static_cast<const float*>(inv.data()), positions ? static_cast<const float*>(positions->data()) : nullptr,
+    prepare_qkv_t<float><<<dim3(tokens, head_count), head_dim, 0, stream>>>(static_cast<const float*>(qkv.data()), static_cast<const float*>(qn.data()), static_cast<const float*>(kn.data()), static_cast<const float*>(inv.data()), positions ? static_cast<const float*>(positions->data()) : nullptr,
         static_cast<float*>(q.data()), static_cast<float*>(k.data()), static_cast<float*>(v.data()), tokens, head_count, head_dim, inv.numel(), per_head);
     check(cudaGetLastError());
     return attend_heads(q, k, v, false);
@@ -362,7 +373,9 @@ static Tensor attend_heads(const Tensor& q, const Tensor& k, const Tensor& v, bo
     const bool large_canvas = tokens > 16384;
     const int tile=std::min(tokens,accelerated && !large_canvas && head_count==56 && head_dim==128 ? 512 : 128);
     Tensor scores({accelerated?head_count:1,tile,tokens}, DataType::FP32, Backend::CUDA);
+    const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
     auto& handle = persistent_handle;
+    handle.bind_stream(stream);
     blas_check(cublasSetMathMode(handle.value, accelerated?CUBLAS_TF32_TENSOR_OP_MATH:CUBLAS_PEDANTIC_MATH));
     const float scale = 1 / std::sqrt(float(head_dim)), zero = 0, one = 1;
     if(accelerated) {
@@ -372,7 +385,7 @@ static Tensor attend_heads(const Tensor& q, const Tensor& k, const Tensor& v, bo
             blas_check(cublasGemmStridedBatchedEx(handle.value,CUBLAS_OP_T,CUBLAS_OP_N,tokens,count,head_dim,&scale,
                 k.data(),CUDA_R_32F,head_dim,head_stride,static_cast<const float*>(q.data())+start*head_dim,CUDA_R_32F,head_dim,head_stride,&zero,
                 scores.data(),CUDA_R_32F,tokens,score_stride,head_count,CUBLAS_COMPUTE_32F_FAST_TF32,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-            softmax_kernel<<<dim3(count,head_count),256>>>(static_cast<float*>(scores.data()),tokens,start,causal,tile);
+            softmax_kernel<<<dim3(count,head_count),256,0,stream>>>(static_cast<float*>(scores.data()),tokens,start,causal,tile);
             blas_check(cublasGemmStridedBatchedEx(handle.value,CUBLAS_OP_N,CUBLAS_OP_N,head_dim,count,tokens,&one,
                 v.data(),CUDA_R_32F,head_dim,head_stride,scores.data(),CUDA_R_32F,tokens,score_stride,&zero,
                 static_cast<float*>(heads.data())+start*head_dim,CUDA_R_32F,head_dim,head_stride,head_count,CUBLAS_COMPUTE_32F_FAST_TF32,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
@@ -387,13 +400,13 @@ static Tensor attend_heads(const Tensor& q, const Tensor& k, const Tensor& v, bo
         for (int start = 0; start < tokens; start += 128) {
             const int count = std::min(128, tokens - start);
             blas_check(cublasSgemm(handle.value, CUBLAS_OP_T, CUBLAS_OP_N, tokens, count, head_dim, &scale, kp, head_dim, qp + start * head_dim, head_dim, &zero, sp, tokens));
-            softmax_kernel<<<count, 256>>>(sp, tokens, start, causal);
+            softmax_kernel<<<count, 256, 0, stream>>>(sp, tokens, start, causal);
             check(cudaGetLastError());
             blas_check(cublasSgemm(handle.value, CUBLAS_OP_N, CUBLAS_OP_N, head_dim, count, tokens, &one, vp, head_dim, sp, tokens, &zero, op + start * head_dim, head_dim));
         }
     }
     Tensor output({tokens, inner}, DataType::FP32, Backend::CUDA);
-    merge_heads<<<(output.numel() + 255) / 256, 256>>>(static_cast<const float*>(heads.data()), static_cast<float*>(output.data()), output.numel(), tokens, inner, head_dim);
+    merge_heads<<<(output.numel() + 255) / 256, 256, 0, stream>>>(static_cast<const float*>(heads.data()), static_cast<float*>(output.data()), output.numel(), tokens, inner, head_dim);
     finish();
     return output;
 }
@@ -443,7 +456,8 @@ Tensor h3_unpatchify(const Tensor& rows, int frames, int height, int width) {
 Tensor channel_affine(const Tensor& x, const Tensor& scale, const Tensor& bias) {
     if (scale.numel() != x.size(-1) || (bias.data() && bias.numel() != scale.numel())) throw std::invalid_argument("Invalid channel affine shape");
     Tensor out(x.shape(), DataType::FP32, Backend::CUDA);
-    affine_kernel<<<(out.numel() + 255) / 256, 256>>>(static_cast<const float*>(x.data()), nullptr, static_cast<const float*>(scale.data()), static_cast<const float*>(bias.data()), static_cast<float*>(out.data()), x.numel(), scale.numel());
+    const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
+    affine_kernel<<<(out.numel() + 255) / 256, 256, 0, stream>>>(static_cast<const float*>(x.data()), nullptr, static_cast<const float*>(scale.data()), static_cast<const float*>(bias.data()), static_cast<float*>(out.data()), x.numel(), scale.numel());
     finish();
     return out;
 }
@@ -451,7 +465,8 @@ Tensor channel_affine(const Tensor& x, const Tensor& scale, const Tensor& bias) 
 Tensor scaled_residual(const Tensor& x, const Tensor& branch, const Tensor& scale) {
     if (x.shape() != branch.shape() || scale.numel() != x.size(-1)) throw std::invalid_argument("Invalid scaled residual shape");
     Tensor out(x.shape(), DataType::FP32, Backend::CUDA);
-    affine_kernel<<<(out.numel() + 255) / 256, 256>>>(static_cast<const float*>(x.data()), static_cast<const float*>(branch.data()), static_cast<const float*>(scale.data()), nullptr, static_cast<float*>(out.data()), x.numel(), scale.numel());
+    const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
+    affine_kernel<<<(out.numel() + 255) / 256, 256, 0, stream>>>(static_cast<const float*>(x.data()), static_cast<const float*>(branch.data()), static_cast<const float*>(scale.data()), nullptr, static_cast<float*>(out.data()), x.numel(), scale.numel());
     finish();
     return out;
 }
@@ -459,7 +474,8 @@ Tensor scaled_residual(const Tensor& x, const Tensor& branch, const Tensor& scal
 Tensor vae_unpatchify_pixels(const Tensor& rows, int frames, int height, int width, bool finalize) {
     if (rows.shape() != std::vector<int64_t>{int64_t(frames) * height * width, 3072}) throw std::invalid_argument("Invalid VAE patch rows");
     Tensor pixels({frames * 4, height * 16, width * 16, 3}, DataType::FP32, Backend::CUDA);
-    pixel_kernel<<<(pixels.numel() + 255) / 256, 256>>>(static_cast<const float*>(rows.data()), static_cast<float*>(pixels.data()), pixels.numel(), height, width, finalize);
+    const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
+    pixel_kernel<<<(pixels.numel() + 255) / 256, 256, 0, stream>>>(static_cast<const float*>(rows.data()), static_cast<float*>(pixels.data()), pixels.numel(), height, width, finalize);
     finish();
     return pixels;
 }
@@ -1851,7 +1867,8 @@ __global__ void scaled_residual_bias_bf16_vec4_kernel(
 void h3_rms_norm_to_bf16(const Tensor& x_fp32, const Tensor& weight_fp32, Tensor& out_bf16, float eps) {
     const int rows = static_cast<int>(x_fp32.numel() / x_fp32.size(-1));
     const int width = static_cast<int>(x_fp32.size(-1));
-    rms_norm_f32_to_bf16_kernel<<<rows, 256>>>(
+    const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
+    rms_norm_f32_to_bf16_kernel<<<rows, 256, 0, stream>>>(
         static_cast<const float*>(x_fp32.data()),
         static_cast<const float*>(weight_fp32.data()),
         static_cast<__nv_bfloat16*>(out_bf16.data()), width, eps);
@@ -1863,6 +1880,7 @@ void h3_bf16_gemm_into(const Tensor& x_bf16, const Tensor& w_bf16, Tensor& out_b
     const int k = static_cast<int>(x_bf16.size(1));
     const int n = static_cast<int>(w_bf16.size(0));
     const float one = 1.0f, zero = 0.0f;
+    persistent_handle.bind_stream(static_cast<cudaStream_t>(current_cuda_stream()));
     blas_check(cublasGemmEx(persistent_handle.value, CUBLAS_OP_T, CUBLAS_OP_N,
                             n, m, k, &one,
                             w_bf16.data(), CUDA_R_16BF, k,
@@ -1988,20 +2006,22 @@ bool h3_fp8_vae_gemm_available() {
 }
 
 void h3_quantize_bf16_to_fp8_weight(const Tensor& w_bf16, Tensor& w_fp8_out, float& scale_out) {
+    const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
     if (!vae_fp8_ws.max_bits.data()) vae_fp8_ws.max_bits = Tensor({1}, DataType::FP32, Backend::CUDA);
-    check(cudaMemsetAsync(vae_fp8_ws.max_bits.data(), 0, sizeof(unsigned int), nullptr));
+    check(cudaMemsetAsync(vae_fp8_ws.max_bits.data(), 0, sizeof(unsigned int), stream));
     const int64_t count4 = w_bf16.numel() / 4;
     const int blocks = static_cast<int>(std::min<int64_t>(512, (count4 + 255) / 256));
-    bf16_amax_kernel<<<blocks, 256>>>(
+    bf16_amax_kernel<<<blocks, 256, 0, stream>>>(
         static_cast<const uint2*>(w_bf16.data()),
         static_cast<unsigned int*>(vae_fp8_ws.max_bits.data()), count4);
     unsigned int bits = 0;
-    check(cudaMemcpy(&bits, vae_fp8_ws.max_bits.data(), sizeof(bits), cudaMemcpyDeviceToHost));
+    check(cudaMemcpyAsync(&bits, vae_fp8_ws.max_bits.data(), sizeof(bits), cudaMemcpyDeviceToHost, stream));
+    check(cudaStreamSynchronize(stream));
     float amax = 0.0f;
     std::memcpy(&amax, &bits, sizeof(float));
     scale_out = std::max(amax / 448.0f, 1e-8f);
     w_fp8_out = Tensor(w_bf16.shape(), DataType::FP8_E4M3, Backend::CUDA);
-    bf16_to_fp8_vec4_kernel<<<(count4 + 255) / 256, 256>>>(
+    bf16_to_fp8_vec4_kernel<<<(count4 + 255) / 256, 256, 0, stream>>>(
         static_cast<const uint2*>(w_bf16.data()),
         static_cast<const unsigned int*>(vae_fp8_ws.max_bits.data()),
         1.0f, nullptr, nullptr,
@@ -2010,6 +2030,7 @@ void h3_quantize_bf16_to_fp8_weight(const Tensor& w_bf16, Tensor& w_fp8_out, flo
 }
 
 void h3_bf16_x_fp8_gemm_into(const Tensor& x_bf16, const Tensor& w_fp8, float w_scale, Tensor& out_bf16) {
+    const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
     const int m = static_cast<int>(x_bf16.size(0));
     const int k = static_cast<int>(x_bf16.size(1));
     const int n = static_cast<int>(w_fp8.size(0));
@@ -2023,14 +2044,14 @@ void h3_bf16_x_fp8_gemm_into(const Tensor& x_bf16, const Tensor& w_fp8, float w_
         vae_fp8_ws.x_fp8_elems = x_pad_elems;
     }
     if (!vae_fp8_ws.max_bits.data()) vae_fp8_ws.max_bits = Tensor({1}, DataType::FP32, Backend::CUDA);
-    check(cudaMemsetAsync(vae_fp8_ws.max_bits.data(), 0, sizeof(unsigned int), nullptr));
+    check(cudaMemsetAsync(vae_fp8_ws.max_bits.data(), 0, sizeof(unsigned int), stream));
     const int64_t num_vec4 = x_elems / 4;
     const int64_t pad_vec4 = x_pad_elems / 4;
     const int blocks = static_cast<int>(std::min<int64_t>(512, (num_vec4 + 255) / 256));
-    bf16_amax_kernel<<<blocks, 256>>>(
+    bf16_amax_kernel<<<blocks, 256, 0, stream>>>(
         static_cast<const uint2*>(x_bf16.data()),
         static_cast<unsigned int*>(vae_fp8_ws.max_bits.data()), num_vec4);
-    bf16_to_fp8_vec4_kernel<<<(pad_vec4 + 255) / 256, 256>>>(
+    bf16_to_fp8_vec4_kernel<<<(pad_vec4 + 255) / 256, 256, 0, stream>>>(
         static_cast<const uint2*>(x_bf16.data()),
         static_cast<const unsigned int*>(vae_fp8_ws.max_bits.data()),
         w_scale,
@@ -2053,11 +2074,11 @@ void h3_bf16_x_fp8_gemm_into(const Tensor& x_bf16, const Tensor& w_fp8, float w_
                        w_fp8.data(), plan.la,
                        vae_fp8_ws.x_fp8.data(), plan.lb,
                        &zero, dst_ptr, plan.lc, dst_ptr, plan.lc,
-                       &plan.algo.algo, vae_fp8_ws.lt_ws.data(), ws_bytes, nullptr) != CUBLAS_STATUS_SUCCESS)
+                       &plan.algo.algo, vae_fp8_ws.lt_ws.data(), ws_bytes, stream) != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error("cuBLASLt VAE FP8 GEMM failed");
     if (dst_ptr != out_bf16.data()) {
         check(cudaMemcpyAsync(out_bf16.data(), dst_ptr, size_t(m) * n * sizeof(__nv_bfloat16),
-                              cudaMemcpyDeviceToDevice, nullptr));
+                              cudaMemcpyDeviceToDevice, stream));
     }
     check(cudaGetLastError());
 }
@@ -2066,7 +2087,8 @@ void h3_vae_prepare_qkv_bf16(const Tensor& qkv_bf16, const Tensor& qkv_bias_fp32
                              const Tensor& inv_freq, const Tensor& positions,
                              Tensor& q_bf16, Tensor& k_bf16, Tensor& v_bf16) {
     const int tokens = static_cast<int>(qkv_bf16.size(0));
-    vae_prepare_qkv_bf16_kernel<<<dim3(tokens, 32), 64>>>(
+    const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
+    vae_prepare_qkv_bf16_kernel<<<dim3(tokens, 32), 64, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(qkv_bf16.data()),
         qkv_bias_fp32.data() ? static_cast<const float*>(qkv_bias_fp32.data()) : nullptr,
         static_cast<const float*>(inv_freq.data()),
@@ -2080,7 +2102,8 @@ void h3_vae_prepare_qkv_bf16(const Tensor& qkv_bf16, const Tensor& qkv_bias_fp32
 void h3_swiglu_bias_bf16(const Tensor& x_bf16, const Tensor& bias_fp32, Tensor& out_bf16, bool value_first) {
     const int inner = static_cast<int>(out_bf16.size(1));
     const int64_t count2 = out_bf16.numel() / 2;
-    swiglu_bias_bf16_vec2_kernel<<<(count2 + 255) / 256, 256>>>(
+    const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
+    swiglu_bias_bf16_vec2_kernel<<<(count2 + 255) / 256, 256, 0, stream>>>(
         static_cast<const __nv_bfloat162*>(x_bf16.data()),
         bias_fp32.data() ? static_cast<const float2*>(bias_fp32.data()) : nullptr,
         static_cast<__nv_bfloat162*>(out_bf16.data()), count2, inner / 2, value_first);
@@ -2091,7 +2114,8 @@ void h3_scaled_residual_bias_bf16_inplace(Tensor& hidden_fp32, const Tensor& bra
                                           const Tensor& bias_fp32, const Tensor& scale_fp32) {
     const int width = static_cast<int>(hidden_fp32.size(1));
     const int64_t count4 = hidden_fp32.numel() / 4;
-    scaled_residual_bias_bf16_vec4_kernel<<<(count4 + 255) / 256, 256>>>(
+    const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
+    scaled_residual_bias_bf16_vec4_kernel<<<(count4 + 255) / 256, 256, 0, stream>>>(
         static_cast<float4*>(hidden_fp32.data()),
         static_cast<const uint2*>(branch_bf16.data()),
         bias_fp32.data() ? static_cast<const float4*>(bias_fp32.data()) : nullptr,

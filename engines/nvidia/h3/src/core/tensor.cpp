@@ -29,6 +29,7 @@ struct CachedCudaBlock {
 std::mutex cuda_cache_mutex;
 std::vector<CachedCudaBlock> cuda_cache;
 thread_local CudaWeightSet* weight_set = nullptr;
+thread_local void* current_stream = nullptr;
 size_t cuda_cache_bytes = 0;
 size_t cuda_cache_limit_override = 0;
 size_t cuda_cache_limit() { return cuda_cache_limit_override; }
@@ -121,6 +122,9 @@ void release_cuda_tensor_cache() {
     cuda_cache.clear();
     cuda_cache_bytes = 0;
 }
+
+void* current_cuda_stream() { return current_stream; }
+void set_current_cuda_stream(void* stream) { current_stream = stream; }
 
 float fp8_e4m3_to_float(uint8_t value) {
     const int sign = value >> 7;
@@ -258,14 +262,14 @@ void Tensor::allocate_memory() {
             weight_set->track(data_, bytes);
             return;
         }
-        void* ptr = acquire_cuda_block(bytes);
+        auto stream = static_cast<cudaStream_t>(current_stream);
+        void* ptr = stream ? nullptr : acquire_cuda_block(bytes);
         if (ptr == nullptr) {
             // Stream ordered allocation avoids the device-wide synchronization
-            // hidden in cudaFree. H3 launches work on the legacy default
-            // stream, so the matching async free is ordered with every kernel
-            // and copy. The optional pointer cache above avoids paying the
-            // runtime call for short-lived same-stream tensors.
-            cudaError_t err = cudaMallocAsync(&ptr, bytes, nullptr);
+            // hidden in cudaFree. When current_stream is set to a non-blocking
+            // worker stream, allocate and free on that stream to preserve ordering
+            // without synchronizing against the legacy default stream.
+            cudaError_t err = cudaMallocAsync(&ptr, bytes, stream);
             if (err != cudaSuccess) {
                 std::string shape;
                 for (const auto dim : shape_) shape += (shape.empty() ? "" : ",") + std::to_string(dim);
@@ -273,7 +277,11 @@ void Tensor::allocate_memory() {
                     " shape=[" + shape + "]: " + cudaGetErrorString(err));
             }
         }
-        data_ = std::shared_ptr<void>(ptr, [bytes](void* p) { release_cuda_block(p, bytes); });
+        if (stream) {
+            data_ = std::shared_ptr<void>(ptr, [stream](void* p) { cudaFreeAsync(p, stream); });
+        } else {
+            data_ = std::shared_ptr<void>(ptr, [bytes](void* p) { release_cuda_block(p, bytes); });
+        }
     } else if (pinned_host_) {
         void* ptr = nullptr;
         cudaError_t err = cudaHostAlloc(&ptr, bytes, cudaHostAllocPortable);
@@ -342,8 +350,14 @@ Tensor Tensor::to_cuda() const {
     }
 
     Tensor result(shape_, dtype_, Backend::CUDA);
-    cudaError_t err = cudaMemcpy(result.data(), data(), size_bytes(),
-                                  cudaMemcpyHostToDevice);
+    auto stream = static_cast<cudaStream_t>(current_stream);
+    cudaError_t err = cudaSuccess;
+    if (stream) {
+        err = cudaMemcpyAsync(result.data(), data(), size_bytes(), cudaMemcpyHostToDevice, stream);
+        if (err == cudaSuccess && !pinned_host_) err = cudaStreamSynchronize(stream);
+    } else {
+        err = cudaMemcpy(result.data(), data(), size_bytes(), cudaMemcpyHostToDevice);
+    }
     if (err != cudaSuccess) {
         throw std::runtime_error("CUDA memory copy failed");
     }
@@ -381,8 +395,14 @@ Tensor Tensor::to_cpu() const {
     }
 
     Tensor result(shape_, dtype_, Backend::CPU);
-    cudaError_t err = cudaMemcpy(result.data(), data(), size_bytes(),
-                                  cudaMemcpyDeviceToHost);
+    auto stream = static_cast<cudaStream_t>(current_stream);
+    cudaError_t err = cudaSuccess;
+    if (stream) {
+        err = cudaMemcpyAsync(result.data(), data(), size_bytes(), cudaMemcpyDeviceToHost, stream);
+        if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+    } else {
+        err = cudaMemcpy(result.data(), data(), size_bytes(), cudaMemcpyDeviceToHost);
+    }
     if (err != cudaSuccess) {
         throw std::runtime_error("CUDA memory copy failed");
     }
@@ -404,7 +424,12 @@ Tensor zeros(const std::vector<int64_t>& shape, DataType dtype, Backend backend)
     size_t bytes = t.size_bytes();
 
     if (backend == Backend::CUDA) {
-        cudaMemset(t.data(), 0, bytes);
+        auto stream = static_cast<cudaStream_t>(current_stream);
+        if (stream) {
+            cudaMemsetAsync(t.data(), 0, bytes, stream);
+        } else {
+            cudaMemset(t.data(), 0, bytes);
+        }
     } else {
         memset(t.data(), 0, bytes);
     }

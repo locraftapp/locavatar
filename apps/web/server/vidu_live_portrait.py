@@ -24,7 +24,9 @@ LATENT_STRIDE = 16
 # generation; the others stream the generated frame directly.
 SIZES = {
     "288x2": {"short": 288, "scale": 2},
+    "384": {"short": 384, "scale": 1},
     "384x2": {"short": 384, "scale": 2},
+    "480": {"short": 480, "scale": 1},
     "480x2": {"short": 480, "scale": 2},
     "512": {"short": 512, "scale": 1},
     "640": {"short": 640, "scale": 1},

@@ -18,7 +18,8 @@
 namespace h3 {
 namespace {
 void copy_cuda(void* dst, const void* src, size_t bytes) {
-    const auto status = cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToDevice);
+    const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
+    const auto status = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream);
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }
 // Quant-conv output is channel-major: 24 means followed by 24 log variances.
@@ -366,6 +367,97 @@ Tensor H3VideoVAE::sample_reference(const Tensor& moments) {
     return out;
 }
 
+const Tensor& H3VideoVAE::get_rope_inv_gpu() {
+    if (!rope_inv_gpu_.data()) {
+        Tensor inv({8}, DataType::FP32, Backend::CPU);
+        for (int i = 0; i < 8; ++i)
+            static_cast<float*>(inv.data())[i] = float(std::pow(100.0, -double(i) / 8));
+        rope_inv_gpu_ = inv.to_cuda();
+    }
+    return rope_inv_gpu_;
+}
+
+const Tensor& H3VideoVAE::get_rope_positions_gpu(int t, int h, int w) {
+    const uint64_t key = (uint64_t(uint32_t(t)) << 32) | (uint64_t(uint16_t(h)) << 16) | uint64_t(uint16_t(w));
+    auto it = rope_pos_cache_.find(key);
+    if (it != rope_pos_cache_.end()) return it->second;
+    const int count = t * h * w;
+    Tensor positions = zeros({count + 5, 3}, DataType::FP32, Backend::CPU);
+    auto* pos = static_cast<float*>(positions.data());
+    constexpr double two_pi = 6.28318530717958647692;
+    for (int ft = 0; ft < t; ++ft)
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                const int row = (ft * h + y) * w + x;
+                pos[row * 3] = float((2 * ((ft + 0.5) / t) - 1) * two_pi);
+                pos[row * 3 + 1] = float((2 * ((y + 0.5) / h) - 1) * two_pi);
+                pos[row * 3 + 2] = float((2 * ((x + 0.5) / w) - 1) * two_pi);
+            }
+    auto [inserted, _] = rope_pos_cache_.emplace(key, positions.to_cuda());
+    return inserted->second;
+}
+
+void H3VideoVAE::warmup_decoder_weights(int latent_t, int tile_h, int tile_w) {
+    if (!cache_weights_) return;
+    (void)load_float("latents_std");
+    (void)load_float("latents_mean");
+    (void)load_weight("post_quant_conv.weight");
+    (void)load_float("post_quant_conv.bias");
+    (void)load_weight("decoder.x_embedder.weight");
+    (void)load_float("decoder.x_embedder.bias");
+    (void)load_float("decoder.register_tokens");
+    for (int i = 0; i < decoder_blocks_; ++i) {
+        const auto prefix = "decoder.transformer_blocks." + std::to_string(i);
+        (void)load_float(prefix + ".norm1.weight");
+        if (fast_decoder_) {
+            const std::string w_key = prefix + ".attn.fused_qkv.weight";
+            const std::string b_key = prefix + ".attn.fused_qkv.bias:float";
+            if (!device_weights_.count(w_key) || !device_weights_.count(b_key)) {
+                auto wq = weights_.get_tensor(prefix + ".attn.to_q.weight").to_cuda();
+                auto wk = weights_.get_tensor(prefix + ".attn.to_k.weight").to_cuda();
+                auto wv = weights_.get_tensor(prefix + ".attn.to_v.weight").to_cuda();
+                Tensor qkv_w({wq.size(0) * 3, wq.size(1)}, wq.dtype(), Backend::CUDA);
+                const size_t w_bytes = wq.size_bytes();
+                copy_cuda(qkv_w.data(), wq.data(), w_bytes);
+                copy_cuda(static_cast<char*>(qkv_w.data()) + w_bytes, wk.data(), w_bytes);
+                copy_cuda(static_cast<char*>(qkv_w.data()) + 2 * w_bytes, wv.data(), w_bytes);
+                auto bq = weights_.get_tensor_as_float(prefix + ".attn.to_q.bias").to_cuda();
+                auto bk = weights_.get_tensor_as_float(prefix + ".attn.to_k.bias").to_cuda();
+                auto bv = weights_.get_tensor_as_float(prefix + ".attn.to_v.bias").to_cuda();
+                Tensor qkv_b({bq.size(0) * 3}, DataType::FP32, Backend::CUDA);
+                const size_t b_bytes = bq.size_bytes();
+                copy_cuda(qkv_b.data(), bq.data(), b_bytes);
+                copy_cuda(static_cast<char*>(qkv_b.data()) + b_bytes, bk.data(), b_bytes);
+                copy_cuda(static_cast<char*>(qkv_b.data()) + 2 * b_bytes, bv.data(), b_bytes);
+                device_weights_[w_key] = std::move(qkv_w);
+                device_weights_[b_key] = std::move(qkv_b);
+            }
+        } else {
+            (void)load_weight(prefix + ".attn.to_qkv.weight");
+            (void)load_float(prefix + ".attn.to_qkv.bias");
+        }
+        (void)load_weight(prefix + ".attn.to_out.weight");
+        (void)load_float(prefix + ".attn.to_out.bias");
+        (void)load_float(prefix + ".scale1");
+        (void)load_float(prefix + ".norm2.weight");
+        (void)load_weight(prefix + ".ff.w1.weight");
+        (void)load_float(prefix + ".ff.w1.bias");
+        (void)load_weight(prefix + ".ff.w2.weight");
+        (void)load_float(prefix + ".ff.w2.bias");
+        (void)load_float(prefix + ".scale2");
+    }
+    (void)load_float("decoder.norm_out.weight");
+    (void)load_float("decoder.norm_out.bias");
+    (void)load_weight("decoder.proj_out.weight");
+    (void)load_float("decoder.proj_out.bias");
+    (void)get_rope_inv_gpu();
+    if (latent_t > 0 && tile_h > 0 && tile_w > 0) {
+        (void)get_rope_positions_gpu(latent_t, tile_h, tile_w);
+    }
+    const auto status = cudaStreamSynchronize(static_cast<cudaStream_t>(current_cuda_stream()));
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+
 Tensor H3VideoVAE::decode_chunk(const Tensor& latents, const Progress& progress, bool finalize) {
     if (latents.backend() != Backend::CUDA || latents.dtype() != DataType::FP32 || latents.ndim() != 4 ||
         latents.size(3) != 24 || latents.size(0) < 1 || latents.size(1) < 1 || latents.size(2) < 1 || !latents.is_contiguous())
@@ -400,27 +492,8 @@ Tensor H3VideoVAE::decode_chunk(const Tensor& latents, const Progress& progress,
     copy_cuda(hidden.data(), rows.data(), rows.size_bytes());
     copy_cuda(static_cast<float*>(hidden.data()) + count * 2048, registers.data(), registers.size_bytes());
     rows = Tensor(); registers = Tensor();
-    Tensor positions, inv;
-    if (fast_scratch_.t == t && fast_scratch_.h == h && fast_scratch_.w == w &&
-        fast_scratch_.positions.data() && fast_scratch_.inv.data()) {
-        positions = fast_scratch_.positions;
-        inv = fast_scratch_.inv;
-    } else {
-        positions = zeros({count + 5, 3}, DataType::FP32, Backend::CPU);
-        auto* pos = static_cast<float*>(positions.data());
-        constexpr double two_pi = 6.28318530717958647692;
-        for (int ft = 0; ft < t; ++ft) for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
-            const int row = (ft * h + y) * w + x;
-            pos[row * 3] = float((2 * ((ft + 0.5) / t) - 1) * two_pi);
-            pos[row * 3 + 1] = float((2 * ((y + 0.5) / h) - 1) * two_pi);
-            pos[row * 3 + 2] = float((2 * ((x + 0.5) / w) - 1) * two_pi);
-        }
-        inv = Tensor({8}, DataType::FP32, Backend::CPU);
-        for (int i = 0; i < 8; ++i) static_cast<float*>(inv.data())[i] = float(std::pow(100.0, -double(i) / 8));
-        inv = inv.to_cuda(); positions = positions.to_cuda();
-        fast_scratch_.t = t; fast_scratch_.h = h; fast_scratch_.w = w;
-        fast_scratch_.positions = positions; fast_scratch_.inv = inv;
-    }
+    const Tensor& inv = get_rope_inv_gpu();
+    const Tensor& positions = get_rope_positions_gpu(t, h, w);
 
     static const bool disable_fast_vae_bf16 = []() {
         const char* e = std::getenv("H3_DISABLE_FAST_VAE_BF16");
@@ -674,25 +747,70 @@ Tensor H3VideoVAE::decode_streaming_window(const Tensor& window_7, Tensor& overl
     return out;
 }
 
-Tensor H3VideoVAE::decode_streaming_window_rgb24(const Tensor& window_7, Tensor& overlap, bool is_last, int max_frames) {
-    if (window_7.backend() != Backend::CPU || window_7.dtype() != DataType::FP32 || window_7.ndim() != 4 ||
-        window_7.size(0) != 7 || window_7.size(3) != 24 || max_frames < 1)
-        throw std::invalid_argument("decode_streaming_window_rgb24 expects CPU [7,H,W,24]");
-    const int h = static_cast<int>(window_7.size(1));
-    const int w = static_cast<int>(window_7.size(2));
+Tensor H3VideoVAE::decode_tiled_chunk_gpu(const Tensor& latents_gpu) {
+    if (latents_gpu.backend() != Backend::CUDA || latents_gpu.dtype() != DataType::FP32 ||
+        latents_gpu.ndim() != 4 || latents_gpu.size(3) != 24 || !latents_gpu.is_contiguous())
+        throw std::invalid_argument("VAE GPU tiled decode expects contiguous CUDA FP32 [T,H,W,24]");
+    const int t = static_cast<int>(latents_gpu.size(0));
+    const int h = static_cast<int>(latents_gpu.size(1));
+    const int w = static_cast<int>(latents_gpu.size(2));
     if (h <= decode_tile_size_ && w <= decode_tile_size_) {
-        // Single-tile fast path: keep decode + overlap blend + ImageNet denorm + RGB24 pack on GPU.
-        auto decoded_gpu = decode_chunk(window_7.to_cuda(), {}, false);
-        auto rgb_gpu = cuda::h3_vae_stream_blend_rgb24(decoded_gpu, overlap, is_last, max_frames);
-        return rgb_gpu.to_cpu();
+        return decode_chunk(latents_gpu, {}, false);
     }
-    auto pixels = decode_streaming_window(window_7, overlap, is_last, max_frames);
-    Tensor out(pixels.shape(), DataType::UINT8, Backend::CPU);
-    const auto* src = static_cast<const float*>(pixels.data());
-    auto* dst = static_cast<uint8_t*>(out.data());
-    for (int64_t i = 0; i < pixels.numel(); ++i)
-        dst[i] = static_cast<uint8_t>(std::clamp(src[i] * 255.0f + 0.5f, 0.0f, 255.0f));
+    struct Axis { std::vector<int> starts, lengths, overlaps; };
+    const int tile_size = decode_tile_size_;
+    const int tile_overlap = tile_size / 4;
+    auto split = [tile_size, tile_overlap](int length) {
+        Axis axis;
+        if (length <= tile_size) { axis.starts = {0}; axis.lengths = {length}; return axis; }
+        int count = (length + tile_size - 1) / tile_size;
+        while (count * tile_size - tile_overlap * (count - 1) < length) ++count;
+        axis.overlaps.assign(count - 1, tile_overlap);
+        const int slack = count * tile_size - tile_overlap * (count - 1) - length;
+        for (int i = 0; i < slack; ++i) ++axis.overlaps[i % (count - 1)];
+        axis.starts = {0}; axis.lengths.assign(count, tile_size);
+        for (int i = 0; i < count - 1; ++i) axis.starts.push_back(axis.starts.back() + tile_size - axis.overlaps[i]);
+        return axis;
+    };
+    const int ot = t * 4, oh = h * 16, ow = w * 16;
+    const auto ys = split(h), xs = split(w);
+    Tensor out = zeros({ot, oh, ow, 3}, DataType::FP32, Backend::CUDA);
+    Tensor wsum = zeros({oh, ow}, DataType::FP32, Backend::CUDA);
+    Tensor tile_gpu;
+    for (size_t iy = 0; iy < ys.starts.size(); ++iy) {
+        const int th = ys.lengths[iy];
+        const int ov_top = iy > 0 ? ys.overlaps[iy - 1] * 16 : 0;
+        const int ov_bot = iy + 1 < ys.starts.size() ? ys.overlaps[iy] * 16 : 0;
+        for (size_t ix = 0; ix < xs.starts.size(); ++ix) {
+            const int tw = xs.lengths[ix];
+            const int ov_left = ix > 0 ? xs.overlaps[ix - 1] * 16 : 0;
+            const int ov_right = ix + 1 < xs.starts.size() ? xs.overlaps[ix] * 16 : 0;
+            if (!tile_gpu.data() || tile_gpu.size(1) != th || tile_gpu.size(2) != tw) {
+                tile_gpu = Tensor({t, th, tw, 24}, DataType::FP32, Backend::CUDA);
+            }
+            cuda::h3_vae_gather_tile_gpu(latents_gpu, tile_gpu, ys.starts[iy], xs.starts[ix]);
+            auto tile_px = decode_chunk(tile_gpu, {}, false);
+            cuda::h3_vae_tile_blend_accumulate_gpu(
+                tile_px, out, &wsum,
+                ys.starts[iy] * 16, xs.starts[ix] * 16,
+                ov_top, ov_bot, ov_left, ov_right);
+        }
+    }
+    cuda::h3_vae_normalize_wsum_gpu(out, wsum);
     return out;
+}
+
+Tensor H3VideoVAE::decode_streaming_window_rgb24(const Tensor& window_7, Tensor& overlap, bool is_last, int max_frames) {
+    if (window_7.dtype() != DataType::FP32 || window_7.ndim() != 4 ||
+        window_7.size(0) != 7 || window_7.size(3) != 24 || max_frames < 1)
+        throw std::invalid_argument("decode_streaming_window_rgb24 expects [7,H,W,24]");
+    // Full GPU fast path for both single-tile and multi-tile resolutions:
+    // keep tile gather, decode, 2D overlap blend, temporal overlap blend,
+    // ImageNet denorm, and FP32->UINT8 RGB24 packing entirely on GPU.
+    Tensor latents_gpu = (window_7.backend() == Backend::CUDA) ? window_7 : window_7.to_cuda();
+    auto decoded_gpu = decode_tiled_chunk_gpu(latents_gpu);
+    auto rgb_gpu = cuda::h3_vae_stream_blend_rgb24(decoded_gpu, overlap, is_last, max_frames);
+    return rgb_gpu.to_cpu();
 }
 
 Tensor H3VideoVAE::decode_tiled_chunk(const Tensor& latents) {

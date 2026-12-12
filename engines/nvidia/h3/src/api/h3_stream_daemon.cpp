@@ -11,11 +11,13 @@
 #include "cuda/flash_attention.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -110,7 +112,13 @@ private:
     }
 };
 
-Tensor read_rgb_file(const nlohmann::json& image) {
+static double h3_vram_used_mib() {
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return 0.0;
+    return double(total_b - free_b) / (1024.0 * 1024.0);
+}
+
+static Tensor read_rgb_file(const nlohmann::json& image) {
     const int height = image.at("height"), width = image.at("width");
     const int frames = image.value("frames", 1);
     std::ifstream file(image.at("rgb").get<std::string>(), std::ios::binary | std::ios::ate);
@@ -277,13 +285,222 @@ static bool read_tensor_bin(std::ifstream& f, Tensor& out, Backend dst_backend) 
     return true;
 }
 
+// Dedicated single-worker background VAE decoder running on its own
+// cudaStreamNonBlocking stream so window k VAE decode overlaps concurrently
+// with chunk k+1 DiT denoising on the main thread.
+class AsyncVaeWorker {
+public:
+    struct Job {
+        H3VideoVAE* vae = nullptr;
+        Tensor win7;
+        int win_idx = 0;
+        bool is_last = false;
+        int max_frames = 0;
+        std::string attn_backend;
+        double denoise_s = 0.0;
+        double kv_commit_s = 0.0;
+        bool stream_chunks = false;
+        bool skip_disk_rgb = false;
+        std::vector<uint8_t>* streamed_rgb = nullptr;
+        double prefill_s = 0.0;
+        std::chrono::steady_clock::time_point loop_t0;
+    };
+
+    AsyncVaeWorker() = default;
+    ~AsyncVaeWorker() { stop(); }
+    AsyncVaeWorker(const AsyncVaeWorker&) = delete;
+    AsyncVaeWorker& operator=(const AsyncVaeWorker&) = delete;
+
+    void start(int device_id) {
+        if (started_) return;
+        device_id_ = device_id;
+        if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) {
+            throw std::runtime_error("Failed to create non-blocking async VAE CUDA stream");
+        }
+        started_ = true;
+        thread_ = std::thread([this]() { run_loop(); });
+    }
+
+    void stop() {
+        if (!started_) return;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (thread_.joinable()) thread_.join();
+        if (stream_) {
+            cudaStreamSynchronize(stream_);
+            cudaStreamDestroy(stream_);
+            stream_ = nullptr;
+        }
+        started_ = false;
+    }
+
+    void reset_request_stats() {
+        std::lock_guard<std::mutex> lk(mu_);
+        error_ = nullptr;
+        completed_windows_.store(0, std::memory_order_relaxed);
+        total_vae_s_ = 0.0;
+        ttff_s_ = 0.0;
+        ttff_recorded_ = false;
+    }
+
+    void submit(Job job) {
+        std::unique_lock<std::mutex> lk(mu_);
+        // Bound in-flight depth to 1 so VAE scratch VRAM never multiplies and
+        // any error is surfaced promptly.
+        done_cv_.wait(lk, [&]() { return in_flight_ < 1 || error_ != nullptr; });
+        if (error_) std::rethrow_exception(error_);
+        queue_.push_back(std::move(job));
+        ++in_flight_;
+        lk.unlock();
+        cv_.notify_one();
+    }
+
+    void wait_idle() {
+        std::unique_lock<std::mutex> lk(mu_);
+        done_cv_.wait(lk, [&]() { return in_flight_ == 0; });
+        if (error_) {
+            auto e = error_;
+            error_ = nullptr;
+            std::rethrow_exception(e);
+        }
+    }
+
+    int completed_windows() const { return completed_windows_.load(std::memory_order_acquire); }
+    double total_vae_s() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return total_vae_s_;
+    }
+    bool ttff_recorded() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return ttff_recorded_;
+    }
+    double ttff_s() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return ttff_s_;
+    }
+
+private:
+    void run_loop() {
+        cudaSetDevice(device_id_);
+        set_current_cuda_stream(stream_);
+        Tensor overlap_gpu;
+        std::string cur_attn;
+        while (true) {
+            Job job;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&]() { return stop_ || !queue_.empty(); });
+                if (stop_ && queue_.empty()) break;
+                job = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            try {
+                if (cur_attn != job.attn_backend) {
+                    cuda::set_attention_backend(job.attn_backend.c_str());
+                    cur_attn = job.attn_backend;
+                }
+                cuda::set_linear_math_mode(job.vae->is_fast_decoder() ? "bf16" : "fp16");
+                if (job.win_idx == 0) overlap_gpu = Tensor();
+                const auto t0 = std::chrono::steady_clock::now();
+                auto rgb_u8 = job.vae->decode_streaming_window_rgb24(
+                    job.win7, overlap_gpu, job.is_last, job.max_frames);
+                if (job.is_last) overlap_gpu = Tensor();
+                const int emit_f = static_cast<int>(rgb_u8.size(0));
+                const auto* rgb_ptr = static_cast<const uint8_t*>(rgb_u8.data());
+                const size_t rgb_bytes = rgb_u8.size_bytes();
+                if (!job.skip_disk_rgb && job.streamed_rgb) {
+                    const size_t base_off = job.streamed_rgb->size();
+                    job.streamed_rgb->resize(base_off + rgb_bytes);
+                    std::memcpy(job.streamed_rgb->data() + base_off, rgb_ptr, rgb_bytes);
+                }
+                const auto t1 = std::chrono::steady_clock::now();
+                const double win_dec_s = std::chrono::duration<double>(t1 - t0).count();
+                if (job.stream_chunks) {
+                    nlohmann::json ev = {
+                        {"event", "chunk"}, {"chunk", job.win_idx}, {"frames", emit_f},
+                        {"rgb_bytes", rgb_bytes}, {"denoise_s", job.denoise_s},
+                        {"kv_commit_s", job.kv_commit_s}, {"decode_s", win_dec_s}
+                    };
+#ifndef _WIN32
+                    std::string hdr = ev.dump() + "\n";
+                    auto write_all = [](const char* data, size_t len) {
+                        size_t off = 0;
+                        while (off < len) {
+                            const ssize_t n = ::write(STDOUT_FILENO, data + off, len - off);
+                            if (n <= 0) break;
+                            off += static_cast<size_t>(n);
+                        }
+                    };
+                    write_all(hdr.data(), hdr.size());
+                    write_all(reinterpret_cast<const char*>(rgb_ptr), rgb_bytes);
+#else
+                    std::cout << ev.dump() << '\n';
+                    std::cout.write(reinterpret_cast<const char*>(rgb_ptr), rgb_bytes);
+                    std::cout.flush();
+#endif
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    total_vae_s_ += win_dec_s;
+                    if (!ttff_recorded_) {
+                        ttff_s_ = job.prefill_s + std::chrono::duration<double>(t1 - job.loop_t0).count();
+                        ttff_recorded_ = true;
+                    }
+                    completed_windows_.fetch_add(1, std::memory_order_release);
+                    --in_flight_;
+                }
+                done_cv_.notify_all();
+            } catch (...) {
+                overlap_gpu = Tensor();
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    error_ = std::current_exception();
+                    queue_.clear();
+                    in_flight_ = 0;
+                }
+                done_cv_.notify_all();
+            }
+        }
+        overlap_gpu = Tensor();
+        set_current_cuda_stream(nullptr);
+    }
+
+    int device_id_ = 0;
+    cudaStream_t stream_ = nullptr;
+    bool started_ = false;
+    bool stop_ = false;
+    int in_flight_ = 0;
+    std::atomic<int> completed_windows_{0};
+    double total_vae_s_ = 0.0;
+    double ttff_s_ = 0.0;
+    bool ttff_recorded_ = false;
+    std::exception_ptr error_;
+    std::deque<Job> queue_;
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::condition_variable done_cv_;
+    std::thread thread_;
+};
+
 // Persistent resident engine across requests (P0 daemon + P1 17-frame streaming).
 struct PersistentEngine {
+    ~PersistentEngine() {
+        async_vae_worker.stop();
+        resident_video_vae.reset();
+        resident_audio_vae.reset();
+        dit.reset();
+    }
+
     std::string dit_path;
     std::string lora_path;
     float lora_strength = 1.0f;
     std::string math_mode;
     std::string attention_backend;
+    int active_cache_mib = 0;
+    int active_reserve_mib = 0;
     std::unique_ptr<H3Transformer> dit;
 
     // Persistent resident FAST8 Video VAE (~1.02 GiB FP16) and Audio VAE (~577 MiB)
@@ -292,6 +509,7 @@ struct PersistentEngine {
     std::unique_ptr<H3VideoVAE> resident_video_vae;
     std::string resident_audio_vae_path;
     std::unique_ptr<H3AudioVAE> resident_audio_vae;
+    AsyncVaeWorker async_vae_worker;
 
     // Session-level portrait/prompt condition cache (avoids re-running Qwen3-VL-32B &
     // Condition VideoVAE on every live-avatar reply turn when portrait+prompt are unchanged).
@@ -420,7 +638,22 @@ struct PersistentEngine {
         cuda::set_linear_math_mode(want_math.c_str());
         cuda::set_attention_backend(want_attn.c_str());
 
+        const int cache_mib = req.value("dit_weight_cache_mib", 20480);
+        const int reserve_mib = req.value("dit_weight_cache_reserve_mib", 1024);
+        const int host_cache_mib = req.value("dit_host_weight_cache_mib", 14336);
         if (dit && dit_path == want_dit && lora_path == want_lora && lora_strength == want_strength) {
+            if (cache_mib != active_cache_mib || reserve_mib != active_reserve_mib) {
+                dit->set_allow_int8_weight_promotion(false);
+                dit->set_weight_cache_budget(size_t(cache_mib) * 1024 * 1024);
+                dit->set_weight_cache_reserve(size_t(reserve_mib) * 1024 * 1024);
+                if (host_cache_mib > 0) dit->set_host_weight_cache_budget(size_t(host_cache_mib) * 1024 * 1024);
+                active_cache_mib = cache_mib;
+                active_reserve_mib = reserve_mib;
+                int dev = 0; cudaMemPool_t pool = nullptr;
+                if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess)
+                    cudaMemPoolTrimTo(pool, 0);
+            }
+            dit->set_mlp_chunk_rows(req.value("mlp_chunk_rows", 0));
             return;
         }
         dit.reset();
@@ -428,11 +661,12 @@ struct PersistentEngine {
         clear_h3_dwd_cache();
         dit = std::make_unique<H3Transformer>(want_dit);
         if (!want_lora.empty()) dit->load_lora(want_lora, want_strength);
-        const int cache_mib = req.value("dit_weight_cache_mib", 20480);
-        const int reserve_mib = req.value("dit_weight_cache_reserve_mib", 1024);
         dit->set_weight_cache_budget(size_t(cache_mib) * 1024 * 1024);
         dit->set_weight_cache_reserve(size_t(reserve_mib) * 1024 * 1024);
+        if (host_cache_mib > 0) dit->set_host_weight_cache_budget(size_t(host_cache_mib) * 1024 * 1024);
         dit->set_mlp_chunk_rows(req.value("mlp_chunk_rows", 0));
+        active_cache_mib = cache_mib;
+        active_reserve_mib = reserve_mib;
         dit_path = want_dit;
         lora_path = want_lora;
         lora_strength = want_strength;
@@ -615,6 +849,7 @@ struct PersistentEngine {
             }
         }
         const double text_encode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - text_t0).count();
+        const double vram_after_cond_mib = h3_vram_used_mib();
 
         // 3. Prefill GLOBAL + REFERENCE + MOTION PROMPT into Causal KV-Cache (once per session!)
         const auto prefill_t0 = std::chrono::steady_clock::now();
@@ -684,6 +919,8 @@ struct PersistentEngine {
         }
         cudaDeviceSynchronize();
         const double prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - prefill_t0).count();
+        const double vram_after_prefill_mib = h3_vram_used_mib();
+        double vram_chunk_peak_mib = vram_after_prefill_mib;
 
         // 4. Streaming 17-frame causal chunk generation loop
         const float pi_max_t = req.value("pi_max_raw_t", 1.0f);
@@ -713,14 +950,33 @@ struct PersistentEngine {
         // Resident FAST8 Video VAE streaming state (bit-exact 7-latent window / 5-stride overlap blend).
         const int vae_windows = !use_dwd ? std::max(1, (total_frames - 5) / 17) : 0;
         const int vae_tile_size = req.value("video_vae_tile_size", 32);
+        const bool async_vae = !use_dwd && req.value("async_vae", true);
         H3VideoVAE* active_vae = nullptr;
         if (!use_dwd) {
             active_vae = &get_resident_video_vae(models.at("video_vae"), vae_tile_size);
+            // Pre-upload decoder weights & tile RoPE tables on stream 0 so the
+            // async worker stream never mutates device_weights_ concurrently.
+            active_vae->warmup_decoder_weights(7, std::min(lh, vae_tile_size), std::min(lw, vae_tile_size));
+            if (async_vae) {
+                int dev_id = 0;
+                cudaGetDevice(&dev_id);
+                async_vae_worker.start(dev_id);
+                async_vae_worker.reset_request_stats();
+            }
         }
+        struct AsyncVaeDrainGuard {
+            AsyncVaeWorker* w = nullptr;
+            ~AsyncVaeDrainGuard() {
+                if (w) {
+                    try { w->wait_idle(); } catch (...) {}
+                }
+            }
+        } vae_drain_guard{async_vae ? &async_vae_worker : nullptr};
         int vae_win_idx = 0;
         int vae_emitted = 0;
         Tensor vae_overlap;
         double vae_decode_s = 0.0;
+        double vae_drain_s = 0.0;
         const size_t latent_frame_elems = size_t(lh) * lw * 24;
 
         const auto ftimes_all = temporal_position_grid(total_lt, media_origin);
@@ -819,7 +1075,7 @@ struct PersistentEngine {
                     if (!driving_audio) cuda::h3_euler_inplace(dev_a, pred.audio, sa[s] - sa[s + 1]);
                 }
             }
-            cudaDeviceSynchronize();
+            cudaStreamSynchronize(nullptr);
             const double denoise_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - d_t0).count();
 
             // Commit clean chunk into KV-cache (skip on last chunk or when reused from final denoise step!)
@@ -855,7 +1111,7 @@ struct PersistentEngine {
                         kv_cache.erase_entry(ak);
                     }
                 }
-                cudaDeviceSynchronize();
+                cudaStreamSynchronize(nullptr);
                 kv_commit_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - kv_t0).count();
             }
 
@@ -920,39 +1176,69 @@ struct PersistentEngine {
                                     latent_frame_elems * sizeof(float));
                     }
                     const bool is_last_win = (vae_win_idx + 1 == vae_windows);
-                    auto rgb_u8 = active_vae->decode_streaming_window_rgb24(
-                        win7, vae_overlap, is_last_win, total_frames - vae_emitted);
-                    const int emit_f = static_cast<int>(rgb_u8.size(0));
-                    const auto* rgb_ptr = static_cast<const uint8_t*>(rgb_u8.data());
-                    const size_t rgb_bytes = rgb_u8.size_bytes();
-                    if (!skip_disk_rgb) {
-                        const size_t base_off = streamed_rgb.size();
-                        streamed_rgb.resize(base_off + rgb_bytes);
-                        std::memcpy(streamed_rgb.data() + base_off, rgb_ptr, rgb_bytes);
+                    const int max_win_f = total_frames - vae_emitted;
+                    const int expect_take = std::min(17, max_win_f);
+                    const int expect_tail = (is_last_win && expect_take < max_win_f) ? std::min(5, max_win_f - expect_take) : 0;
+                    const int expect_emit = expect_take + expect_tail;
+                    if (async_vae) {
+                        AsyncVaeWorker::Job job;
+                        job.vae = active_vae;
+                        job.win7 = std::move(win7);
+                        job.win_idx = vae_win_idx;
+                        job.is_last = is_last_win;
+                        job.max_frames = max_win_f;
+                        job.attn_backend = attention_backend;
+                        job.denoise_s = denoise_s;
+                        job.kv_commit_s = kv_commit_s;
+                        job.stream_chunks = stream_chunks;
+                        job.skip_disk_rgb = skip_disk_rgb;
+                        job.streamed_rgb = &streamed_rgb;
+                        job.prefill_s = prefill_s;
+                        job.loop_t0 = loop_t0;
+                        async_vae_worker.submit(std::move(job));
+                        const double wait_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - dec_t0).count();
+                        decode_s += wait_s;
+                        vae_emitted += expect_emit;
+                        ++vae_win_idx;
+                        if (async_vae_worker.completed_windows() >= 1) {
+                            dit->set_allow_int8_weight_promotion(true);
+                        }
+                    } else {
+                        auto rgb_u8 = active_vae->decode_streaming_window_rgb24(
+                            win7, vae_overlap, is_last_win, max_win_f);
+                        const int emit_f = static_cast<int>(rgb_u8.size(0));
+                        const auto* rgb_ptr = static_cast<const uint8_t*>(rgb_u8.data());
+                        const size_t rgb_bytes = rgb_u8.size_bytes();
+                        if (!skip_disk_rgb) {
+                            const size_t base_off = streamed_rgb.size();
+                            streamed_rgb.resize(base_off + rgb_bytes);
+                            std::memcpy(streamed_rgb.data() + base_off, rgb_ptr, rgb_bytes);
+                        }
+                        const double win_dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - dec_t0).count();
+                        decode_s += win_dec_s;
+                        vae_decode_s += win_dec_s;
+                        if (!ttff_recorded) {
+                            ttff_s = prefill_s + std::chrono::duration<double>(std::chrono::steady_clock::now() - loop_t0).count();
+                            ttff_recorded = true;
+                        }
+                        if (stream_chunks) {
+                            nlohmann::json ev = {
+                                {"event", "chunk"}, {"chunk", vae_win_idx}, {"frames", emit_f},
+                                {"rgb_bytes", rgb_bytes}, {"denoise_s", denoise_s},
+                                {"kv_commit_s", kv_commit_s}, {"decode_s", win_dec_s}
+                            };
+                            async_writer->push_tensor(ev.dump(), std::move(rgb_u8));
+                        }
+                        vae_emitted += emit_f;
+                        ++vae_win_idx;
+                        // Once resident FAST8 VAE has completed its first window, VRAM residency is exact:
+                        // enable reserve-guarded in-place NVFP4 -> INT8 promotion for subsequent chunks.
+                        if (vae_win_idx == 1) dit->set_allow_int8_weight_promotion(true);
                     }
-                    const double win_dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - dec_t0).count();
-                    decode_s += win_dec_s;
-                    vae_decode_s += win_dec_s;
-                    if (!ttff_recorded) {
-                        ttff_s = prefill_s + std::chrono::duration<double>(std::chrono::steady_clock::now() - loop_t0).count();
-                        ttff_recorded = true;
-                    }
-                    if (stream_chunks) {
-                        nlohmann::json ev = {
-                            {"event", "chunk"}, {"chunk", vae_win_idx}, {"frames", emit_f},
-                            {"rgb_bytes", rgb_bytes}, {"denoise_s", denoise_s},
-                            {"kv_commit_s", kv_commit_s}, {"decode_s", win_dec_s}
-                        };
-                        async_writer->push_tensor(ev.dump(), std::move(rgb_u8));
-                    }
-                    vae_emitted += emit_f;
-                    ++vae_win_idx;
-                    // Once resident FAST8 VAE has completed its first window, VRAM residency is exact:
-                    // enable reserve-guarded in-place NVFP4 -> INT8 promotion for subsequent chunks.
-                    if (vae_win_idx == 1) dit->set_allow_int8_weight_promotion(true);
                 }
             }
             const double c_tot = std::chrono::duration<double>(std::chrono::steady_clock::now() - c_t0).count();
+            vram_chunk_peak_mib = std::max(vram_chunk_peak_mib, h3_vram_used_mib());
             const double fps = sp.video_frames / std::max(c_tot, 1e-6);
             log_out << "chunk " << (c + 1) << "/" << num_chunks
                     << " (" << sp.video_frames << "f): denoise=" << denoise_s
@@ -964,7 +1250,20 @@ struct PersistentEngine {
                 {"decode_s", decode_s}, {"total_s", c_tot}, {"fps", fps}
             });
         }
+        if (async_vae) {
+            const auto drain_t0 = std::chrono::steady_clock::now();
+            async_vae_worker.wait_idle();
+            vae_drain_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - drain_t0).count();
+            vae_decode_s = async_vae_worker.total_vae_s();
+            if (async_vae_worker.ttff_recorded()) {
+                ttff_s = async_vae_worker.ttff_s();
+                ttff_recorded = true;
+            }
+            cudaDeviceSynchronize();
+        }
         if (async_writer) async_writer->finish();
+        const double stream_loop_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - loop_t0).count();
+        const double e2e_stream_fps = total_frames / std::max(stream_loop_s, 1e-6);
         kv_cache.clear();
         cuda::clear_h3_kv_workspace();
         {
@@ -1005,17 +1304,24 @@ struct PersistentEngine {
             {"status", "streaming_complete"},
             {"session_cache_hit", cache_hit},
             {"disk_cache_hit", disk_cache_hit},
-            {"streaming_vae", !use_dwd},
+            {"streaming_vae", !use_dwd}, {"async_vae", async_vae},
             {"width", width}, {"height", height}, {"frames", total_frames}, {"chunks", num_chunks},
             {"steps", steps}, {"math_mode", math_mode}, {"nvfp4_backend", cuda::nvfp4_execution_backend()},
             {"use_dwd", use_dwd}, {"driving_audio", driving_audio},
             {"condition_encode_s", cond_encode_s}, {"text_encode_s", text_encode_s},
             {"prefill_s", prefill_s}, {"ttff_s", ttff_s},
-            {"vae_decode_s", vae_decode_s}, {"audio_decode_s", audio_decode_s},
+            {"vae_decode_s", vae_decode_s}, {"vae_drain_s", vae_drain_s}, {"audio_decode_s", audio_decode_s},
+            {"stream_loop_s", stream_loop_s}, {"e2e_stream_fps", e2e_stream_fps},
             {"wall_s", wall_s}, {"steady_chunk_fps", steady_fps},
             {"dit_resident_gib", double(dit->weight_cache_bytes()) / (1024.0 * 1024.0 * 1024.0)},
             {"dit_cache_hits", dit->weight_cache_hits()},
             {"dit_cache_uploads", dit->weight_cache_uploads()},
+            {"vram_mib", {
+                {"after_cond", vram_after_cond_mib},
+                {"after_prefill", vram_after_prefill_mib},
+                {"chunk_peak", vram_chunk_peak_mib},
+                {"peak", std::max({vram_after_cond_mib, vram_after_prefill_mib, vram_chunk_peak_mib})}
+            }},
             {"chunk_reports", chunk_reports}
         };
         std::ofstream(out_dir + "/streaming_metrics.json") << report.dump(2) << '\n';
@@ -1054,15 +1360,20 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 if (cmd == "run_request") {
-                    nlohmann::json req;
-                    if (msg.contains("request_path")) {
-                        std::ifstream in(msg.at("request_path").get<std::string>());
-                        in >> req;
-                    } else {
-                        req = msg.at("request");
+                    try {
+                        nlohmann::json req;
+                        if (msg.contains("request_path")) {
+                            std::ifstream in(msg.at("request_path").get<std::string>());
+                            in >> req;
+                        } else {
+                            req = msg.at("request");
+                        }
+                        auto res = engine.run_streaming(req);
+                        std::cout << res.dump() << '\n' << std::flush;
+                    } catch (const std::exception& err) {
+                        std::cout << nlohmann::json({{"event", "error"}, {"status", "failed"}, {"error", err.what()}}).dump()
+                                  << '\n' << std::flush;
                     }
-                    auto res = engine.run_streaming(req);
-                    std::cout << res.dump() << '\n' << std::flush;
                 }
             }
             return 0;
