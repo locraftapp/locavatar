@@ -416,7 +416,8 @@ bool check_sage_prefix_cache_budget(int total_len) {
  size_t free_b = 0, total_b = 0;
  if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return false;
  sage_prefix_cache_budget_checked_len = total_len;
- sage_prefix_cache_allowed = (free_b > delta + (size_t(2) << 30));
+ // Keep 4.0 GiB headroom so co-resident MOSS-TTS + NanoVSR 2x (even at 480x2) never OOM.
+ sage_prefix_cache_allowed = (free_b > delta + (size_t(4) << 30));
  return sage_prefix_cache_allowed;
 }
 }

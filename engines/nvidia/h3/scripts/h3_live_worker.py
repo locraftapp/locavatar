@@ -227,9 +227,9 @@ class NanoVSRGpuUpscaler:
             p = w.shape[2] // 2
             return F.conv2d(x, w, b, padding=p)
 
-        # Process full 17-frame streaming chunks in one pass, with N=1 spatial upsample
-        # to keep peak PyTorch VRAM under ~900 MiB alongside H3 DiT.
-        chunk_len = 17
+        # Process full 17-frame streaming chunks at <=384x704, or 9-frame sub-chunks at >=480x864
+        # so peak PyTorch VRAM stays under ~1.2 GiB alongside H3 DiT + MOSS-TTS.
+        chunk_len = 17 if (src_w * src_h <= 384 * 704) else 9
         with torch.inference_mode():
             for start in range(0, count, chunk_len):
                 end = min(count, start + chunk_len)
@@ -238,6 +238,7 @@ class NanoVSRGpuUpscaler:
                 x = (chunk.permute(0, 3, 1, 2).to(torch.float16) * (1.0 / 255.0)).contiguous(
                     memory_format=torch.channels_last
                 )
+                del chunk
                 feats = F.leaky_relu(conv2d(x, self.extract), 0.1, inplace=True)
 
                 ctx_f = [None] * L
@@ -256,11 +257,14 @@ class NanoVSRGpuUpscaler:
                         h = F.leaky_relu(conv2d(h, wb), 0.1, inplace=True)
                     ctx_b[i] = h
                     prev = h
+                del feats, prev
 
-                out_gpu = torch.empty((L, dst_h, dst_w, 3), dtype=torch.uint8, device=self.device)
                 for i in range(L):
                     joined = torch.cat([ctx_f[i], ctx_b[i]], dim=1)
+                    ctx_f[i] = None
+                    ctx_b[i] = None
                     h = conv2d(joined, self.fusion)
+                    del joined
                     h = F.prelu(F.pixel_shuffle(conv2d(h, self.up1), 2), self.p1)
                     if scale == 2:
                         h = F.prelu(conv2d(h, self.up2), self.p2_per_phase)
@@ -272,8 +276,12 @@ class NanoVSRGpuUpscaler:
                         y = conv2d(h, self.last) + F.interpolate(
                             x[i : i + 1], scale_factor=scale, mode="bilinear", align_corners=False
                         )
-                    out_gpu[i] = (y.clamp_(0.0, 1.0) * 255.0).round().to(torch.uint8)[0].permute(1, 2, 0)
-                self._pinned_out[start:end].copy_(out_gpu, non_blocking=False)
+                    del h
+                    frame_u8 = (y.clamp_(0.0, 1.0) * 255.0).round().to(torch.uint8)[0].permute(1, 2, 0)
+                    del y
+                    self._pinned_out[start + i].copy_(frame_u8, non_blocking=False)
+                    del frame_u8
+                del x, ctx_f, ctx_b
         return memoryview(self._pinned_out.numpy()).tobytes()
 
 
