@@ -317,6 +317,25 @@ class NativeWorker:
             command += ["--prompt",
                         "Locked tripod portrait. Keep the face centered at a constant size and the background still. "
                         "Relaxed posture, with very small head movements, natural blinks and subtle breathing."]
+        elif engine_type == "flashhead":
+            fh_worker = Path(__file__).resolve().parents[3] / "engines/nvidia/flashhead/scripts/flashhead_live_worker.py"
+            fh_models = getattr(config, "flashhead_models", None)
+            command = [
+                sys.executable, str(fh_worker), "--live-worker",
+                "--image", str(portrait),
+                "--avatar-size", str(width), str(height),
+                "--upscale", str(scale),
+                "--output", str(config.work),
+                "--s3-models", str(config.models),
+            ]
+            if fh_models is not None:
+                command += ["--model-root", str(fh_models)]
+            if getattr(config, "wav2vec_dir", None):
+                command += ["--wav2vec-dir", str(config.wav2vec_dir)]
+            if getattr(config, "flashhead_fp8", False):
+                command += ["--fp8"]
+            if getattr(config, "flashhead_no_compile", False):
+                command += ["--no-compile"]
         else:
             s3_bin = getattr(config, "s3_engine", None) or config.engine
             weights = config.models / "upscale_models/nanovsr_644k_x4.safetensors"
@@ -967,12 +986,24 @@ class Service:
         s3_bin = getattr(self.config, "s3_engine", None)
         return bool(s3_bin and s3_bin.is_file() and (self.config.models / "diffusion_models").is_dir())
 
+    def flashhead_available(self):
+        fh_models = getattr(self.config, "flashhead_models", None)
+        fh_worker = Path(__file__).resolve().parents[3] / "engines/nvidia/flashhead/scripts/flashhead_live_worker.py"
+        return bool(
+            fh_worker.is_file()
+            and fh_models
+            and (fh_models / "Model_Lite").is_dir()
+            and (fh_models / "VAE_LTX").is_dir()
+        )
+
     def video_engine_catalog(self):
         items = []
         if self.h3_available():
             items.append({"key": "h3", "name": "SenseNova-Realita (H3)"})
         if self.s3_available():
             items.append({"key": "vidu-s3", "name": "Vidu S3"})
+        if self.flashhead_available():
+            items.append({"key": "flashhead", "name": "SoulX-FlashHead Lite (1.3B)"})
         if not items:
             items.append({"key": self.engine_type, "name": self.engine_type})
         return items
@@ -1049,13 +1080,13 @@ class Service:
             await self.worker.start(self.portrait, *self.avatar_size, scale, engine_type=self.engine_type)
             self.vad = await asyncio.to_thread(self.load_vad)
             self.phase = "generating_idle"
-            if self.engine_type == "h3":
+            if self.engine_type in ("h3", "flashhead"):
                 # Single calm 5s silent clip wrapped via seamless ping-pong (~10s cycle):
-                # eliminates the ~3-5s multi-seed RefA2V repaint/flash AND speeds up startup ~2x.
+                # eliminates multi-seed repaint/flash AND speeds up startup ~2x.
                 idle_clip = []
                 measured = await self.worker.generate(duration=5, seed=IDLE_SEEDS[0], receive=idle_clip.extend)
-                LOG.info("Generated H3 seamless ping-pong idle (%d frames -> %d loop) in %.3fs",
-                         len(idle_clip), max(len(idle_clip), 2 * len(idle_clip) - 2), measured["seconds"])
+                LOG.info("Generated %s seamless ping-pong idle (%d frames -> %d loop) in %.3fs",
+                         self.engine_type, len(idle_clip), max(len(idle_clip), 2 * len(idle_clip) - 2), measured["seconds"])
                 self.idle = pingpong_loop(idle_clip)
             else:
                 clips = []
@@ -1549,12 +1580,14 @@ class Service:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for argument in ("engine", "models", "image", "work"):
+    parser.add_argument("--engine", type=lambda value: Path(value).resolve(), default=None,
+                        help="Path to native engine binary (vidu_generate or h3_stream_daemon; optional for flashhead)")
+    for argument in ("models", "image", "work"):
         parser.add_argument(f"--{argument}", type=lambda value: Path(value).resolve(), required=True)
     for argument in ("moss", "asr", "vad"):
         parser.add_argument(f"--{argument}", type=lambda value: Path(value).resolve(), default=None)
-    parser.add_argument("--engine-type", choices=("vidu-s3", "h3"), default="h3",
-                        help="Initial avatar video engine backend: h3 (SenseNova-Realita-V1.0, default) or vidu-s3")
+    parser.add_argument("--engine-type", choices=("vidu-s3", "h3", "flashhead"), default="h3",
+                        help="Initial avatar video engine backend: h3 (SenseNova-Realita), vidu-s3, or flashhead (SoulX-FlashHead Lite)")
     parser.add_argument("--s3-engine", type=lambda value: Path(value).resolve(), default=None,
                         help="Path to vidu_generate binary (auto-detected beside --engine if omitted)")
     parser.add_argument("--h3-engine", type=lambda value: Path(value).resolve(), default=None,
@@ -1572,9 +1605,30 @@ def main():
         ),
         _repo_root / "models" / "h3-realtime",
     )
+    _default_flashhead_models = next(
+        (
+            p for p in (
+                _repo_root / "models" / "SoulX-FlashHead-1_3B-Lite",
+                _repo_root / "models" / "SoulX-FlashHead-1_3B",
+                _repo_root.parent / "models" / "SoulX-FlashHead-1_3B-Lite",
+                _repo_root.parent / "models" / "SoulX-FlashHead-1_3B",
+            )
+            if (p / "Model_Lite").is_dir() and (p / "VAE_LTX").is_dir()
+        ),
+        _repo_root / "models" / "SoulX-FlashHead-1_3B-Lite",
+    )
     parser.add_argument("--h3-models", type=lambda value: Path(value).resolve(),
                         default=_default_h3_models,
                         help="H3 Realtime (SenseNova-Realita-V1.0) model root when --engine-type h3")
+    parser.add_argument("--flashhead-models", type=lambda value: Path(value).resolve(),
+                        default=_default_flashhead_models,
+                        help="SoulX-FlashHead-1_3B Lite model root (Model_Lite/ + VAE_LTX/) when --engine-type flashhead")
+    parser.add_argument("--wav2vec-dir", type=lambda value: Path(value).resolve(), default=None,
+                        help="Optional wav2vec2-base-960h directory for SoulX-FlashHead (auto-reuses Vidu S3 wav2vec2 if omitted)")
+    parser.add_argument("--flashhead-fp8", action="store_true",
+                        help="Enable FP8 W8A8 GEMM for SoulX-FlashHead Lite DiT")
+    parser.add_argument("--flashhead-no-compile", action="store_true",
+                        help="Disable torch.compile for SoulX-FlashHead Lite")
     parser.add_argument("--h3-variant", default="nvfp4-base",
                         help="H3 DiT variant (nvfp4-base [default: 4-step Renoise + FAST8], nvfp4-dwd [2-step], int8)")
     parser.add_argument("--h3-lora", default=None,
@@ -1595,17 +1649,20 @@ def main():
     parser.add_argument("--env", type=Path, default=Path(__file__).resolve().parents[3] / ".env",
                         help="Optional file holding LOCAVATAR_LLM_* settings. See .env.example.")
     config = parser.parse_args()
-    # Auto-discover sibling vidu_generate and h3_stream_daemon binaries so both engines can be switched live.
-    if config.s3_engine is None:
+    # Auto-discover sibling vidu_generate and h3_stream_daemon binaries so engines can be switched live.
+    if config.s3_engine is None and config.engine is not None:
         cand_s3 = config.engine if config.engine.name == "vidu_generate" else config.engine.with_name("vidu_generate")
         config.s3_engine = cand_s3 if cand_s3.is_file() else None
-    if config.h3_engine is None:
+    if config.h3_engine is None and config.engine is not None:
         cand_h3 = config.engine if config.engine.name == "h3_stream_daemon" else config.engine.with_name("h3_stream_daemon")
         config.h3_engine = cand_h3 if cand_h3.is_file() else None
     if config.engine_type == "h3" and not (config.h3_engine and config.h3_engine.is_file() and config.h3_models.is_dir()):
         if config.s3_engine and config.s3_engine.is_file():
             LOG.warning("H3 engine/models unavailable; falling back to vidu-s3")
             config.engine_type = "vidu-s3"
+        elif (config.flashhead_models / "Model_Lite").is_dir() and (config.flashhead_models / "VAE_LTX").is_dir():
+            LOG.warning("H3/S3 unavailable; falling back to flashhead")
+            config.engine_type = "flashhead"
     if config.moss is None:
         config.moss = config.models / "tts" / "moss-tts-nano-onnx"
     if config.asr is None:
@@ -1614,14 +1671,17 @@ def main():
         config.vad = config.models / "vad" / "silero_vad.onnx"
     config.work.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    profile = detect_gpu_profile(config.s3_engine or config.engine)
+    profile = detect_gpu_profile(config.s3_engine or config.engine) if (config.s3_engine or config.engine) else {
+        "compute": "flashhead", "vram_gib": 0.0, "mxfp8_supported": False, "flags": [], "default_size": "512",
+    }
     config.engine_flags = profile["flags"]
     if config.size is None:
-        config.size = profile["default_size"]
+        config.size = "512" if config.engine_type == "flashhead" else profile["default_size"]
+    fh_ok = (config.flashhead_models / "Model_Lite").is_dir() and (config.flashhead_models / "VAE_LTX").is_dir()
     LOG.info(
-        "GPU profile: %s (%.1f GiB VRAM, mxfp8=%s) -> active engine=%s (s3=%s, h3=%s), initial size %s",
+        "GPU profile: %s (%.1f GiB VRAM, mxfp8=%s) -> active engine=%s (s3=%s, h3=%s, flashhead=%s), initial size %s",
         profile["compute"], profile["vram_gib"], profile["mxfp8_supported"],
-        config.engine_type, bool(config.s3_engine), bool(config.h3_engine and config.h3_models.is_dir()),
+        config.engine_type, bool(config.s3_engine), bool(config.h3_engine and config.h3_models.is_dir()), fh_ok,
         config.size,
     )
     service = Service(config)

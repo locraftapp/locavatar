@@ -14,6 +14,15 @@ elif [[ -d "$root/models/SenseNova-Realita-V1.0-Comfyui" ]]; then
 else
   h3_models="$root/models/h3-realtime"
 fi
+if [[ -n "${FLASHHEAD_MODELS:-}" ]]; then
+  flashhead_models="$FLASHHEAD_MODELS"
+elif [[ -d "$root/models/SoulX-FlashHead-1_3B-Lite" ]]; then
+  flashhead_models="$root/models/SoulX-FlashHead-1_3B-Lite"
+elif [[ -d "$root/../models/SoulX-FlashHead-1_3B-Lite" ]]; then
+  flashhead_models="$root/../models/SoulX-FlashHead-1_3B-Lite"
+else
+  flashhead_models="$root/models/SoulX-FlashHead-1_3B-Lite"
+fi
 engine_type="${ENGINE_TYPE:-h3}"
 
 cd "$root"
@@ -39,6 +48,7 @@ exec "$venv/bin/python" apps/web/server/vidu_live.py \
   --s3-engine "$s3_engine" \
   --models "$models" \
   --h3-models "$h3_models" \
+  --flashhead-models "$flashhead_models" \
   --h3-variant "${H3_VARIANT:-nvfp4-auto}" \
   --h3-attention "${H3_ATTENTION:-sage-int8}" \
   --asr "${ASR:-$models/asr/sensevoice-small-int8}" \
