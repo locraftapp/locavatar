@@ -5,9 +5,9 @@
 | Linux | NVIDIA CUDA | CLI and voice demo implemented, RTX 4090 verified |
 | Windows | NVIDIA CUDA | Planned |
 | Windows | AMD | Planned, GPU runtime selection and parity testing pending |
-| macOS | Apple Silicon with MLX | Planned |
+| macOS | Apple Silicon with MLX | Vidu-S3 Avatar Mini & H3 SenseNova-Realita-V1.0 implemented (`engines/mlx/`), Apple M5 Pro verified |
 
-The root CMake project selects a platform and backend profile. The current implementation lives under `engines/nvidia/vidu-s3`. The model bundle lives outside the source tree and is addressed by explicit paths. Each future backend can map the same model component names to its supported tensor format and kernels.
+The root CMake project selects a platform and backend profile. Linux NVIDIA lives under `engines/nvidia/vidu-s3` and macOS Apple Silicon MLX lives under `engines/mlx` (`engines/mlx/vidu_s3` for Vidu-S3 Avatar Mini and `engines/mlx/h3` for H3 SenseNova-Realita-V1.0; see [MACOS_MLX.md](MACOS_MLX.md)). The model bundle lives outside the source tree and is addressed by explicit paths. Each backend maps the same model component names to its supported tensor format and kernels.
 
 ```mermaid
 flowchart LR

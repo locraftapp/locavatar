@@ -7,7 +7,7 @@
 [![Product](https://img.shields.io/badge/官网-locraft.app%2Fzh--cn%2Flocavatar-087db7.svg)](https://locraft.app/zh-cn/locavatar/)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20(CUDA)-blue.svg)](docs/LINUX_NVIDIA.md)
 [![Windows](https://img.shields.io/badge/Windows-Coming%20Soon-lightgrey.svg)](docs/ARCHITECTURE.md)
-[![macOS](https://img.shields.io/badge/macOS-Coming%20Soon-lightgrey.svg)](docs/ARCHITECTURE.md)
+[![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20(MLX)-blue.svg)](docs/MACOS_MLX.md)
 [![Models](https://img.shields.io/badge/HuggingFace-vidu--s3--avatar--mini--int4-yellow.svg)](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)
 [![License](https://img.shields.io/badge/License-Vidu%20S3%20Community-green.svg)](LICENSE)
 
@@ -107,7 +107,7 @@ xychart-beta
 | --- | --- | --- |
 | **Linux** | NVIDIA CUDA（`sm_75` / `sm_89` / `sm_120`） | **已支持**（纯 CLI、Web 语音 Demo 与多卡） |
 | **Windows** | NVIDIA CUDA / AMD | *Coming Soon* |
-| **macOS** | Apple Silicon (MLX) | *Coming Soon* |
+| **macOS** | Apple Silicon（MLX — Vidu S3 与 H3 SenseNova-Realita） | **已支持**（[部署指南与 M5 Pro 实测](docs/MACOS_MLX.md)） |
 
 ### 待办事项
 

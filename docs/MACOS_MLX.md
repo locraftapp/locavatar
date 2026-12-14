@@ -1,0 +1,153 @@
+# macOS Apple Silicon (MLX) Guide
+
+LocAvatar runs natively on Apple Silicon via **pure MLX** (no PyTorch or CUDA required at inference time), supporting both **Vidu-S3 Avatar Mini** and **H3 SenseNova-Realita-V1.0** (with **FAST8** 8-layer ViT Video VAE + **NanoVSR** 2×/4× super-resolution).
+
+## Supported Engines
+
+| Engine | Binary / Entrypoint | Architecture | Key MLX Optimizations |
+| --- | --- | --- | --- |
+| **Vidu-S3 Avatar Mini** | `build-mlx/bin/vidu_generate` | T5Gemma 9B Q4 + DAC/Wav2Vec2 + Wan2.2 Enc + 24L Backbone + 24L Refiner + LightVAE + NanoVSR | Load-time / offline AdaLN folding (drops 11.6 GB `modulate_proj` weights), MLX affine Q8/Q4 (`g64`), GPU BF16 sink/window KV cache |
+| **H3 SenseNova-Realita-V1.0** | `build-mlx/bin/h3_generate`, `build-mlx/bin/h3_live_worker` | Qwen3-VL 32B Q4 + H3 FP16 Cond Enc + 50L Single-Stream DiT + FAST8 8L ViT VAE + 32 kHz Audio VAE + NanoVSR | ConvRot-256 inverse Hadamard de-rotation to MLX Q4 (`g64`), on-demand `token_refiner` offload (-1.6 GB), INT8/INT4 quantized GPU KV cache (`--kv-bits`), persistent condition cache, `tile_size=16` FAST8 VAE |
+
+## Prerequisites & Build
+
+1. Apple Silicon Mac (macOS 14+, 24 GB+ unified memory recommended; 16 GB works with S3 Q4 at `288×480`).
+2. `ffmpeg` / `ffprobe` (`brew install ffmpeg`) and a Python 3.12 environment with `mlx`, `mlx-metal`, `numpy`, `Pillow`, `tokenizers`, and `safetensors`.
+3. Configure and build the MLX launchers with CMake (macOS auto-selects `LOCAVATAR_BACKEND=mlx`):
+
+```bash
+cmake -B build-mlx -DLOCAVATAR_BACKEND=mlx \
+  -DLOCAVATAR_MLX_PYTHON=/path/to/python3.12 \
+  -DLOCAVATAR_MLX_PYTHONPATH=/path/to/mlx-site-packages
+cmake --build build-mlx
+```
+
+Built wrappers in `build-mlx/bin/`:
+- `vidu_generate` — Vidu-S3 CLI, `--benchmark`, and `--live-worker`
+- `vidu_convert_mlx` — Offline Wan2.2 encoder extractor & AdaLN-folded Q8/Q4 compactor
+- `h3_generate` — H3 SenseNova-Realita-V1.0 RefA2V / RefA2VA CLI
+- `h3_live_worker` — H3 SenseNova-Realita-V1.0 `--live-worker` adapter for the Web Demo
+- `h3_convert_mlx` — ConvRot-256 INT8 → MLX affine Q4/Q8 DiT converter
+
+## Model Preparation & Offline Conversion
+
+### 1. Vidu-S3 Avatar Mini
+
+Recommended compact MLX weights on internal SSD (for 24 GB Macs, **Q4 folded** avoids swap even at `480×800 (+2×)` and allows co-resident Backbone + Refiner in live-worker mode):
+
+```bash
+# Extract 299 MB Wan2.2 encoder from Wan2.2_VAE.pth (0.16 s load vs 93 s zip read)
+./build-mlx/bin/vidu_convert_mlx extract-wan22-encoder \
+  --src /path/to/Wan2.2_VAE.pth \
+  --out /path/to/Vidu-S3/local/video_vae/vidu_s3_wan22_encoder_bf16.safetensors
+
+# Compact Backbone (AdaLN-folded Q4, 8.07 GB)
+./build-mlx/bin/vidu_convert_mlx compact-backbone \
+  --src /path/to/Vidu-S3/avatar-mini/backbone/mlx_int8_g64 \
+  --out /path/to/Vidu-S3/avatar-mini/backbone/mlx_int4_g64_folded \
+  --bits 4 --group-size 64
+
+# Compact Refiner (AdaLN-folded Q8 10.24 GB or Q4 5.55 GB)
+./build-mlx/bin/vidu_convert_mlx compact-refiner \
+  --src /path/to/Vidu-S3/refiner/avatar/quantized \
+  --out /path/to/Vidu-S3/refiner/avatar/mlx_int4_g64_folded \
+  --bits 4 --group-size 64
+```
+
+### 2. H3 SenseNova-Realita-V1.0 (with FAST8 VAE)
+
+Convert the pruned INT8 ConvRot-256 diffusion checkpoint (`Comfy-Org/SenseNova-Realita`) to native MLX affine Q4 (`12.53 GB` on disk; `10.18 GiB` resident after on-demand `token_refiner` release):
+
+```bash
+./build-mlx/bin/h3_convert_mlx \
+  --src /path/to/minimax_h3_sensenova_realita_v1_pruned_int8_convrot.safetensors \
+  --out /path/to/MiniMax-H3/diffusion_models/minimax_h3_sensenova_realita_v1_mlx_int4.safetensors \
+  --bits 4 --group-size 64
+```
+
+## Usage
+
+### Vidu-S3 CLI
+
+```bash
+# Recommended on 24 GB Mac: Q4 folded (--prefer-q4) at 288x480 + 2x NanoVSR -> 576x960
+./build-mlx/bin/vidu_generate \
+  --prefer-q4 \
+  --image assets/demo/avatar_example_image.png \
+  --audio assets/demo/avatar_example_audio.wav \
+  --prompt-file assets/demo/avatar_example_prompt.json \
+  --avatar-size 288 480 --duration 5.0 --upscale 2 --seed 42 \
+  --output out_s3_288.mp4
+```
+
+### H3 SenseNova-Realita-V1.0 CLI
+
+```bash
+# RefA2V (portrait + driving speech) with FAST8 VAE + 2x NanoVSR + disk condition cache
+./build-mlx/bin/h3_generate \
+  --image assets/demo/avatar_example_image.png \
+  --driving-audio assets/demo/avatar_example_audio.wav \
+  --width 288 --height 480 --frames 124 \
+  --vae fast8 --steps 4 --schedule euler --sampler renoise \
+  --video-shift 5.0 --audio-shift 3.0 --upscale 2 --seed 42 \
+  --condition-cache /tmp/h3_cond_cache \
+  --output out_h3_288.mp4
+```
+
+### Web Demo (macOS MLX)
+
+```bash
+# Vidu-S3 MLX Web Demo
+./apps/web/run-mlx-demo.sh --engine s3
+
+# H3 SenseNova-Realita MLX Web Demo
+./apps/web/run-mlx-demo.sh --engine h3
+```
+
+---
+
+## Benchmarks — Apple M5 Pro (24 GB Unified Memory, `17.76 GiB` Recommended GPU Working Set)
+
+All tests use `assets/demo/avatar_example_image.png` and `assets/demo/avatar_example_audio.wav` (seed 42). Vidu-S3 generates 5.00 s (120 frames @ 24 fps) + **2× NanoVSR**; H3 SenseNova-Realita generates 5.17 s (124 frames = `17×7 + 5` aligned @ 24 fps, 4-step Renoise, FAST8 VAE `tile_size=16`, cached portrait + Qwen3-VL condition) + **2× NanoVSR**.
+
+### 1. Vidu-S3 Avatar Mini (Optimized MLX Q4 Folded vs Q8)
+
+Optimizations included: zero-copy native `mx.load()` (20× faster cold load: `16.8 s → 0.81 s`), split-slice Refiner modulation (zero `[Nv, hidden]` FP32 allocation), `@mx.compile` fused RoPE/RMSNorm/SwiGLU/NanoVSR recurrent chains.
+
+| Precision | Base → Output (+2×) | Video Gen Time | Throughput | Cold E2E Wall | Backbone | Refiner | LightVAE (+Re-enc) | NanoVSR 2× | Peak Memory |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Q4 Folded (Opt)** | `288×480` → `576×960` | **34.63 s** | **3.47 fps** | **41.84 s** | 11.81 s | 10.86 s | 4.14 s | 7.82 s | **11.13 GiB** |
+| **Q4 Folded (Opt)** | `384×640` → `768×1280` | **58.13 s** | **2.06 fps** | **65.42 s** | 17.77 s | 21.01 s | 6.86 s | 12.50 s | **13.02 GiB** |
+| **Q4 Folded (Opt)** | `480×800` → `960×1600` | **96.50 s** | **1.24 fps** | **104.51 s** | 28.37 s | 37.98 s | 10.52 s | 19.63 s | **15.19 GiB** |
+| Q4 Folded (Pre-opt) | `288×480` → `576×960` | 39.89 s | 3.01 fps | 73.32 s | 13.46 s | 13.44 s | 4.40 s | 8.59 s | 11.98 GiB |
+| Q8 (`20.42` / `10.24 GB`) | `288×480` → `576×960` | 61.21 s | 1.96 fps | 107.10 s | 30.84 s | 15.32 s | 6.62 s | 8.45 s | 17.84 GiB |
+| Q8 | `384×640` → `768×1280` | 96.55 s | 1.24 fps | 142.10 s | 45.48 s | 28.04 s | 8.63 s | 14.39 s | 19.69 GiB |
+| Q8 | `480×800` → `960×1600` | 362.13 s | 0.33 fps | 414.11 s | 276.67 s* | 47.27 s | 14.19 s | 24.01 s | 21.95 GiB* |
+
+> \* At `480×800`, Q8 Backbone exceeds the 17.76 GiB GPU working set (`21.95 GiB` peak) and hits unified-memory paging. **Q4 Folded (Opt)** stays at `15.19 GiB` peak (**3.75× faster** than Q8) with indistinguishable visual quality.
+
+### 2. H3 SenseNova-Realita-V1.0 (Optimized MLX Q4 DiT + FAST8 VAE + NanoVSR 2×, 124 Frames)
+
+Optimizations included: split video/audio AdaLN without `[Lq, 6, 5376]` materialization, `@mx.compile` fused norm/RoPE/SwiGLU/NanoVSR, merged static KV prefixes (`prefix_gr` / `prefix_grp`), INT8/INT4 quantized GPU KV cache, and `--reuse-last-step-kv` (4 DiT forwards/chunk instead of 5).
+
+| Mode | Base → Output (+2×) | KV Cache | Video Gen Time | Throughput | Prefill | Denoise | KV Commit | FAST8 VAE | NanoVSR 2× | TTFF | Steady Active RAM |
+| --- | --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Opt + `--reuse-last-step-kv`** | `288×480` → `576×960` | INT8 | **64.83 s** | **1.91 fps** | 2.36 s | 47.05 s | 0.13 s | 6.39 s | 8.90 s | **17.17 s** | **14.02 GiB** |
+| **Opt (Full 4+1 KV)** | `288×480` → `576×960` | INT8 | **78.33 s** | **1.58 fps** | 2.99 s | 48.52 s | 11.54 s | 6.49 s | 8.79 s | 21.26 s | **14.06 GiB** |
+| **Opt + `--reuse-last-step-kv`** | `384×640` → `768×1280` | INT8 | **119.84 s** | **1.03 fps** | 2.37 s | 91.41 s | 0.19 s | 6.72 s | 19.17 s | **27.10 s** | **14.77 GiB** |
+| **Opt + `--reuse-last-step-kv`** | `480×800` → `960×1600` | INT4 | **227.00 s** | **0.55 fps** | 2.40 s | 181.51 s | 0.25 s | 13.01 s | 29.83 s | **44.11 s** | **13.73 GiB** |
+| Pre-opt (Full 4+1 KV) | `288×480` → `576×960` | INT8 | 99.46 s | 1.25 fps | 6.83 s | 59.01 s | 14.22 s | 6.63 s | 12.78 s | 27.81 s | 13.43 GiB |
+| Pre-opt (Full 4+1 KV) | `384×640` → `768×1280` | INT8 | 229.95 s | 0.54 fps | 6.91 s | 162.76 s | 25.95 s | 6.84 s | 27.48 s | 44.25 s | 14.18 GiB |
+| Pre-opt (Full 4+1 KV) | `480×800` → `960×1600` | INT4 | 339.48 s | 0.37 fps | 6.90 s | 238.72 s | 41.88 s | 13.18 s | 38.81 s | 70.73 s | 13.44 GiB |
+
+### 3. Reference Comparison — `locraft-app` C++/Metal H3 FL2VA Q8 + pi-H3 2-Step LoRA + FAST8 (124 Frames, `video.i2va`, 1× Base)
+
+For architectural comparison on the same M5 Pro 24 GB machine (`locraft-h3-dev`, full-clip non-streaming I2VA with 2 Euler forwards, Sol-Attn ~25–28% exact blocks, M5 NAX `attn_steel_nax`, layer-streamed 33 GB Q8, no NanoVSR 2×):
+
+| Base Resolution (1×) | Cold Total | Warm Denoise (2-step)\* | FAST8 Decode | Warm Gen (`denoise+vae`) | Warm Throughput (1×) | Peak Memory |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `288×480` | 52.33 s | ~28.69 s (step2: 14.34 s) | 5.43 s | **~34.1 s** | **3.63 fps** | **5.13 GiB** |
+| `384×640` | 67.54 s | ~44.78 s (step2: 22.39 s) | 5.48 s | **~50.3 s** | **2.47 fps** | **5.14 GiB** |
+| `480×800` | 95.48 s | ~67.20 s (step2: 33.60 s) | 10.57 s | **~77.8 s** | **1.59 fps** | **5.13 GiB** |
+
+> \* Step 1 includes a one-time ~7.8 s Metal GEMM autotune (`dit_forwards[0] - dit_forwards[1] ≈ 7.8 s`); `locraft-app` I2VA runs only **2** full-clip DiT forwards (66 GB total weight traffic) vs SenseNova-Realita's **32** causal streaming forwards (4 steps × 8 chunks = 349 GB weight traffic) needed for external audio lip-sync and low-TTFF streaming.
