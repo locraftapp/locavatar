@@ -28,6 +28,10 @@ interface SettingsModalProps {
   onChangeModelRoot: (next: string) => void;
   h3ModelRoot: string;
   onChangeH3ModelRoot: (next: string) => void;
+  wearactModelRoot?: string;
+  onChangeWearactModelRoot?: (next: string) => void;
+  loxiModelRoot?: string;
+  onChangeLoxiModelRoot?: (next: string) => void;
   onModelsChanged?: () => void;
   launcher: LauncherConfig;
   onChangeLauncher: (cfg: LauncherConfig) => void;
@@ -54,6 +58,10 @@ export function SettingsModal({
   onChangeModelRoot,
   h3ModelRoot,
   onChangeH3ModelRoot,
+  wearactModelRoot = "",
+  onChangeWearactModelRoot,
+  loxiModelRoot = "",
+  onChangeLoxiModelRoot,
   onModelsChanged,
   launcher,
   onChangeLauncher,
@@ -189,6 +197,10 @@ export function SettingsModal({
               onChangeModelRoot={onChangeModelRoot}
               h3ModelRoot={h3ModelRoot}
               onChangeH3ModelRoot={onChangeH3ModelRoot}
+              wearactModelRoot={wearactModelRoot}
+              onChangeWearactModelRoot={onChangeWearactModelRoot}
+              loxiModelRoot={loxiModelRoot}
+              onChangeLoxiModelRoot={onChangeLoxiModelRoot}
               platform={platform}
               onModelsChanged={onModelsChanged}
               onOpenEngineSettings={() => setTab("engine")}
@@ -368,6 +380,10 @@ export function SettingsModal({
               modelRoot={modelRoot}
               h3ModelRoot={h3ModelRoot}
               onChangeH3ModelRoot={onChangeH3ModelRoot}
+              wearactModelRoot={wearactModelRoot}
+              onChangeWearactModelRoot={onChangeWearactModelRoot}
+              loxiModelRoot={loxiModelRoot}
+              onChangeLoxiModelRoot={onChangeLoxiModelRoot}
               launcher={launcher}
               onChangeLauncher={onChangeLauncher}
             />

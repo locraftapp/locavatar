@@ -16,6 +16,8 @@ use tokio::io::AsyncWriteExt;
 
 pub const MANIFEST_FILE: &str = "model-manifest.json";
 pub const H3_MANIFEST_FILE: &str = "h3-model-manifest.json";
+pub const WEARACT_MANIFEST_FILE: &str = "wearact-model-manifest.json";
+pub const LOXI_MANIFEST_FILE: &str = "loxi-model-manifest.json";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Manifest {
@@ -622,6 +624,22 @@ pub fn h3_core_ready(h3_root: &Path) -> bool {
     has_dit && has_te && has_tok && has_cond_vae
 }
 
+/// Returns true when `wearact_root` holds the 3 required WearAct-480p FP8 + Wan2.2 VAE files.
+pub fn wearact_core_ready(wearact_root: &Path) -> bool {
+    wearact_root.join("wearact-480p-fp8-e4m3.safetensors").is_file()
+        && wearact_root.join("wan22_vae_encoder_bf16.safetensors").is_file()
+        && wearact_root.join("lightvae_wan22_64ch_decoder.safetensors").is_file()
+}
+
+/// Returns true when `loxi_root` holds the required Loxi-Edit FP8 DiTs + Wan2.1 VAE files.
+pub fn loxi_core_ready(loxi_root: &Path) -> bool {
+    let has_dits = loxi_root.join("loxi_high_fp8_e4m3.safetensors").is_file()
+        && loxi_root.join("loxi_low_fp8_e4m3.safetensors").is_file();
+    let has_vae = loxi_root.join("wan21_vae_bf16.safetensors").is_file()
+        || loxi_root.join("lightvaew2_1_bf16.safetensors").is_file();
+    has_dits && has_vae
+}
+
 pub fn http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent("LocAvatar/0.1 (+https://github.com/locraftapp/locavatar)")
@@ -667,6 +685,30 @@ mod tests {
                 assert_eq!(f.sha256.len(), 64, "invalid sha256 for {}", f.path);
                 assert!(f.sha256.chars().all(|ch| ch.is_ascii_hexdigit()));
                 assert!(f.size > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn wearact_and_loxi_manifests_are_valid() {
+        for (file, expected_repo) in [
+            (WEARACT_MANIFEST_FILE, "locraftapp/wearact-480p-fp8"),
+            (LOXI_MANIFEST_FILE, "locraftapp/loxi-edit-fp8"),
+        ] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("resources")
+                .join(file);
+            let m = Manifest::load(&path).expect(file);
+            assert_eq!(m.schema, 1);
+            assert_eq!(m.repo, expected_repo);
+            assert!(!m.components.is_empty());
+            for c in &m.components {
+                assert!(!c.files.is_empty());
+                for f in &c.files {
+                    assert_eq!(f.sha256.len(), 64, "invalid sha256 for {}", f.path);
+                    assert!(f.sha256.chars().all(|ch| ch.is_ascii_hexdigit()));
+                    assert!(f.size > 0);
+                }
             }
         }
     }

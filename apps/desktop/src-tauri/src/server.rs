@@ -6,7 +6,7 @@ use crate::tts::{encode_wav_stereo_48k, MossTts, VoiceInfo, TTS_SAMPLE_RATE};
 use crate::vad::{SileroVad, VAD_CHUNK};
 use crate::worker::NativeWorker;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Multipart, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path as AxumPath, Request, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
@@ -15,7 +15,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -32,6 +32,11 @@ pub struct EnginePaths {
     pub h3_engine_path: Option<PathBuf>,
     pub h3_worker_script: Option<PathBuf>,
     pub h3_model_root: PathBuf,
+    pub wearact_engine_path: Option<PathBuf>,
+    pub wearact_model_root: PathBuf,
+    pub loxi_engine_path: Option<PathBuf>,
+    pub loxi_model_root: PathBuf,
+    pub nanovsr_engine_path: Option<PathBuf>,
     pub model_root: PathBuf,
     pub image_path: PathBuf,
     pub work_dir: PathBuf,
@@ -122,6 +127,10 @@ pub struct NativeEngineState {
     pub clone_drafts: Mutex<HashMap<String, CloneDraft>>,
     pub next_req_id: AtomicU64,
     pub logs: Mutex<Vec<String>>,
+    pub tryon_busy: AtomicBool,
+    pub swap_busy: AtomicBool,
+    pub tryon_last_metrics: RwLock<Option<serde_json::Value>>,
+    pub swap_last_metrics: RwLock<Option<serde_json::Value>>,
     video_lease: Arc<Mutex<Option<AppliedPortrait>>>,
     upscaler: UpscalerCheck,
 }
@@ -156,9 +165,28 @@ impl NativeEngineState {
             clone_drafts: Mutex::new(HashMap::new()),
             next_req_id: AtomicU64::new(1),
             logs: Mutex::new(Vec::new()),
+            tryon_busy: AtomicBool::new(false),
+            swap_busy: AtomicBool::new(false),
+            tryon_last_metrics: RwLock::new(None),
+            swap_last_metrics: RwLock::new(None),
             video_lease: Arc::new(Mutex::new(None)),
             upscaler: UpscalerCheck::default(),
         })
+    }
+
+    pub fn wearact_ready(&self) -> bool {
+        self.paths.wearact_engine_path.as_ref().is_some_and(|p| p.is_file())
+            && crate::models::wearact_core_ready(&self.paths.wearact_model_root)
+    }
+
+    pub fn loxi_ready(&self) -> bool {
+        self.paths.loxi_engine_path.as_ref().is_some_and(|p| p.is_file())
+            && crate::models::loxi_core_ready(&self.paths.loxi_model_root)
+    }
+
+    pub fn video_edit_vsr_available(&self) -> bool {
+        self.upscaler.available(&self.paths.model_root, false)
+            && self.paths.nanovsr_engine_path.as_ref().is_some_and(|p| p.is_file())
     }
 
     pub fn video_engine_catalog(&self) -> Vec<VideoEngineOption> {
@@ -222,10 +250,20 @@ impl NativeEngineState {
         }
         if let Some(script) = &self.paths.h3_worker_script {
             if let Some(repo_root) = script.ancestors().nth(5) {
-                for candidate in [
+                let mut candidates = vec![
                     repo_root.join(".venv").join("Scripts").join("python.exe"),
                     repo_root.join(".venv").join("bin").join("python"),
-                ] {
+                ];
+                if let Some(parent) = repo_root.parent() {
+                    candidates.push(
+                        parent
+                            .join("locraft-app-windows")
+                            .join(".venv-comfy")
+                            .join("Scripts")
+                            .join("python.exe"),
+                    );
+                }
+                for candidate in candidates {
                     if candidate.is_file() {
                         return candidate;
                     }
@@ -606,9 +644,11 @@ pub async fn start_http_server(state: Arc<NativeEngineState>, port: u16) -> Resu
         .route("/api/avatar-live/native-ws", get(handle_native_ws))
         .route("/api/tryon/status", get(handle_tryon_status))
         .route("/api/tryon/run", post(handle_tryon_run))
+        .route("/api/tryon/job/:job_id/:filename", get(handle_tryon_job_file))
         .route("/api/swap/status", get(handle_swap_status))
         .route("/api/swap/run", post(handle_swap_run))
-        .layer(DefaultBodyLimit::max(24 * 1024 * 1024))
+        .route("/api/swap/job/:job_id/:filename", get(handle_swap_job_file))
+        .layer(DefaultBodyLimit::max(256 * 1024 * 1024))
         .layer(CorsLayer::permissive())
         .with_state(state);
 
@@ -1007,17 +1047,240 @@ async fn handle_llm_test(Json(cfg): Json<DialogueConfig>) -> Response {
     }
 }
 
+fn resolve_ffmpeg_exe() -> String {
+    if let Some(env_ff) = std::env::var_os("FFMPEG_PATH").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(env_ff);
+        if p.is_file() {
+            return p.to_string_lossy().to_string();
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let win_default = Path::new(r"C:\ffmpeg\bin\ffmpeg.exe");
+        if win_default.is_file() {
+            return win_default.to_string_lossy().to_string();
+        }
+    }
+    "ffmpeg".to_string()
+}
+
+fn new_video_edit_job_id(st: &NativeEngineState) -> String {
+    let seq = st.next_req_id.fetch_add(1, Ordering::Relaxed);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    format!("{:08x}{:04x}", (ts & 0xffff_ffff) as u32, (seq & 0xffff) as u16)
+}
+
+fn is_valid_job_id(id: &str) -> bool {
+    id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_summary_json(stdout: &str, marker: &str) -> serde_json::Value {
+    if let Some(pos) = stdout.find(marker) {
+        let tail = &stdout[pos + marker.len()..];
+        if let (Some(lbrace), Some(rbrace)) = (tail.find('{'), tail.rfind('}')) {
+            if rbrace > lbrace {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&tail[lbrace..=rbrace]) {
+                    return val;
+                }
+            }
+        }
+    }
+    serde_json::json!({})
+}
+
+fn parse_vsr_scale(fields: &HashMap<String, String>) -> u32 {
+    if let Some(vsr) = fields.get("vsr").map(|s| s.trim()) {
+        if vsr == "nanovsr-4x" || vsr == "4x" {
+            return 4;
+        }
+        if vsr == "nanovsr-2x" || vsr == "2x" {
+            return 2;
+        }
+    }
+    if let Some(up) = fields.get("upscale").and_then(|s| s.trim().parse::<u32>().ok()) {
+        if up == 2 || up == 4 {
+            return up;
+        }
+    }
+    1
+}
+
+async fn apply_nanovsr_to_mp4(
+    st: &NativeEngineState,
+    mp4_path: &Path,
+    job_dir: &Path,
+    width: u32,
+    height: u32,
+    frames: u32,
+    fps: f64,
+    scale: u32,
+) -> Result<(u32, u32), String> {
+    let Some(vsr_bin) = st.paths.nanovsr_engine_path.as_ref().filter(|p| p.is_file()) else {
+        return Err("nanovsr_upscale binary not found".into());
+    };
+    let ckpt = st
+        .paths
+        .model_root
+        .join("upscale_models")
+        .join("nanovsr_644k_x4.safetensors");
+    if !ckpt.is_file() {
+        return Err("nanovsr_644k_x4.safetensors not found".into());
+    }
+    let ffmpeg = resolve_ffmpeg_exe();
+    let in_rgb = job_dir.join("vsr_in.rgb");
+    let out_rgb = job_dir.join("vsr_out.rgb");
+    let sr_mp4 = job_dir.join("output_sr.mp4");
+
+    let mut dec = tokio::process::Command::new(&ffmpeg);
+    dec.args([
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        &mp4_path.to_string_lossy(),
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        &in_rgb.to_string_lossy(),
+    ]);
+    #[cfg(target_os = "windows")]
+    dec.creation_flags(0x08000000);
+    let dec_out = dec.output().await.map_err(|e| format!("ffmpeg decode for VSR failed: {e}"))?;
+    if !dec_out.status.success() {
+        return Err(format!(
+            "ffmpeg decode for VSR failed: {}",
+            String::from_utf8_lossy(&dec_out.stderr)
+        ));
+    }
+
+    let frame_bytes = (width as u64) * (height as u64) * 3;
+    let actual_frames = std::fs::metadata(&in_rgb)
+        .map(|m| (m.len() / frame_bytes.max(1)) as u32)
+        .unwrap_or(frames)
+        .max(1);
+
+    let mut vsr = tokio::process::Command::new(vsr_bin);
+    vsr.arg(&ckpt)
+        .arg(&in_rgb)
+        .arg(&out_rgb)
+        .arg(width.to_string())
+        .arg(height.to_string())
+        .arg(actual_frames.to_string())
+        .arg(scale.to_string())
+        .arg("12");
+    #[cfg(target_os = "windows")]
+    vsr.creation_flags(0x08000000);
+    let vsr_out = vsr.output().await.map_err(|e| format!("nanovsr_upscale failed: {e}"))?;
+    if !vsr_out.status.success() || !out_rgb.is_file() {
+        let _ = std::fs::remove_file(&in_rgb);
+        let _ = std::fs::remove_file(&out_rgb);
+        return Err(format!(
+            "nanovsr_upscale failed: {}",
+            String::from_utf8_lossy(&vsr_out.stderr)
+        ));
+    }
+
+    let out_w = width * scale;
+    let out_h = height * scale;
+    let mut enc = tokio::process::Command::new(&ffmpeg);
+    enc.args([
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        &format!("{out_w}x{out_h}"),
+        "-r",
+        &format!("{fps:.2}"),
+        "-i",
+        &out_rgb.to_string_lossy(),
+        "-c:v",
+        "libx264",
+        "-crf",
+        "18",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        &sr_mp4.to_string_lossy(),
+    ]);
+    #[cfg(target_os = "windows")]
+    enc.creation_flags(0x08000000);
+    let enc_out = enc.output().await.map_err(|e| format!("ffmpeg encode for VSR failed: {e}"))?;
+    let _ = std::fs::remove_file(&in_rgb);
+    let _ = std::fs::remove_file(&out_rgb);
+    if !enc_out.status.success() || !sr_mp4.is_file() {
+        return Err(format!(
+            "ffmpeg encode for VSR failed: {}",
+            String::from_utf8_lossy(&enc_out.stderr)
+        ));
+    }
+    std::fs::rename(&sr_mp4, mp4_path).map_err(|e| format!("replace VSR mp4 failed: {e}"))?;
+    Ok((out_w, out_h))
+}
+
+async fn serve_job_artifact(path: PathBuf) -> Response {
+    let content_type = match path.extension().and_then(|s| s.to_str()) {
+        Some("mp4") => "video/mp4",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        _ => "application/octet-stream",
+    };
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (
+            [
+                (header::CONTENT_TYPE, content_type),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "Job artifact not found").into_response(),
+    }
+}
+
+async fn handle_tryon_job_file(
+    State(st): State<Arc<NativeEngineState>>,
+    AxumPath((job_id, filename)): AxumPath<(String, String)>,
+) -> Response {
+    if !is_valid_job_id(&job_id) || !matches!(filename.as_str(), "input.mp4" | "garment.png" | "output.mp4") {
+        return (StatusCode::NOT_FOUND, "Not found").into_response();
+    }
+    let path = st.paths.work_dir.join("tryon_jobs").join(job_id).join(filename);
+    serve_job_artifact(path).await
+}
+
+async fn handle_swap_job_file(
+    State(st): State<Arc<NativeEngineState>>,
+    AxumPath((job_id, filename)): AxumPath<(String, String)>,
+) -> Response {
+    if !is_valid_job_id(&job_id) || !matches!(filename.as_str(), "input.mp4" | "ref.png" | "output.mp4") {
+        return (StatusCode::NOT_FOUND, "Not found").into_response();
+    }
+    let path = st.paths.work_dir.join("swap_jobs").join(job_id).join(filename);
+    serve_job_artifact(path).await
+}
+
 async fn handle_tryon_status(State(st): State<Arc<NativeEngineState>>) -> Response {
-    let vsr_available = st.upscaler.available(&st.paths.model_root, false);
+    let available = st.wearact_ready();
+    let vsr_available = st.video_edit_vsr_available();
+    let last_metrics = st.tryon_last_metrics.read().await.clone();
     Json(serde_json::json!({
-        "available": false,
-        "busy": false,
+        "available": available,
+        "busy": st.tryon_busy.load(Ordering::Relaxed),
         "engine_name": "WearAct-480p (FP8 + LightVAE)",
         "models": [
             {
                 "id": "wearact-480p",
                 "name": "WearAct-480p (FP8 + LightVAE)",
-                "available": false
+                "available": available
             }
         ],
         "resolutions": ["480x832", "384x672", "320x576"],
@@ -1026,30 +1289,199 @@ async fn handle_tryon_status(State(st): State<Arc<NativeEngineState>>) -> Respon
         "repo_url": "https://github.com/locraftapp/locavatar",
         "hf_model_url": "https://huggingface.co/locraftapp/wearact-480p-fp8",
         "presets": [],
-        "last_metrics": null
+        "last_metrics": last_metrics
     }))
     .into_response()
 }
 
-async fn handle_tryon_run() -> Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        "WearAct-480p native engine is not configured on this desktop host. Connect Settings → Engine to a WearAct service endpoint (apps/web/run-wearact-demo.sh) or build wearact_native.",
-    )
-        .into_response()
+async fn handle_tryon_run(
+    State(st): State<Arc<NativeEngineState>>,
+    req: Request,
+) -> Response {
+    if !st.wearact_ready() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "WearAct-480p native engine or model weights are not installed. Download WearAct-480p in Settings → Models.",
+        )
+            .into_response();
+    }
+
+    let mut mp = match Multipart::from_request(req, &st).await {
+        Ok(mp) => mp,
+        Err(e) => return (StatusCode::BAD_REQUEST, format!("Invalid multipart body: {e}")).into_response(),
+    };
+
+    let mut fields: HashMap<String, String> = HashMap::new();
+    let mut video_bytes: Option<Vec<u8>> = None;
+    let mut garment_bytes: Option<Vec<u8>> = None;
+    while let Ok(Some(field)) = mp.next_field().await {
+        let name = field.name().unwrap_or_default().to_string();
+        if name == "video" {
+            if let Ok(b) = field.bytes().await {
+                if !b.is_empty() {
+                    video_bytes = Some(b.to_vec());
+                }
+            }
+        } else if name == "garment" {
+            if let Ok(b) = field.bytes().await {
+                if !b.is_empty() {
+                    garment_bytes = Some(b.to_vec());
+                }
+            }
+        } else if let Ok(v) = field.text().await {
+            fields.insert(name, v.trim().to_string());
+        }
+    }
+
+    let Some(video_bytes) = video_bytes else {
+        return (StatusCode::BAD_REQUEST, "Missing driving video upload ('video')").into_response();
+    };
+    let Some(garment_bytes) = garment_bytes else {
+        return (StatusCode::BAD_REQUEST, "Missing garment image upload ('garment')").into_response();
+    };
+
+    let resolution = fields.get("resolution").map(String::as_str).unwrap_or("480x832");
+    let (width, height): (u32, u32) = match resolution {
+        "384x672" => (384, 672),
+        "320x576" => (320, 576),
+        _ => (480, 832),
+    };
+    let max_frames: u32 = fields
+        .get("max_frames")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(61)
+        .clamp(13, 330);
+    let vsr_scale = parse_vsr_scale(&fields);
+
+    let Ok(_lease) = st.video_lease.try_lock() else {
+        return (StatusCode::CONFLICT, "Another GPU job or avatar call is currently active").into_response();
+    };
+
+    let job_id = new_video_edit_job_id(&st);
+    let job_dir = st.paths.work_dir.join("tryon_jobs").join(&job_id);
+    if let Err(e) = std::fs::create_dir_all(&job_dir) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, format!("Create tryon job dir failed: {e}")).into_response();
+    }
+    let in_video = job_dir.join("input.mp4");
+    let in_garment = job_dir.join("garment.png");
+    let out_mp4 = job_dir.join("output.mp4");
+    if let Err(e) = std::fs::write(&in_video, &video_bytes) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, format!("Write input video failed: {e}")).into_response();
+    }
+    if let Err(e) = std::fs::write(&in_garment, &garment_bytes) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, format!("Write garment image failed: {e}")).into_response();
+    }
+
+    // Release any resident Live Avatar GPU worker so the 29 GiB APU stays safely under budget.
+    if st.worker.lock().await.take().is_some() {
+        st.log("[tryon] Unloaded live avatar worker to free GPU memory for WearAct-480p.").await;
+    }
+
+    st.tryon_busy.store(true, Ordering::Relaxed);
+    let wearact_bin = st.paths.wearact_engine_path.clone().expect("wearact_ready checked");
+    let root = &st.paths.wearact_model_root;
+    let dit_p = root.join("wearact-480p-fp8-e4m3.safetensors");
+    let enc_p = root.join("wan22_vae_encoder_bf16.safetensors");
+    let dec_p = root.join("lightvae_wan22_64ch_decoder.safetensors");
+    let cond_p = root.join("default_cond.safetensors");
+
+    let mut cmd = tokio::process::Command::new(&wearact_bin);
+    cmd.arg("--dit")
+        .arg(&dit_p)
+        .arg("--vae-enc")
+        .arg(&enc_p)
+        .arg("--vae-dec")
+        .arg(&dec_p)
+        .arg("--input-video")
+        .arg(&in_video)
+        .arg("--ref-image")
+        .arg(&in_garment)
+        .arg("--width")
+        .arg(width.to_string())
+        .arg("--height")
+        .arg(height.to_string())
+        .arg("--max-frames")
+        .arg(max_frames.to_string())
+        .arg("--out-mp4")
+        .arg(&out_mp4);
+    if cond_p.is_file() {
+        cmd.arg("--cond").arg(&cond_p);
+    }
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(0x08000000);
+
+    st.log(format!("[tryon] Running wearact_native ({width}x{height}, max_frames={max_frames}, vsr={vsr_scale}x)")).await;
+    let output = cmd.output().await;
+    let output = match output {
+        Ok(o) => o,
+        Err(e) => {
+            st.tryon_busy.store(false, Ordering::Relaxed);
+            return (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to spawn wearact_native: {e}")).into_response();
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    if !output.status.success() || !out_mp4.is_file() {
+        st.tryon_busy.store(false, Ordering::Relaxed);
+        let tail = stderr.chars().rev().take(600).collect::<String>().chars().rev().collect::<String>();
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("wearact_native failed ({:?}): {tail}", output.status.code()),
+        )
+            .into_response();
+    }
+
+    let mut metrics = parse_summary_json(&stdout, "=== NATIVE C++/HIP SUMMARY ===");
+    if metrics.as_object().is_none_or(|m| m.is_empty()) {
+        metrics = parse_summary_json(&stdout, "=== NATIVE C++/CUDA SUMMARY ===");
+    }
+    let frames = metrics.get("frames").and_then(|v| v.as_u64()).unwrap_or(max_frames as u64) as u32;
+    let mut final_w = width;
+    let mut final_h = height;
+
+    if vsr_scale > 1 && st.video_edit_vsr_available() {
+        match apply_nanovsr_to_mp4(&st, &out_mp4, &job_dir, width, height, frames, 22.0, vsr_scale).await {
+            Ok((uw, uh)) => {
+                final_w = uw;
+                final_h = uh;
+            }
+            Err(e) => {
+                st.log(format!("[tryon] NanoVSR {vsr_scale}x skipped: {e}")).await;
+            }
+        }
+    }
+
+    if let Some(obj) = metrics.as_object_mut() {
+        obj.insert("width".into(), serde_json::json!(final_w));
+        obj.insert("height".into(), serde_json::json!(final_h));
+    }
+    *st.tryon_last_metrics.write().await = Some(metrics.clone());
+    st.tryon_busy.store(false, Ordering::Relaxed);
+
+    Json(serde_json::json!({
+        "job_id": job_id,
+        "cached": false,
+        "input_url": format!("/api/tryon/job/{job_id}/input.mp4"),
+        "garment_url": format!("/api/tryon/job/{job_id}/garment.png"),
+        "output_url": format!("/api/tryon/job/{job_id}/output.mp4"),
+        "metrics": metrics
+    }))
+    .into_response()
 }
 
 async fn handle_swap_status(State(st): State<Arc<NativeEngineState>>) -> Response {
-    let vsr_available = st.upscaler.available(&st.paths.model_root, false);
+    let available = st.loxi_ready();
+    let vsr_available = st.video_edit_vsr_available();
+    let last_metrics = st.swap_last_metrics.read().await.clone();
     Json(serde_json::json!({
-        "available": false,
-        "busy": false,
-        "engine_name": "Loxi-Edit (FP8 + SageAttn INT8)",
+        "available": available,
+        "busy": st.swap_busy.load(Ordering::Relaxed),
+        "engine_name": "Loxi-Edit (FP8 + AMD HIP WMMA)",
         "models": [
             {
                 "id": "loxi-edit-fp8",
-                "name": "Loxi-Edit (FP8 + SageAttn INT8)",
-                "available": false
+                "name": "Loxi-Edit (FP8 + Wan2.1 LightVAE)",
+                "available": available
             }
         ],
         "resolutions": ["480p_rt", "480p_light", "384x672", "480x832", "320x576"],
@@ -1058,17 +1490,200 @@ async fn handle_swap_status(State(st): State<Arc<NativeEngineState>>) -> Respons
         "repo_url": "https://github.com/locraftapp/locavatar",
         "upstream_url": "https://github.com/Soul-AILab/Loxi-Edit",
         "presets": [],
-        "last_metrics": null
+        "last_metrics": last_metrics
     }))
     .into_response()
 }
 
-async fn handle_swap_run() -> Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        "Loxi-Edit native engine is not configured on this desktop host. Connect Settings → Engine to a Loxi-Edit service endpoint (apps/web/run-loxi-demo.sh) or build loxi_native.",
-    )
-        .into_response()
+async fn handle_swap_run(
+    State(st): State<Arc<NativeEngineState>>,
+    req: Request,
+) -> Response {
+    if !st.loxi_ready() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Loxi-Edit native engine or model weights are not installed. Download Loxi-Edit in Settings → Models.",
+        )
+            .into_response();
+    }
+
+    let mut mp = match Multipart::from_request(req, &st).await {
+        Ok(mp) => mp,
+        Err(e) => return (StatusCode::BAD_REQUEST, format!("Invalid multipart body: {e}")).into_response(),
+    };
+
+    let mut fields: HashMap<String, String> = HashMap::new();
+    let mut video_bytes: Option<Vec<u8>> = None;
+    let mut ref_bytes: Option<Vec<u8>> = None;
+    while let Ok(Some(field)) = mp.next_field().await {
+        let name = field.name().unwrap_or_default().to_string();
+        if name == "video" {
+            if let Ok(b) = field.bytes().await {
+                if !b.is_empty() {
+                    video_bytes = Some(b.to_vec());
+                }
+            }
+        } else if name == "ref" {
+            if let Ok(b) = field.bytes().await {
+                if !b.is_empty() {
+                    ref_bytes = Some(b.to_vec());
+                }
+            }
+        } else if let Ok(v) = field.text().await {
+            fields.insert(name, v.trim().to_string());
+        }
+    }
+
+    let Some(video_bytes) = video_bytes else {
+        return (StatusCode::BAD_REQUEST, "Missing driving video upload ('video')").into_response();
+    };
+    let Some(ref_bytes) = ref_bytes else {
+        return (StatusCode::BAD_REQUEST, "Missing reference character upload ('ref')").into_response();
+    };
+
+    let resolution = fields.get("resolution").map(String::as_str).unwrap_or("480p_rt");
+    let (infer_w, infer_h, out_w, out_h, cas, use_light_dec): (u32, u32, u32, u32, f32, bool) = match resolution {
+        "480p_light" => (480, 832, 480, 832, 0.0, true),
+        "384x672" => (384, 672, 384, 672, 0.0, true),
+        "480x832" => (480, 832, 480, 832, 0.0, false),
+        "320x576" => (320, 576, 320, 576, 0.0, true),
+        _ => (384, 672, 480, 832, 0.38, true), // 480p_rt
+    };
+    let max_frames: u32 = fields
+        .get("max_frames")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(61)
+        .clamp(9, 330);
+    let vsr_scale = parse_vsr_scale(&fields);
+
+    let Ok(_lease) = st.video_lease.try_lock() else {
+        return (StatusCode::CONFLICT, "Another GPU job or avatar call is currently active").into_response();
+    };
+
+    let job_id = new_video_edit_job_id(&st);
+    let job_dir = st.paths.work_dir.join("swap_jobs").join(&job_id);
+    if let Err(e) = std::fs::create_dir_all(&job_dir) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, format!("Create swap job dir failed: {e}")).into_response();
+    }
+    let in_video = job_dir.join("input.mp4");
+    let in_ref = job_dir.join("ref.png");
+    let out_mp4 = job_dir.join("output.mp4");
+    if let Err(e) = std::fs::write(&in_video, &video_bytes) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, format!("Write input video failed: {e}")).into_response();
+    }
+    if let Err(e) = std::fs::write(&in_ref, &ref_bytes) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, format!("Write reference image failed: {e}")).into_response();
+    }
+
+    // Release any resident Live Avatar GPU worker so the 29 GiB APU stays safely under budget.
+    if st.worker.lock().await.take().is_some() {
+        st.log("[swap] Unloaded live avatar worker to free GPU memory for Loxi-Edit.").await;
+    }
+
+    st.swap_busy.store(true, Ordering::Relaxed);
+    let loxi_bin = st.paths.loxi_engine_path.clone().expect("loxi_ready checked");
+    let root = &st.paths.loxi_model_root;
+    let high_p = root.join("loxi_high_fp8_e4m3.safetensors");
+    let low_p = root.join("loxi_low_fp8_e4m3.safetensors");
+    let full_vae = root.join("wan21_vae_bf16.safetensors");
+    let light_vae = root.join("lightvaew2_1_bf16.safetensors");
+    let enc_p = if light_vae.is_file() { light_vae.clone() } else { full_vae.clone() };
+    let dec_p = if use_light_dec && light_vae.is_file() {
+        light_vae
+    } else if full_vae.is_file() {
+        full_vae
+    } else {
+        enc_p.clone()
+    };
+
+    let mut cmd = tokio::process::Command::new(&loxi_bin);
+    cmd.arg("--high")
+        .arg(&high_p)
+        .arg("--low")
+        .arg(&low_p)
+        .arg("--vae-enc")
+        .arg(&enc_p)
+        .arg("--vae-dec")
+        .arg(&dec_p)
+        .arg("--input-video")
+        .arg(&in_video)
+        .arg("--ref-image")
+        .arg(&in_ref)
+        .arg("--width")
+        .arg(infer_w.to_string())
+        .arg("--height")
+        .arg(infer_h.to_string())
+        .arg("--out-width")
+        .arg(out_w.to_string())
+        .arg("--out-height")
+        .arg(out_h.to_string())
+        .arg("--cas")
+        .arg(format!("{cas:.2}"))
+        .arg("--max-frames")
+        .arg(max_frames.to_string())
+        .arg("--out-mp4")
+        .arg(&out_mp4);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(0x08000000);
+
+    st.log(format!("[swap] Running loxi_native ({infer_w}x{infer_h} -> {out_w}x{out_h}, max_frames={max_frames}, vsr={vsr_scale}x)")).await;
+    let output = cmd.output().await;
+    let output = match output {
+        Ok(o) => o,
+        Err(e) => {
+            st.swap_busy.store(false, Ordering::Relaxed);
+            return (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to spawn loxi_native: {e}")).into_response();
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    if !output.status.success() || !out_mp4.is_file() {
+        st.swap_busy.store(false, Ordering::Relaxed);
+        let tail = stderr.chars().rev().take(600).collect::<String>().chars().rev().collect::<String>();
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("loxi_native failed ({:?}): {tail}", output.status.code()),
+        )
+            .into_response();
+    }
+
+    let mut metrics = parse_summary_json(&stdout, "=== LOXI-EDIT NATIVE C++/HIP SUMMARY ===");
+    if metrics.as_object().is_none_or(|m| m.is_empty()) {
+        metrics = parse_summary_json(&stdout, "=== LOXI-EDIT NATIVE C++/CUDA SUMMARY ===");
+    }
+    let frames = metrics.get("frames").and_then(|v| v.as_u64()).unwrap_or(max_frames as u64) as u32;
+    let mut final_w = out_w;
+    let mut final_h = out_h;
+
+    if vsr_scale > 1 && st.video_edit_vsr_available() {
+        match apply_nanovsr_to_mp4(&st, &out_mp4, &job_dir, out_w, out_h, frames, 16.0, vsr_scale).await {
+            Ok((uw, uh)) => {
+                final_w = uw;
+                final_h = uh;
+            }
+            Err(e) => {
+                st.log(format!("[swap] NanoVSR {vsr_scale}x skipped: {e}")).await;
+            }
+        }
+    }
+
+    if let Some(obj) = metrics.as_object_mut() {
+        obj.insert("width".into(), serde_json::json!(final_w));
+        obj.insert("height".into(), serde_json::json!(final_h));
+    }
+    *st.swap_last_metrics.write().await = Some(metrics.clone());
+    st.swap_busy.store(false, Ordering::Relaxed);
+
+    Json(serde_json::json!({
+        "job_id": job_id,
+        "cached": false,
+        "resolution": resolution,
+        "input_url": format!("/api/swap/job/{job_id}/input.mp4"),
+        "ref_url": format!("/api/swap/job/{job_id}/ref.png"),
+        "output_url": format!("/api/swap/job/{job_id}/output.mp4"),
+        "metrics": metrics
+    }))
+    .into_response()
 }
 
 fn pack_av_frame(width: u32, height: u32, rgb: &[u8], pcm: &[u8]) -> Vec<u8> {
@@ -1206,6 +1821,22 @@ async fn handle_native_ws(
     }
     ws.on_upgrade(move |socket| async move {
         let _lease = lease;
+        // If a Try-On or Swap job temporarily unloaded the avatar worker to fit in 29 GiB,
+        // transparently respawn it before starting the live dialogue session.
+        let need_respawn = st.worker.lock().await.is_none();
+        if need_respawn {
+            let active_engine = st.video_engine.read().await.clone();
+            if st.engine_binary_ready(&active_engine) {
+                let portrait_png = st.portrait_png.read().await.clone();
+                let dims = *st.avatar_dims.read().await;
+                let size = st.size.read().await.clone();
+                let scale = parse_size_preset(&size).map(|(_, s)| s).unwrap_or(1);
+                if let Ok(w) = st.spawn_video_for(&active_engine, portrait_png, dims, scale).await {
+                    *st.worker.lock().await = Some(w);
+                    st.log(format!("[ws] Respawned {active_engine} live worker on demand.")).await;
+                }
+            }
+        }
         run_ws_session(socket, st).await;
     })
 }
@@ -1410,6 +2041,11 @@ mod tests {
             h3_engine_path: None,
             h3_worker_script: None,
             h3_model_root: model_root.join("h3"),
+            wearact_engine_path: None,
+            wearact_model_root: model_root.join("wearact-480p-fp8"),
+            loxi_engine_path: None,
+            loxi_model_root: model_root.join("Loxi-Edit-FP8"),
+            nanovsr_engine_path: None,
             model_root,
             image_path: path("LOCAVATAR_SMOKE_PORTRAIT"),
             work_dir: path("LOCAVATAR_SMOKE_WORK"),
@@ -1666,6 +2302,11 @@ mod portrait_regressions {
             h3_engine_path: None,
             h3_worker_script: None,
             h3_model_root: model_root.join("h3"),
+            wearact_engine_path: None,
+            wearact_model_root: model_root.join("wearact-480p-fp8"),
+            loxi_engine_path: None,
+            loxi_model_root: model_root.join("Loxi-Edit-FP8"),
+            nanovsr_engine_path: None,
             model_root,
             image_path: image,
             work_dir: dir,
@@ -2238,5 +2879,220 @@ mod portrait_regressions {
         eprintln!("idle {width}x{height} merge={elapsed:?} reused={moved}/{body} saved={}B hash={:x}",
             moved * (bytes + 8000), hash.finalize());
         assert_eq!(moved, body, "unmodified frame data must be moved, not copied");
+    }
+
+    fn build_multipart_video_job(
+        boundary: &str,
+        video_bytes: &[u8],
+        ref_field: &str,
+        ref_bytes: &[u8],
+        extra_fields: &[(&str, &str)],
+    ) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (k, v) in extra_fields {
+            body.extend_from_slice(
+                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes(),
+            );
+        }
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"video\"; filename=\"input.mp4\"\r\nContent-Type: video/mp4\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(video_bytes);
+        body.extend_from_slice(b"\r\n");
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{ref_field}\"; filename=\"ref.png\"\r\nContent-Type: image/png\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(ref_bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        body
+    }
+
+    fn real_amd_engine_paths(work_dir: PathBuf) -> EnginePaths {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent().unwrap()
+            .parent().unwrap()
+            .parent().unwrap()
+            .to_path_buf();
+        let bin = root.join("build").join("windows-amd").join("bin");
+        let exe = |name: &str| {
+            bin.join(if cfg!(target_os = "windows") { format!("{name}.exe") } else { name.to_string() })
+        };
+        EnginePaths {
+            engine_path: exe("vidu_generate"),
+            h3_engine_path: Some(exe("h3_stream_daemon")),
+            h3_worker_script: Some(root.join("engines").join("amd").join("h3").join("scripts").join("h3_live_worker.py")),
+            h3_model_root: root.join("models").join("SenseNova-Realita-V1.0-Comfyui"),
+            wearact_engine_path: Some(exe("wearact_native")),
+            wearact_model_root: root.join("models").join("wearact-480p-fp8"),
+            loxi_engine_path: Some(exe("loxi_native")),
+            loxi_model_root: root.join("models").join("Loxi-Edit-FP8"),
+            nanovsr_engine_path: Some(exe("nanovsr_upscale")),
+            model_root: root.join("models").join("avatar-mini-int4"),
+            image_path: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources").join("portrait.png"),
+            work_dir,
+            initial_video_engine: "vidu-s3".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local Windows AMD binaries and downloaded 4-model weights"]
+    async fn e2e_amd_desktop_backend_swap_and_status() {
+        let work_dir = std::env::temp_dir().join(format!("locavatar-e2e-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work_dir);
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let paths = real_amd_engine_paths(work_dir.clone());
+        let st = NativeEngineState::new(paths.clone());
+        let app = Router::new()
+            .route("/api/avatar-live/status", get(handle_status))
+            .route("/api/tryon/status", get(handle_tryon_status))
+            .route("/api/swap/status", get(handle_swap_status))
+            .route("/api/swap/run", post(handle_swap_run))
+            .route("/api/swap/job/:job_id/:filename", get(handle_swap_job_file))
+            .layer(DefaultBodyLimit::max(256 * 1024 * 1024))
+            .with_state(st);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(300)).build().unwrap();
+
+        // 1. Check Live Avatar status exposes BOTH S3 and Realita H3 as available
+        let av: serde_json::Value = client
+            .get(format!("http://{addr}/api/avatar-live/status"))
+            .send().await.unwrap().json().await.unwrap();
+        eprintln!("[E2E] avatar-live/status: {av}");
+        let engines = av["video_engines"].as_array().unwrap();
+        assert!(engines.iter().any(|e| e["key"] == "vidu-s3" && e["available"] == true), "vidu-s3 must be available");
+        assert!(engines.iter().any(|e| e["key"] == "h3" && e["available"] == true), "h3 must be available");
+
+        // 2. Check Try-On & Swap statuses report available + vsr_available
+        let tryon_st: serde_json::Value = client
+            .get(format!("http://{addr}/api/tryon/status"))
+            .send().await.unwrap().json().await.unwrap();
+        eprintln!("[E2E] tryon/status: {tryon_st}");
+        assert_eq!(tryon_st["available"], true);
+        assert_eq!(tryon_st["vsr_available"], true);
+
+        let swap_st: serde_json::Value = client
+            .get(format!("http://{addr}/api/swap/status"))
+            .send().await.unwrap().json().await.unwrap();
+        eprintln!("[E2E] swap/status: {swap_st}");
+        assert_eq!(swap_st["available"], true);
+        assert_eq!(swap_st["vsr_available"], true);
+
+        // 3. Create a short 17-frame MP4 from portrait.png via ffmpeg and run real POST /api/swap/run
+        let input_mp4 = work_dir.join("in_swap.mp4");
+        let ffmpeg = if Path::new(r"C:\ffmpeg\bin\ffmpeg.exe").is_file() {
+            r"C:\ffmpeg\bin\ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        };
+        let status = std::process::Command::new(ffmpeg)
+            .args([
+                "-y", "-v", "error", "-loop", "1", "-i", &paths.image_path.to_string_lossy(),
+                "-t", "0.75", "-r", "24", "-vf", "scale=384:672",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", &input_mp4.to_string_lossy(),
+            ])
+            .status().unwrap();
+        assert!(status.success(), "ffmpeg failed to create sample mp4");
+        let video_bytes = std::fs::read(&input_mp4).unwrap();
+        let ref_bytes = std::fs::read(&paths.image_path).unwrap();
+
+        let boundary = "locavatar-e2e-swap-bnd";
+        let body = build_multipart_video_job(
+            boundary,
+            &video_bytes,
+            "ref",
+            &ref_bytes,
+            &[("resolution", "480p_rt"), ("max_frames", "17"), ("vsr", "none"), ("seed", "42")],
+        );
+        let resp = client
+            .post(format!("http://{addr}/api/swap/run"))
+            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .body(body)
+            .send().await.unwrap();
+        let code = resp.status();
+        let json: serde_json::Value = resp.json().await.unwrap();
+        eprintln!("[E2E] POST /api/swap/run ({code}): {json}");
+        assert_eq!(code, StatusCode::OK);
+        let out_url = json["output_url"].as_str().unwrap();
+        let mp4_resp = client.get(format!("http://{addr}{out_url}")).send().await.unwrap();
+        assert_eq!(mp4_resp.status(), StatusCode::OK);
+        let mp4_bytes = mp4_resp.bytes().await.unwrap();
+        assert!(mp4_bytes.len() > 10_000, "output mp4 too small: {}", mp4_bytes.len());
+        eprintln!("[E2E] GET {out_url}: OK ({} bytes)", mp4_bytes.len());
+
+        task.abort();
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local Windows AMD binaries, WearAct weights, and default_cond.safetensors"]
+    async fn e2e_amd_desktop_backend_tryon() {
+        let work_dir = std::env::temp_dir().join(format!("locavatar-e2e-tryon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work_dir);
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let paths = real_amd_engine_paths(work_dir.clone());
+        let st = NativeEngineState::new(paths.clone());
+        let app = Router::new()
+            .route("/api/tryon/status", get(handle_tryon_status))
+            .route("/api/tryon/run", post(handle_tryon_run))
+            .route("/api/tryon/job/:job_id/:filename", get(handle_tryon_job_file))
+            .layer(DefaultBodyLimit::max(256 * 1024 * 1024))
+            .with_state(st);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(300)).build().unwrap();
+
+        let input_mp4 = work_dir.join("in_tryon.mp4");
+        let ffmpeg = if Path::new(r"C:\ffmpeg\bin\ffmpeg.exe").is_file() {
+            r"C:\ffmpeg\bin\ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        };
+        let status = std::process::Command::new(ffmpeg)
+            .args([
+                "-y", "-v", "error", "-loop", "1", "-i", &paths.image_path.to_string_lossy(),
+                "-t", "0.6", "-r", "22", "-vf", "scale=480:832",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", &input_mp4.to_string_lossy(),
+            ])
+            .status().unwrap();
+        assert!(status.success(), "ffmpeg failed to create tryon sample mp4");
+        let video_bytes = std::fs::read(&input_mp4).unwrap();
+        let ref_bytes = std::fs::read(&paths.image_path).unwrap();
+
+        let boundary = "locavatar-e2e-tryon-bnd";
+        let body = build_multipart_video_job(
+            boundary,
+            &video_bytes,
+            "garment",
+            &ref_bytes,
+            &[("resolution", "480x832"), ("max_frames", "13"), ("vsr", "none"), ("seed", "42")],
+        );
+        let resp = client
+            .post(format!("http://{addr}/api/tryon/run"))
+            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .body(body)
+            .send().await.unwrap();
+        let code = resp.status();
+        let text = resp.text().await.unwrap();
+        eprintln!("[E2E] POST /api/tryon/run ({code}): {text}");
+        assert_eq!(code, StatusCode::OK, "tryon failed: {text}");
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let out_url = json["output_url"].as_str().unwrap();
+        let mp4_resp = client.get(format!("http://{addr}{out_url}")).send().await.unwrap();
+        assert_eq!(mp4_resp.status(), StatusCode::OK);
+        let mp4_bytes = mp4_resp.bytes().await.unwrap();
+        assert!(mp4_bytes.len() > 10_000, "output mp4 too small: {}", mp4_bytes.len());
+        eprintln!("[E2E] GET {out_url}: OK ({} bytes)", mp4_bytes.len());
+
+        task.abort();
+        let _ = std::fs::remove_dir_all(&work_dir);
     }
 }

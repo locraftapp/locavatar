@@ -77,9 +77,13 @@ pub struct DefaultPaths {
     pub project_root: String,
     pub model_root: String,
     pub h3_model_root: String,
+    pub wearact_model_root: String,
+    pub loxi_model_root: String,
     pub work_dir: String,
     pub engine_path: String,
     pub h3_engine_path: String,
+    pub wearact_engine_path: String,
+    pub loxi_engine_path: String,
     pub image_path: String,
 }
 
@@ -101,6 +105,14 @@ pub struct StartNativeArgs {
     pub h3_engine_path: Option<String>,
     #[serde(default)]
     pub h3_model_root: Option<String>,
+    #[serde(default)]
+    pub wearact_engine_path: Option<String>,
+    #[serde(default)]
+    pub wearact_model_root: Option<String>,
+    #[serde(default)]
+    pub loxi_engine_path: Option<String>,
+    #[serde(default)]
+    pub loxi_model_root: Option<String>,
     #[serde(default)]
     pub video_engine: Option<String>,
 }
@@ -292,7 +304,13 @@ fn probe_gpu_summary() -> (String, String) {
                         let backend = if gpu.to_ascii_lowercase().contains("amd")
                             || gpu.to_ascii_lowercase().contains("radeon")
                         {
-                            "AMD / DirectML / ONNX"
+                            if Path::new(r"C:\Program Files\AMD\ROCm").is_dir()
+                                || find_project_root().join("build").join("windows-amd").join("bin").is_dir()
+                            {
+                                "AMD ROCm / HIP (gfx1151)"
+                            } else {
+                                "AMD ROCm / HIP"
+                            }
                         } else if gpu.to_ascii_lowercase().contains("intel") {
                             "Intel / DirectML / ONNX"
                         } else {
@@ -385,7 +403,18 @@ fn selected_model_root(
     let managed = match std::env::var_os("LOCAVATAR_MODEL_ROOT").filter(|p| !p.is_empty()) {
         Some(path) => desktop_paths::data_root(data.join("models"), Some(Path::new(&path)))
             .map_err(|_| "LOCAVATAR_MODEL_ROOT must be an existing absolute local directory")?,
-        None => data.join("models"),
+        None => {
+            let default_dir = data.join("models");
+            let repo_models = find_project_root().join("models").join("avatar-mini-int4");
+            if isolated_data_root().is_none()
+                && !default_dir.join("avatar-mini-int4.json").is_file()
+                && repo_models.join("avatar-mini-int4.json").is_file()
+            {
+                repo_models
+            } else {
+                default_dir
+            }
+        }
     };
     desktop_paths::model_root(
         managed,
@@ -422,9 +451,19 @@ fn load_h3_manifest(app: &tauri::AppHandle) -> Result<models::Manifest, String> 
     models::Manifest::load(&manifest_path_for(app, models::H3_MANIFEST_FILE)?)
 }
 
+fn load_wearact_manifest(app: &tauri::AppHandle) -> Result<models::Manifest, String> {
+    models::Manifest::load(&manifest_path_for(app, models::WEARACT_MANIFEST_FILE)?)
+}
+
+fn load_loxi_manifest(app: &tauri::AppHandle) -> Result<models::Manifest, String> {
+    models::Manifest::load(&manifest_path_for(app, models::LOXI_MANIFEST_FILE)?)
+}
+
 struct ModelsState {
     cancel: Arc<AtomicBool>,
     h3_cancel: Arc<AtomicBool>,
+    wearact_cancel: Arc<AtomicBool>,
+    loxi_cancel: Arc<AtomicBool>,
 }
 
 #[tauri::command]
@@ -445,6 +484,7 @@ fn h3_engine_binary_path(app: &tauri::AppHandle, root: &Path) -> PathBuf {
     };
     if let Ok(resources) = app.path().resource_dir() {
         for candidate in [
+            resources.join("resources").join("win-amd").join(executable),
             resources.join("resources").join("win-nvidia").join(executable),
             resources.join("engine").join(executable),
         ] {
@@ -454,6 +494,7 @@ fn h3_engine_binary_path(app: &tauri::AppHandle, root: &Path) -> PathBuf {
         }
     }
     for candidate in [
+        root.join("build").join("windows-amd").join("bin").join(executable),
         root.join("build-win").join("bin").join(executable),
         root.join("build-sm120-h3").join("bin").join(executable),
         root.join("build-sm89-h3").join("bin").join(executable),
@@ -464,23 +505,179 @@ fn h3_engine_binary_path(app: &tauri::AppHandle, root: &Path) -> PathBuf {
             return candidate;
         }
     }
-    root.join(if cfg!(target_os = "windows") { "build-win" } else { "build" })
+    root.join(if cfg!(target_os = "windows") { "build/windows-amd" } else { "build" })
         .join("bin")
         .join(executable)
 }
 
-fn h3_worker_script_path(root: &Path) -> Option<PathBuf> {
-    let candidate = root
+fn h3_worker_script_path(app: &tauri::AppHandle, root: &Path) -> Option<PathBuf> {
+    if let Ok(resources) = app.path().resource_dir() {
+        for candidate in [
+            resources.join("resources").join("win-amd").join("h3_live_worker.py"),
+            resources.join("engine").join("h3_live_worker.py"),
+        ] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let amd_script = root
+        .join("engines")
+        .join("amd")
+        .join("h3")
+        .join("scripts")
+        .join("h3_live_worker.py");
+    let nv_script = root
         .join("engines")
         .join("nvidia")
         .join("h3")
         .join("scripts")
         .join("h3_live_worker.py");
-    if candidate.is_file() {
-        Some(candidate)
-    } else {
-        None
+    let has_amd_bin = root
+        .join("build")
+        .join("windows-amd")
+        .join("bin")
+        .join(if cfg!(target_os = "windows") { "h3_stream_daemon.exe" } else { "h3_stream_daemon" })
+        .is_file();
+    if has_amd_bin && amd_script.is_file() {
+        return Some(amd_script);
     }
+    if nv_script.is_file() {
+        return Some(nv_script);
+    }
+    if amd_script.is_file() {
+        return Some(amd_script);
+    }
+    None
+}
+
+fn wearact_engine_binary_path(app: &tauri::AppHandle, root: &Path) -> PathBuf {
+    let executable = if cfg!(target_os = "windows") { "wearact_native.exe" } else { "wearact_native" };
+    if let Ok(resources) = app.path().resource_dir() {
+        for candidate in [
+            resources.join("resources").join("win-amd").join(executable),
+            resources.join("engine").join(executable),
+        ] {
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    for candidate in [
+        root.join("build").join("windows-amd").join("bin").join(executable),
+        root.join("build-wearact").join("bin").join(executable),
+        root.join("build").join("bin").join(executable),
+    ] {
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    root.join("build").join("windows-amd").join("bin").join(executable)
+}
+
+fn loxi_engine_binary_path(app: &tauri::AppHandle, root: &Path) -> PathBuf {
+    let executable = if cfg!(target_os = "windows") { "loxi_native.exe" } else { "loxi_native" };
+    if let Ok(resources) = app.path().resource_dir() {
+        for candidate in [
+            resources.join("resources").join("win-amd").join(executable),
+            resources.join("engine").join(executable),
+        ] {
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    for candidate in [
+        root.join("build").join("windows-amd").join("bin").join(executable),
+        root.join("build-loxi").join("bin").join(executable),
+        root.join("build").join("bin").join(executable),
+    ] {
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    root.join("build").join("windows-amd").join("bin").join(executable)
+}
+
+fn nanovsr_binary_path(app: &tauri::AppHandle, root: &Path) -> PathBuf {
+    let executable = if cfg!(target_os = "windows") { "nanovsr_upscale.exe" } else { "nanovsr_upscale" };
+    if let Ok(resources) = app.path().resource_dir() {
+        for candidate in [
+            resources.join("resources").join("win-amd").join(executable),
+            resources.join("engine").join(executable),
+        ] {
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    for candidate in [
+        root.join("build").join("windows-amd").join("bin").join(executable),
+        root.join("build").join("bin").join(executable),
+    ] {
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    root.join("build").join("windows-amd").join("bin").join(executable)
+}
+
+fn resolve_wearact_model_root(
+    app: &tauri::AppHandle,
+    model_root: Option<&str>,
+    wearact_model_root: Option<&str>,
+) -> Result<PathBuf, String> {
+    if let Some(explicit) = wearact_model_root.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(explicit);
+        return Ok(if p.is_absolute() { p } else { find_project_root().join(p) });
+    }
+    if let Some(env_dir) = std::env::var_os("LOCAVATAR_WEARACT_MODELS").filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(env_dir);
+        if p.is_absolute() {
+            return Ok(p);
+        }
+    }
+    let project_dir = find_project_root().join("models").join("wearact-480p-fp8");
+    if project_dir.is_dir() {
+        return Ok(project_dir);
+    }
+    let base = match model_root.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let p = PathBuf::from(raw);
+            if p.is_absolute() { p } else { find_project_root().join(p) }
+        }
+        None => selected_model_root(app, None)?.path,
+    };
+    Ok(base.join("wearact-480p-fp8"))
+}
+
+fn resolve_loxi_model_root(
+    app: &tauri::AppHandle,
+    model_root: Option<&str>,
+    loxi_model_root: Option<&str>,
+) -> Result<PathBuf, String> {
+    if let Some(explicit) = loxi_model_root.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(explicit);
+        return Ok(if p.is_absolute() { p } else { find_project_root().join(p) });
+    }
+    if let Some(env_dir) = std::env::var_os("LOCAVATAR_LOXI_MODELS").filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(env_dir);
+        if p.is_absolute() {
+            return Ok(p);
+        }
+    }
+    let project_dir = find_project_root().join("models").join("Loxi-Edit-FP8");
+    if project_dir.is_dir() {
+        return Ok(project_dir);
+    }
+    let base = match model_root.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let p = PathBuf::from(raw);
+            if p.is_absolute() { p } else { find_project_root().join(p) }
+        }
+        None => selected_model_root(app, None)?.path,
+    };
+    Ok(base.join("Loxi-Edit-FP8"))
 }
 
 fn resolve_h3_model_root(
@@ -514,12 +711,16 @@ fn resolve_h3_model_root(
         None => selected_model_root(app, None)?.path,
     };
     let nested = base.join("h3");
-    if nested.is_dir() {
+    if nested.is_dir() && models::h3_core_ready(&nested) {
         return Ok(nested);
     }
-    let project_h3 = find_project_root().join("models").join("h3-realtime");
-    if project_h3.is_dir() {
-        return Ok(project_h3);
+    for project_h3 in [
+        find_project_root().join("models").join("SenseNova-Realita-V1.0-Comfyui"),
+        find_project_root().join("models").join("h3-realtime"),
+    ] {
+        if project_h3.is_dir() {
+            return Ok(project_h3);
+        }
     }
     Ok(nested)
 }
@@ -538,13 +739,21 @@ fn engine_binary_path(app: &tauri::AppHandle, root: &Path) -> PathBuf {
 
     let executable = if cfg!(target_os = "windows") { "vidu_generate.exe" } else { "vidu_generate" };
     if let Ok(resources) = app.path().resource_dir() {
-        let bundled = resources.join("engine").join(executable);
-        if bundled.is_file() {
-            return bundled;
+        for bundled in [
+            resources.join("resources").join("win-amd").join(executable),
+            resources.join("engine").join(executable),
+        ] {
+            if bundled.is_file() {
+                return bundled;
+            }
         }
     }
 
     if cfg!(target_os = "windows") {
+        let amd_native = root.join("build").join("windows-amd").join("bin");
+        if amd_native.join(executable).is_file() {
+            return amd_native.join(executable);
+        }
         let native = root.join("build-win").join("bin");
         if native.join(executable).is_file()
             && native.join("vidu_worker.dll").is_file()
@@ -624,7 +833,7 @@ fn h3_models_status(
     report.can_download = isolated_data_root().is_none();
     let project_root = find_project_root();
     report.engine_available = h3_engine_binary_path(&app, &project_root).is_file()
-        && h3_worker_script_path(&project_root).is_some();
+        && h3_worker_script_path(&app, &project_root).is_some();
     Ok(report)
 }
 
@@ -669,12 +878,122 @@ fn h3_models_cancel(state: State<'_, ModelsState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn wearact_models_status(
+    app: tauri::AppHandle,
+    model_root: Option<String>,
+    wearact_model_root: Option<String>,
+) -> Result<models::StatusReport, String> {
+    let manifest = load_wearact_manifest(&app)?;
+    let root = resolve_wearact_model_root(&app, model_root.as_deref(), wearact_model_root.as_deref())?;
+    let mut report = models::status(&manifest, &root);
+    report.can_download = isolated_data_root().is_none();
+    report.engine_available = wearact_engine_binary_path(&app, &find_project_root()).is_file();
+    Ok(report)
+}
+
+#[tauri::command]
+async fn wearact_models_download(
+    app: tauri::AppHandle,
+    state: State<'_, ModelsState>,
+    components: Vec<String>,
+    model_root: Option<String>,
+    wearact_model_root: Option<String>,
+) -> Result<(), String> {
+    if isolated_data_root().is_some() {
+        return Err("Downloads are disabled in isolated test mode.".into());
+    }
+    let root = resolve_wearact_model_root(&app, model_root.as_deref(), wearact_model_root.as_deref())?;
+    let manifest = load_wearact_manifest(&app)?;
+    let client = models::http_client()?;
+    state.wearact_cancel.store(false, Ordering::Relaxed);
+    let cancel = state.wearact_cancel.clone();
+    let handle = app.clone();
+    let opts = models::DownloadOptions {
+        force_small_redownload: false,
+        ..models::DownloadOptions::default()
+    };
+    tauri::async_runtime::spawn(async move {
+        let result = models::download_with(&client, &manifest, &components, &root, cancel, &opts, |p| {
+            let _ = handle.emit("wearact-models:progress", &p);
+        })
+        .await;
+        let _ = handle.emit(
+            "wearact-models:finished",
+            serde_json::json!({ "ok": result.is_ok(), "error": result.err() }),
+        );
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn wearact_models_cancel(state: State<'_, ModelsState>) -> Result<(), String> {
+    state.wearact_cancel.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+#[tauri::command]
+fn loxi_models_status(
+    app: tauri::AppHandle,
+    model_root: Option<String>,
+    loxi_model_root: Option<String>,
+) -> Result<models::StatusReport, String> {
+    let manifest = load_loxi_manifest(&app)?;
+    let root = resolve_loxi_model_root(&app, model_root.as_deref(), loxi_model_root.as_deref())?;
+    let mut report = models::status(&manifest, &root);
+    report.can_download = isolated_data_root().is_none();
+    report.engine_available = loxi_engine_binary_path(&app, &find_project_root()).is_file();
+    Ok(report)
+}
+
+#[tauri::command]
+async fn loxi_models_download(
+    app: tauri::AppHandle,
+    state: State<'_, ModelsState>,
+    components: Vec<String>,
+    model_root: Option<String>,
+    loxi_model_root: Option<String>,
+) -> Result<(), String> {
+    if isolated_data_root().is_some() {
+        return Err("Downloads are disabled in isolated test mode.".into());
+    }
+    let root = resolve_loxi_model_root(&app, model_root.as_deref(), loxi_model_root.as_deref())?;
+    let manifest = load_loxi_manifest(&app)?;
+    let client = models::http_client()?;
+    state.loxi_cancel.store(false, Ordering::Relaxed);
+    let cancel = state.loxi_cancel.clone();
+    let handle = app.clone();
+    let opts = models::DownloadOptions {
+        force_small_redownload: false,
+        ..models::DownloadOptions::default()
+    };
+    tauri::async_runtime::spawn(async move {
+        let result = models::download_with(&client, &manifest, &components, &root, cancel, &opts, |p| {
+            let _ = handle.emit("loxi-models:progress", &p);
+        })
+        .await;
+        let _ = handle.emit(
+            "loxi-models:finished",
+            serde_json::json!({ "ok": result.is_ok(), "error": result.err() }),
+        );
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn loxi_models_cancel(state: State<'_, ModelsState>) -> Result<(), String> {
+    state.loxi_cancel.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+#[tauri::command]
 fn delete_model_component(
     app: tauri::AppHandle,
     manifest_kind: String,
     component_id: String,
     model_root: Option<String>,
     h3_model_root: Option<String>,
+    wearact_model_root: Option<String>,
+    loxi_model_root: Option<String>,
 ) -> Result<usize, String> {
     if isolated_data_root().is_some() {
         return Err("Model deletion is disabled in isolated test mode.".into());
@@ -682,6 +1001,16 @@ fn delete_model_component(
     if manifest_kind == "h3" {
         let manifest = load_h3_manifest(&app)?;
         let root = resolve_h3_model_root(&app, model_root.as_deref(), h3_model_root.as_deref())?;
+        return models::delete_component(&manifest, &component_id, &root);
+    }
+    if manifest_kind == "wearact" {
+        let manifest = load_wearact_manifest(&app)?;
+        let root = resolve_wearact_model_root(&app, model_root.as_deref(), wearact_model_root.as_deref())?;
+        return models::delete_component(&manifest, &component_id, &root);
+    }
+    if manifest_kind == "loxi" {
+        let manifest = load_loxi_manifest(&app)?;
+        let root = resolve_loxi_model_root(&app, model_root.as_deref(), loxi_model_root.as_deref())?;
         return models::delete_component(&manifest, &component_id, &root);
     }
     let manifest = load_manifest(&app)?;
@@ -695,9 +1024,13 @@ fn get_default_paths(app: tauri::AppHandle) -> Result<DefaultPaths, String> {
     let data_dir = app_data_dir(&app)?;
     let model_root = selected_model_root(&app, None)?.path;
     let h3_model_root = resolve_h3_model_root(&app, Some(&model_root.to_string_lossy()), None)?;
+    let wearact_model_root = resolve_wearact_model_root(&app, Some(&model_root.to_string_lossy()), None)?;
+    let loxi_model_root = resolve_loxi_model_root(&app, Some(&model_root.to_string_lossy()), None)?;
     let work_dir = data_dir.join("work");
     let engine_path = engine_binary_path(&app, &root);
     let h3_engine_path = h3_engine_binary_path(&app, &root);
+    let wearact_engine_path = wearact_engine_binary_path(&app, &root);
+    let loxi_engine_path = loxi_engine_binary_path(&app, &root);
     let image_path = {
         let p1 = root.join("assets").join("demo").join("avatar_example_image.png");
         let p2 = root.join("assets").join("portrait.png");
@@ -725,9 +1058,13 @@ fn get_default_paths(app: tauri::AppHandle) -> Result<DefaultPaths, String> {
         project_root: root.to_string_lossy().to_string(),
         model_root: model_root.to_string_lossy().to_string(),
         h3_model_root: h3_model_root.to_string_lossy().to_string(),
+        wearact_model_root: wearact_model_root.to_string_lossy().to_string(),
+        loxi_model_root: loxi_model_root.to_string_lossy().to_string(),
         work_dir: work_dir.to_string_lossy().to_string(),
         engine_path: engine_path.to_string_lossy().to_string(),
         h3_engine_path: h3_engine_path.to_string_lossy().to_string(),
+        wearact_engine_path: wearact_engine_path.to_string_lossy().to_string(),
+        loxi_engine_path: loxi_engine_path.to_string_lossy().to_string(),
         image_path: image_path.to_string_lossy().to_string(),
     })
 }
@@ -782,6 +1119,8 @@ fn inspect_models_grouped(
     app: tauri::AppHandle,
     model_root: String,
     h3_model_root: Option<String>,
+    wearact_model_root: Option<String>,
+    loxi_model_root: Option<String>,
 ) -> Vec<ModelModuleStatus> {
     let root = {
         let p = PathBuf::from(model_root.trim());
@@ -793,6 +1132,15 @@ fn inspect_models_grouped(
     };
     let h3_root = resolve_h3_model_root(&app, Some(&model_root), h3_model_root.as_deref())
         .unwrap_or_else(|_| root.join("h3"));
+    let wearact_root = resolve_wearact_model_root(&app, Some(&model_root), wearact_model_root.as_deref())
+        .unwrap_or_else(|_| root.join("wearact-480p-fp8"));
+    let loxi_root = resolve_loxi_model_root(&app, Some(&model_root), loxi_model_root.as_deref())
+        .unwrap_or_else(|_| root.join("Loxi-Edit-FP8"));
+    let h3_te_rel = if h3_root.join("text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors").is_file() {
+        "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+    } else {
+        "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_convrot.safetensors"
+    };
 
     vec![
         ModelModuleStatus {
@@ -820,14 +1168,14 @@ fn inspect_models_grouped(
                     &h3_root,
                     "realita-h3",
                     "SenseNova-Realita V1.0 (H3)",
-                    "新一代 MiniMax-H3 实时交互数字人架构（NVFP4 DiT + Qwen3-VL-32B NVFP4 + FAST8 / Sol-24L VAE）",
-                    "SenseNova-Realita V1.0 (MiniMax-H3) real-time avatar suite (NVFP4 DiT + Qwen3-VL-32B NVFP4 + FAST8 / Sol-24L VAE)",
+                    "新一代 MiniMax-H3 实时交互数字人架构（NVFP4 DiT + Qwen3-VL-32B + FAST8 / Sol-24L VAE）",
+                    "SenseNova-Realita V1.0 (MiniMax-H3) real-time avatar suite (NVFP4 DiT + Qwen3-VL-32B + FAST8 / Sol-24L VAE)",
                     "active",
                     &[
                         (
                             "h3_dit_nvfp4",
-                            "Realita H3 DiT · NVFP4 (RTX 4090 / SM89)",
-                            "DiT (SM89)",
+                            "Realita H3 DiT · NVFP4 (AMD ROCm / SM89)",
+                            "DiT (NVFP4)",
                             "diffusion_models/minimax_h3_sensenova_realita_v1_pruned_nvfp4_convrot.safetensors",
                         ),
                         (
@@ -838,9 +1186,9 @@ fn inspect_models_grouped(
                         ),
                         (
                             "h3_text_encoder",
-                            "Qwen3-VL-32B (NVFP4) & Tokenizer",
+                            "Qwen3-VL-32B (INT8 / NVFP4) & Tokenizer",
                             "Text Encoder",
-                            "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_convrot.safetensors",
+                            h3_te_rel,
                         ),
                         (
                             "h3_vae_core",
@@ -854,6 +1202,41 @@ fn inspect_models_grouped(
                             "VAE 24L",
                             "vae/fast_h3_vae_noncausal_24l_bf16.safetensors",
                         ),
+                    ],
+                ),
+            ],
+        },
+        ModelModuleStatus {
+            id: "video-edit".to_string(),
+            name_zh: "实时视频编辑 (换衣 / 换人)".to_string(),
+            name_en: "Live Video Editing (Try-On / Swap)".to_string(),
+            subtitle_zh: "纯原生 C++/HIP FP8 实时视频换衣 (WearAct-480p) 与零提示词实时换人 (Loxi-Edit)".to_string(),
+            subtitle_en: "Native C++/HIP FP8 real-time virtual try-on (WearAct-480p) and zero-prompt character swap (Loxi-Edit)".to_string(),
+            families: vec![
+                build_family(
+                    &wearact_root,
+                    "wearact-480p",
+                    "WearAct-480p (FP8 + LightVAE)",
+                    "实时视频换衣模型（FP8 E4M3 5B DiT + Wan2.2 Causal VAE Encoder + LightVAE 64-ch Decoder）",
+                    "Real-time video virtual try-on (FP8 E4M3 5B DiT + Wan2.2 Causal VAE Encoder + LightVAE 64-ch Decoder)",
+                    "active",
+                    &[
+                        ("wearact_dit", "WearAct-480p FP8 E4M3 DiT (5.66 GB)", "DiT (FP8)", "wearact-480p-fp8-e4m3.safetensors"),
+                        ("wearact_vae_enc", "Wan2.2 Causal VAE Encoder BF16", "VAE Enc", "wan22_vae_encoder_bf16.safetensors"),
+                        ("wearact_vae_dec", "LightVAE Wan2.2 64-ch Decoder", "VAE Dec", "lightvae_wan22_64ch_decoder.safetensors"),
+                    ],
+                ),
+                build_family(
+                    &loxi_root,
+                    "loxi-edit",
+                    "Loxi-Edit (FP8 + Wan2.1 VAE)",
+                    "零提示词实时视频换人模型（High/Low FP8 DiT + Wan2.1 Full / LightVAE 24-ch）",
+                    "Zero-prompt real-time video character swap (High/Low FP8 DiT + Wan2.1 Full / LightVAE 24-ch)",
+                    "active",
+                    &[
+                        ("loxi_dit", "Loxi-Edit High + Low FP8 DiT (2.77 GB)", "DiT (FP8)", "loxi_high_fp8_e4m3.safetensors"),
+                        ("loxi_vae_full", "Wan2.1 Full 96-ch VAE BF16", "VAE Full", "wan21_vae_bf16.safetensors"),
+                        ("loxi_vae_light", "LightVAE Wan2.1 24-ch Fast VAE", "VAE Fast", "lightvaew2_1_bf16.safetensors"),
                     ],
                 ),
             ],
@@ -963,7 +1346,7 @@ fn inspect_models_grouped(
 
 #[tauri::command]
 fn inspect_models(app: tauri::AppHandle, model_root: String) -> Vec<ModelComponentStatus> {
-    inspect_models_grouped(app, model_root, None)
+    inspect_models_grouped(app, model_root, None, None, None)
         .into_iter()
         .flat_map(|m| m.families)
         .filter(|f| f.status == "active")
@@ -1306,6 +1689,40 @@ async fn start_backend(app: tauri::AppHandle, state: State<'_, SharedHost>, args
         Some(&model_root.to_string_lossy()),
         args.h3_model_root.as_deref(),
     )?;
+    let wearact_engine_path = args
+        .wearact_engine_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let detected = wearact_engine_binary_path(&app, &project_root);
+            detected.is_file().then_some(detected)
+        });
+    let wearact_model_root = resolve_wearact_model_root(
+        &app,
+        Some(&model_root.to_string_lossy()),
+        args.wearact_model_root.as_deref(),
+    )?;
+    let loxi_engine_path = args
+        .loxi_engine_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let detected = loxi_engine_binary_path(&app, &project_root);
+            detected.is_file().then_some(detected)
+        });
+    let loxi_model_root = resolve_loxi_model_root(
+        &app,
+        Some(&model_root.to_string_lossy()),
+        args.loxi_model_root.as_deref(),
+    )?;
+    let nanovsr_engine_path = {
+        let detected = nanovsr_binary_path(&app, &project_root);
+        detected.is_file().then_some(detected)
+    };
     let initial_video_engine = args
         .video_engine
         .as_deref()
@@ -1317,8 +1734,13 @@ async fn start_backend(app: tauri::AppHandle, state: State<'_, SharedHost>, args
     let paths = EnginePaths {
         engine_path: PathBuf::from(&args.engine_path),
         h3_engine_path,
-        h3_worker_script: h3_worker_script_path(&project_root),
+        h3_worker_script: h3_worker_script_path(&app, &project_root),
         h3_model_root,
+        wearact_engine_path,
+        wearact_model_root,
+        loxi_engine_path,
+        loxi_model_root,
+        nanovsr_engine_path,
         model_root,
         image_path: PathBuf::from(&args.image_path),
         work_dir,
@@ -1412,6 +1834,8 @@ pub fn run() {
         .manage(ModelsState {
             cancel: Arc::new(AtomicBool::new(false)),
             h3_cancel: Arc::new(AtomicBool::new(false)),
+            wearact_cancel: Arc::new(AtomicBool::new(false)),
+            loxi_cancel: Arc::new(AtomicBool::new(false)),
         })
         .invoke_handler(tauri::generate_handler![
             get_platform_info,
@@ -1427,6 +1851,12 @@ pub fn run() {
             h3_models_status,
             h3_models_download,
             h3_models_cancel,
+            wearact_models_status,
+            wearact_models_download,
+            wearact_models_cancel,
+            loxi_models_status,
+            loxi_models_download,
+            loxi_models_cancel,
             delete_model_component,
             moss_list_voices,
             moss_clone_draft,

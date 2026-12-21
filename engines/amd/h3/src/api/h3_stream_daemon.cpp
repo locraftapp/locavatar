@@ -24,6 +24,10 @@
 #include <string>
 #include <vector>
 #include "hip/hip_compat.h"
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 using namespace h3;
 namespace {
@@ -966,6 +970,9 @@ struct PersistentEngine {
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
     if (argc < 2) {
         std::cerr << "usage: h3_stream_daemon [--daemon | REQUEST1.json [REQUEST2.json ...]]\n";
         return 2;

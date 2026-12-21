@@ -1,0 +1,45 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "LocAvatar AMD",
+  "version": "0.1.0",
+  "identifier": "app.locraft.locavatar.amd",
+  "build": {
+    "beforeBuildCommand": "npm run build"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "LocAvatar (AMD ROCm)",
+        "width": 1240,
+        "height": 860,
+        "minWidth": 960,
+        "minHeight": 720,
+        "decorations": false,
+        "center": true
+      }
+    ]
+  },
+  "bundle": {
+    "targets": ["nsis"],
+    "resources": {
+      "resources/model-manifest.json": "resources/model-manifest.json",
+      "resources/h3-model-manifest.json": "resources/h3-model-manifest.json",
+      "resources/wearact-model-manifest.json": "resources/wearact-model-manifest.json",
+      "resources/loxi-model-manifest.json": "resources/loxi-model-manifest.json",
+      "resources/portrait.png": "resources/portrait.png",
+      "resources/win-amd/vidu_generate.exe": "resources/win-amd/vidu_generate.exe",
+      "resources/win-amd/h3_stream_daemon.exe": "resources/win-amd/h3_stream_daemon.exe",
+      "resources/win-amd/wearact_native.exe": "resources/win-amd/wearact_native.exe",
+      "resources/win-amd/loxi_native.exe": "resources/win-amd/loxi_native.exe",
+      "resources/win-amd/nanovsr_upscale.exe": "resources/win-amd/nanovsr_upscale.exe",
+      "resources/win-amd/h3_live_worker.py": "resources/win-amd/h3_live_worker.py",
+      "resources/win-amd/h3_bundle.py": "resources/win-amd/h3_bundle.py"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
+  }
+}

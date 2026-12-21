@@ -103,6 +103,24 @@ impl NativeWorker {
         avatar_h: u32,
         scale: u32,
     ) -> Result<Self, String> {
+        let is_amd_h3 = worker_script
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("engines\\amd\\h3")
+            || worker_script
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("engines/amd/h3")
+            || daemon_bin
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("windows-amd");
+        let (h3_variant, h3_vae, h3_attn) = if is_amd_h3 {
+            ("nvfp4-base", "fast8", "flash-bf16")
+        } else {
+            ("nvfp4-auto", "auto", "sage-int8")
+        };
+
         let mut cmd = Command::new(python_bin);
         cmd.arg("-u")
             .arg(worker_script)
@@ -117,11 +135,11 @@ impl NativeWorker {
             .arg(avatar_w.to_string())
             .arg(avatar_h.to_string())
             .arg("--h3-variant")
-            .arg("nvfp4-auto")
+            .arg(h3_variant)
             .arg("--h3-vae")
-            .arg("auto")
+            .arg(h3_vae)
             .arg("--h3-attention")
-            .arg("sage-int8")
+            .arg(h3_attn)
             .arg("--output")
             .arg(work_dir);
 

@@ -57,6 +57,12 @@ export function App() {
   const [h3ModelRoot, setH3ModelRoot] = useState<string>(() => {
     return localStorage.getItem("locavatar.h3ModelRoot")?.trim() || "";
   });
+  const [wearactModelRoot, setWearactModelRoot] = useState<string>(() => {
+    return localStorage.getItem("locavatar.wearactModelRoot")?.trim() || "";
+  });
+  const [loxiModelRoot, setLoxiModelRoot] = useState<string>(() => {
+    return localStorage.getItem("locavatar.loxiModelRoot")?.trim() || "";
+  });
   const [launcher, setLauncher] = useState<LauncherConfig>(() => {
     try {
       const saved = localStorage.getItem("locavatar.launcher");
@@ -122,6 +128,16 @@ export function App() {
   }, [h3ModelRoot]);
 
   useEffect(() => {
+    if (wearactModelRoot.trim()) localStorage.setItem("locavatar.wearactModelRoot", wearactModelRoot.trim());
+    else localStorage.removeItem("locavatar.wearactModelRoot");
+  }, [wearactModelRoot]);
+
+  useEffect(() => {
+    if (loxiModelRoot.trim()) localStorage.setItem("locavatar.loxiModelRoot", loxiModelRoot.trim());
+    else localStorage.removeItem("locavatar.loxiModelRoot");
+  }, [loxiModelRoot]);
+
+  useEffect(() => {
     localStorage.setItem("locavatar.launcher", JSON.stringify(launcher));
   }, [launcher]);
 
@@ -150,12 +166,16 @@ export function App() {
         return cur;
       });
       setH3ModelRoot((cur) => cur || defaults.h3_model_root);
+      setWearactModelRoot((cur) => cur || defaults.wearact_model_root || "");
+      setLoxiModelRoot((cur) => cur || defaults.loxi_model_root || "");
       setLauncher((cur) => ({
         enginePath:
           !cur.enginePath || cur.enginePath === DEFAULT_LAUNCHER.enginePath
             ? defaults.engine_path
             : cur.enginePath,
         h3EnginePath: cur.h3EnginePath?.trim() ? cur.h3EnginePath : defaults.h3_engine_path,
+        wearactEnginePath: cur.wearactEnginePath?.trim() ? cur.wearactEnginePath : (defaults.wearact_engine_path || ""),
+        loxiEnginePath: cur.loxiEnginePath?.trim() ? cur.loxiEnginePath : (defaults.loxi_engine_path || ""),
         workDir:
           !cur.workDir || cur.workDir === DEFAULT_LAUNCHER.workDir
             ? defaults.work_dir
@@ -239,8 +259,12 @@ export function App() {
               ? defaults?.engine_path ?? launcher.enginePath
               : launcher.enginePath,
           h3_engine_path: launcher.h3EnginePath?.trim() || defaults?.h3_engine_path || undefined,
+          wearact_engine_path: launcher.wearactEnginePath?.trim() || defaults?.wearact_engine_path || undefined,
+          loxi_engine_path: launcher.loxiEnginePath?.trim() || defaults?.loxi_engine_path || undefined,
           model_root: modelRoot.trim(),
           h3_model_root: h3ModelRoot.trim() || defaults?.h3_model_root || undefined,
+          wearact_model_root: wearactModelRoot.trim() || defaults?.wearact_model_root || undefined,
+          loxi_model_root: loxiModelRoot.trim() || defaults?.loxi_model_root || undefined,
           // Absolute paths: the raw defaults are relative to the repo root and
           // do not resolve once the app runs from another working directory.
           image_path: defaults?.image_path ?? launcher.imagePath,
@@ -524,6 +548,10 @@ export function App() {
           onChangeModelRoot={setModelRoot}
           h3ModelRoot={h3ModelRoot}
           onChangeH3ModelRoot={setH3ModelRoot}
+          wearactModelRoot={wearactModelRoot}
+          onChangeWearactModelRoot={setWearactModelRoot}
+          loxiModelRoot={loxiModelRoot}
+          onChangeLoxiModelRoot={setLoxiModelRoot}
           onModelsChanged={() => {
             void refreshStatus();
             void refreshLocalVoices();

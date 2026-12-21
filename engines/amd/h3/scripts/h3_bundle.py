@@ -16,6 +16,7 @@ DEFAULT_H3_MODEL_ROOT = Path(
 )
 
 DIT_VARIANTS = {
+    "nvfp4-auto": "minimax_h3_sensenova_realita_v1_pruned_nvfp4_convrot.safetensors",
     "nvfp4-dwd": "minimax_h3_sensenova_realita_v1_pi15_dwd_nvfp4_convrot.safetensors",
     "nvfp4-base": "minimax_h3_sensenova_realita_v1_pruned_nvfp4_convrot.safetensors",
     "int8": "minimax_h3_sensenova_realita_v1_pruned_int8_convrot.safetensors",
@@ -93,11 +94,13 @@ def resolve_bundle(
 ) -> H3BundlePaths:
     model_root = (root or DEFAULT_H3_MODEL_ROOT).resolve()
     dit = resolve_dit(model_root, variant=variant, explicit_dit=explicit_dit)
-    text_encoder = (model_root / "text_encoders" / "qwen3vl_32b_minimax_h3_int8_convrot.safetensors").resolve()
+    text_encoder_int8 = (model_root / "text_encoders" / "qwen3vl_32b_minimax_h3_int8_convrot.safetensors").resolve()
+    text_encoder_nvfp4 = (model_root / "text_encoders" / "qwen3vl_32b_minimax_h3_nvfp4_convrot.safetensors").resolve()
+    text_encoder = text_encoder_int8 if text_encoder_int8.is_file() else text_encoder_nvfp4
     tokenizer = (model_root / "tokenizer" / "tokenizer.json").resolve()
     full_vae = (model_root / "vae" / "minimax_h3_video_vae_fp16.safetensors").resolve()
     fast8_vae = (model_root / "vae" / "fast-8L" / "decoder.safetensors").resolve()
-    video_vae = fast8_vae if (vae == "fast8" and fast8_vae.is_file()) else full_vae
+    video_vae = fast8_vae if (vae in ("fast8", "auto") and fast8_vae.is_file()) else full_vae
     audio_vae = (model_root / "vae" / "minimax_h3_audio_vae_fp32.safetensors").resolve()
     lora_path = resolve_lora(model_root, lora)
     latent_upscaler = model_root / "upscale_models" / "minimax_h3_latent_upscaler_3d_v1_fp16.safetensors"

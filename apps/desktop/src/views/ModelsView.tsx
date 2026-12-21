@@ -18,10 +18,14 @@ import {
 import { Locale, t } from "../lib/i18n";
 import {
   cancelH3ModelDownload,
+  cancelLoxiModelDownload,
   cancelModelDownload,
+  cancelWearActModelDownload,
   deleteModelComponent,
   getH3ModelStatus,
+  getLoxiModelStatus,
   getModelStatus,
+  getWearActModelStatus,
   inspectModelsGrouped,
   isTauriEnv,
   ModelModuleStatus,
@@ -29,13 +33,19 @@ import {
   ModelStatusReport,
   onH3ModelProgress,
   onH3ModelsFinished,
+  onLoxiModelProgress,
+  onLoxiModelsFinished,
   onModelProgress,
   onModelsFinished,
+  onWearActModelProgress,
+  onWearActModelsFinished,
   openPathInExplorer,
   pickFolderDialog,
   PlatformInfo,
   startH3ModelDownload,
+  startLoxiModelDownload,
   startModelDownload,
+  startWearActModelDownload,
 } from "../lib/platform";
 
 interface ModelsViewProps {
@@ -44,6 +54,10 @@ interface ModelsViewProps {
   onChangeModelRoot: (next: string) => void;
   h3ModelRoot: string;
   onChangeH3ModelRoot: (next: string) => void;
+  wearactModelRoot?: string;
+  onChangeWearactModelRoot?: (next: string) => void;
+  loxiModelRoot?: string;
+  onChangeLoxiModelRoot?: (next: string) => void;
   platform?: PlatformInfo;
   onModelsChanged?: () => void;
   onOpenEngineSettings?: () => void;
@@ -65,6 +79,8 @@ function moduleIcon(id: string) {
   switch (id) {
     case "video":
       return <Film size={16} />;
+    case "video-edit":
+      return <Sparkles size={16} />;
     case "vsr":
       return <Sparkles size={16} />;
     case "tts":
@@ -92,6 +108,10 @@ export function ModelsView({
   onChangeModelRoot,
   h3ModelRoot,
   onChangeH3ModelRoot,
+  wearactModelRoot = "",
+  onChangeWearactModelRoot,
+  loxiModelRoot = "",
+  onChangeLoxiModelRoot,
   platform,
   onModelsChanged,
   onOpenEngineSettings,
@@ -100,10 +120,14 @@ export function ModelsView({
   const [modules, setModules] = useState<ModelModuleStatus[]>([]);
   const [s3Report, setS3Report] = useState<ModelStatusReport | null>(null);
   const [h3Report, setH3Report] = useState<ModelStatusReport | null>(null);
+  const [wearactReport, setWearactReport] = useState<ModelStatusReport | null>(null);
+  const [loxiReport, setLoxiReport] = useState<ModelStatusReport | null>(null);
   const [activeModule, setActiveModule] = useState<string>("all");
   const [expandedFamilies, setExpandedFamilies] = useState<Record<string, boolean>>({
     "vidu-s3": true,
     "realita-h3": true,
+    "wearact-480p": true,
+    "loxi-edit": true,
     "moss-tts-nano": true,
     nanovsr: true,
     sensevoice: true,
@@ -111,25 +135,34 @@ export function ModelsView({
   });
   const [scanning, setScanning] = useState(false);
 
-  const [downloadingKind, setDownloadingKind] = useState<"s3" | "h3" | null>(null);
+  const [downloadingKind, setDownloadingKind] = useState<"s3" | "h3" | "wearact" | "loxi" | null>(null);
   const [downloadProgress, setDownloadProgress] = useState<ModelProgress | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [deletingKey, setDeletingKey] = useState<string | null>(null);
 
   const scan = useCallback(
-    async (root: string, h3Root: string) => {
+    async (root: string, h3Root: string, waRoot: string, lxRoot: string) => {
       if (!root.trim()) return;
       setScanning(true);
       try {
-        const [grouped, s3, h3] = await Promise.all([
-          inspectModelsGrouped(root.trim(), h3Root.trim() || undefined),
+        const [grouped, s3, h3, wa, lx] = await Promise.all([
+          inspectModelsGrouped(
+            root.trim(),
+            h3Root.trim() || undefined,
+            waRoot.trim() || undefined,
+            lxRoot.trim() || undefined,
+          ),
           getModelStatus(root.trim()).catch(() => null),
           getH3ModelStatus(root.trim(), h3Root.trim() || undefined).catch(() => null),
+          getWearActModelStatus(root.trim(), waRoot.trim() || undefined).catch(() => null),
+          getLoxiModelStatus(root.trim(), lxRoot.trim() || undefined).catch(() => null),
         ]);
         setModules(grouped);
         setS3Report(s3);
         setH3Report(h3);
+        setWearactReport(wa);
+        setLoxiReport(lx);
       } finally {
         setScanning(false);
       }
@@ -138,8 +171,8 @@ export function ModelsView({
   );
 
   useEffect(() => {
-    void scan(modelRoot, h3ModelRoot);
-  }, [modelRoot, h3ModelRoot, scan]);
+    void scan(modelRoot, h3ModelRoot, wearactModelRoot, loxiModelRoot);
+  }, [modelRoot, h3ModelRoot, wearactModelRoot, loxiModelRoot, scan]);
 
   useEffect(() => {
     if (!isTauriEnv()) return;
@@ -147,6 +180,10 @@ export function ModelsView({
     let stopS3Done: (() => void) | undefined;
     let stopH3Prog: (() => void) | undefined;
     let stopH3Done: (() => void) | undefined;
+    let stopWaProg: (() => void) | undefined;
+    let stopWaDone: (() => void) | undefined;
+    let stopLxProg: (() => void) | undefined;
+    let stopLxDone: (() => void) | undefined;
 
     void onModelProgress((p) => setDownloadProgress(p)).then((fn) => {
       stopS3Prog = fn;
@@ -158,7 +195,7 @@ export function ModelsView({
       } else if (r.ok) {
         setActionNotice(zh ? "模型下载并校验完成" : "Model download & verification complete");
       }
-      void scan(modelRoot, h3ModelRoot);
+      void scan(modelRoot, h3ModelRoot, wearactModelRoot, loxiModelRoot);
       onModelsChanged?.();
     }).then((fn) => {
       stopS3Done = fn;
@@ -173,10 +210,40 @@ export function ModelsView({
       } else if (r.ok) {
         setActionNotice(zh ? "Realita H3 模型下载并校验完成" : "Realita H3 model download & verification complete");
       }
-      void scan(modelRoot, h3ModelRoot);
+      void scan(modelRoot, h3ModelRoot, wearactModelRoot, loxiModelRoot);
       onModelsChanged?.();
     }).then((fn) => {
       stopH3Done = fn;
+    });
+    void onWearActModelProgress((p) => setDownloadProgress(p)).then((fn) => {
+      stopWaProg = fn;
+    });
+    void onWearActModelsFinished((r) => {
+      setDownloadingKind((cur) => (cur === "wearact" ? null : cur));
+      if (!r.ok && r.error && r.error !== "cancelled") {
+        setActionError(r.error);
+      } else if (r.ok) {
+        setActionNotice(zh ? "WearAct-480p 模型下载并校验完成" : "WearAct-480p model download & verification complete");
+      }
+      void scan(modelRoot, h3ModelRoot, wearactModelRoot, loxiModelRoot);
+      onModelsChanged?.();
+    }).then((fn) => {
+      stopWaDone = fn;
+    });
+    void onLoxiModelProgress((p) => setDownloadProgress(p)).then((fn) => {
+      stopLxProg = fn;
+    });
+    void onLoxiModelsFinished((r) => {
+      setDownloadingKind((cur) => (cur === "loxi" ? null : cur));
+      if (!r.ok && r.error && r.error !== "cancelled") {
+        setActionError(r.error);
+      } else if (r.ok) {
+        setActionNotice(zh ? "Loxi-Edit 模型下载并校验完成" : "Loxi-Edit model download & verification complete");
+      }
+      void scan(modelRoot, h3ModelRoot, wearactModelRoot, loxiModelRoot);
+      onModelsChanged?.();
+    }).then((fn) => {
+      stopLxDone = fn;
     });
 
     return () => {
@@ -184,13 +251,18 @@ export function ModelsView({
       stopS3Done?.();
       stopH3Prog?.();
       stopH3Done?.();
+      stopWaProg?.();
+      stopWaDone?.();
+      stopLxProg?.();
+      stopLxDone?.();
     };
-  }, [modelRoot, h3ModelRoot, scan, onModelsChanged, zh]);
+  }, [modelRoot, h3ModelRoot, wearactModelRoot, loxiModelRoot, scan, onModelsChanged, zh]);
 
+  const isAmdGpu = /amd|radeon/i.test(platform?.gpu_summary ?? "");
   const isBlackwell5090 = /5090|5080|5070|sm_?120/i.test(platform?.gpu_summary ?? "");
   const recommendedH3Dit = isBlackwell5090 ? "h3_dit_svdquant" : "h3_dit_nvfp4";
 
-  async function handleDownload(kind: "s3" | "h3", componentIds: string[]) {
+  async function handleDownload(kind: "s3" | "h3" | "wearact" | "loxi", componentIds: string[]) {
     if (!isTauriEnv() || downloadingKind || componentIds.length === 0) return;
     setActionError(null);
     setActionNotice(null);
@@ -199,6 +271,10 @@ export function ModelsView({
     try {
       if (kind === "h3") {
         await startH3ModelDownload(componentIds, modelRoot, h3ModelRoot);
+      } else if (kind === "wearact") {
+        await startWearActModelDownload(componentIds, modelRoot, wearactModelRoot);
+      } else if (kind === "loxi") {
+        await startLoxiModelDownload(componentIds, modelRoot, loxiModelRoot);
       } else {
         await startModelDownload(componentIds, modelRoot);
       }
@@ -213,6 +289,10 @@ export function ModelsView({
     try {
       if (downloadingKind === "h3") {
         await cancelH3ModelDownload();
+      } else if (downloadingKind === "wearact") {
+        await cancelWearActModelDownload();
+      } else if (downloadingKind === "loxi") {
+        await cancelLoxiModelDownload();
       } else {
         await cancelModelDownload();
       }
@@ -222,7 +302,7 @@ export function ModelsView({
     }
   }
 
-  async function handleDelete(kind: "s3" | "h3", componentId: string, label: string) {
+  async function handleDelete(kind: "s3" | "h3" | "wearact" | "loxi", componentId: string, label: string) {
     if (!isTauriEnv() || downloadingKind || deletingKey) return;
     const confirmed = window.confirm(
       zh
@@ -235,11 +315,18 @@ export function ModelsView({
     setActionError(null);
     setActionNotice(null);
     try {
-      const removed = await deleteModelComponent(kind, componentId, modelRoot, h3ModelRoot);
+      const removed = await deleteModelComponent(
+        kind,
+        componentId,
+        modelRoot,
+        h3ModelRoot,
+        wearactModelRoot,
+        loxiModelRoot,
+      );
       setActionNotice(
         zh ? `已清理 ${removed} 个模型文件` : `Removed ${removed} model file(s)`,
       );
-      await scan(modelRoot, h3ModelRoot);
+      await scan(modelRoot, h3ModelRoot, wearactModelRoot, loxiModelRoot);
       onModelsChanged?.();
     } catch (e) {
       setActionError(e instanceof Error ? e.message : String(e));
@@ -257,13 +344,25 @@ export function ModelsView({
 
   const h3StatusById = new Map((h3Report?.components ?? []).map((c) => [c.id, c]));
   const s3StatusById = new Map((s3Report?.components ?? []).map((c) => [c.id, c]));
+  const wearactStatusById = new Map((wearactReport?.components ?? []).map((c) => [c.id, c]));
+  const loxiStatusById = new Map((loxiReport?.components ?? []).map((c) => [c.id, c]));
   const h3CoreIds = [recommendedH3Dit, "h3_text_encoder", "h3_vae_core"];
   const h3CoreMissingIds = h3CoreIds.filter((id) => !h3StatusById.get(id)?.ready);
   const h3CoreMissingBytes = h3CoreMissingIds.reduce((sum, id) => {
     const st = h3StatusById.get(id);
     return sum + (st ? Math.max(0, st.size_bytes - st.present_bytes) : 0);
   }, 0);
+  const wearactMissingIds = (wearactReport?.components ?? []).filter((c) => !c.ready).map((c) => c.id);
+  const wearactMissingBytes = (wearactReport?.components ?? [])
+    .filter((c) => !c.ready)
+    .reduce((sum, c) => sum + Math.max(0, c.size_bytes - c.present_bytes), 0);
+  const loxiMissingIds = (loxiReport?.components ?? []).filter((c) => !c.ready).map((c) => c.id);
+  const loxiMissingBytes = (loxiReport?.components ?? [])
+    .filter((c) => !c.ready)
+    .reduce((sum, c) => sum + Math.max(0, c.size_bytes - c.present_bytes), 0);
   const h3EffectiveRoot = h3ModelRoot.trim() || h3Report?.root || (modelRoot.trim() ? `${modelRoot.trim()}\\h3` : "");
+  const wearactEffectiveRoot = wearactModelRoot.trim() || wearactReport?.root || "";
+  const loxiEffectiveRoot = loxiModelRoot.trim() || loxiReport?.root || "";
 
   const progressPercent =
     downloadProgress && downloadProgress.total_bytes > 0
@@ -316,7 +415,7 @@ export function ModelsView({
               type="button"
               className="lc-btn-secondary"
               disabled={scanning}
-              onClick={() => void scan(modelRoot, h3ModelRoot)}
+              onClick={() => void scan(modelRoot, h3ModelRoot, wearactModelRoot, loxiModelRoot)}
             >
               <RefreshCw size={14} />
               <span>{t(locale, "refreshModels")}</span>
@@ -370,6 +469,80 @@ export function ModelsView({
             )}
           </div>
         </div>
+
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+          <div className="lc-field">
+            <label className="lc-label">
+              {t(locale, "wearactModelRootLabel")}
+              <span style={{ fontWeight: 400, opacity: 0.7, marginLeft: 6 }}>(locraftapp/wearact-480p-fp8)</span>
+            </label>
+            <div style={{ display: "flex", gap: 6 }}>
+              <input
+                className="lc-input"
+                placeholder={wearactEffectiveRoot || "models/wearact-480p-fp8"}
+                value={wearactModelRoot}
+                onChange={(e) => onChangeWearactModelRoot?.(e.target.value)}
+              />
+              {isTauriEnv() && onChangeWearactModelRoot && (
+                <button
+                  type="button"
+                  className="lc-btn-secondary"
+                  onClick={async () => {
+                    const dir = await pickFolderDialog();
+                    if (dir) onChangeWearactModelRoot(dir);
+                  }}
+                >
+                  <FolderOpen size={14} />
+                </button>
+              )}
+              {isTauriEnv() && wearactEffectiveRoot && (
+                <button
+                  type="button"
+                  className="lc-btn-secondary"
+                  onClick={() => void openPathInExplorer(wearactEffectiveRoot)}
+                >
+                  <span>{t(locale, "openFolder")}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="lc-field">
+            <label className="lc-label">
+              {t(locale, "loxiModelRootLabel")}
+              <span style={{ fontWeight: 400, opacity: 0.7, marginLeft: 6 }}>(locraftapp/loxi-edit-fp8)</span>
+            </label>
+            <div style={{ display: "flex", gap: 6 }}>
+              <input
+                className="lc-input"
+                placeholder={loxiEffectiveRoot || "models/Loxi-Edit-FP8"}
+                value={loxiModelRoot}
+                onChange={(e) => onChangeLoxiModelRoot?.(e.target.value)}
+              />
+              {isTauriEnv() && onChangeLoxiModelRoot && (
+                <button
+                  type="button"
+                  className="lc-btn-secondary"
+                  onClick={async () => {
+                    const dir = await pickFolderDialog();
+                    if (dir) onChangeLoxiModelRoot(dir);
+                  }}
+                >
+                  <FolderOpen size={14} />
+                </button>
+              )}
+              {isTauriEnv() && loxiEffectiveRoot && (
+                <button
+                  type="button"
+                  className="lc-btn-secondary"
+                  onClick={() => void openPathInExplorer(loxiEffectiveRoot)}
+                >
+                  <span>{t(locale, "openFolder")}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
       </div>
 
       {/* Active download progress banner */}
@@ -383,9 +556,17 @@ export function ModelsView({
                   ? zh
                     ? "正在下载 Realita H3 模型"
                     : "Downloading Realita H3 models"
-                  : zh
-                    ? "正在下载模型组件"
-                    : "Downloading model components"}
+                  : downloadingKind === "wearact"
+                    ? zh
+                      ? "正在下载 WearAct-480p 换衣模型"
+                      : "Downloading WearAct-480p try-on models"
+                    : downloadingKind === "loxi"
+                      ? zh
+                        ? "正在下载 Loxi-Edit 换人模型"
+                        : "Downloading Loxi-Edit swap models"
+                      : zh
+                        ? "正在下载模型组件"
+                        : "Downloading model components"}
               </span>
               {downloadProgress?.phase === "verify" && (
                 <span className="lc-badge accent">
@@ -484,6 +665,26 @@ export function ModelsView({
               {mod.families.map((fam) => {
                 const isPlanned = fam.status === "planned";
                 const isH3Family = fam.id === "realita-h3";
+                const isWearActFamily = fam.id === "wearact-480p";
+                const isLoxiFamily = fam.id === "loxi-edit";
+                const isManagedMultiComp = isH3Family || isWearActFamily || isLoxiFamily;
+                const multiKind: "h3" | "wearact" | "loxi" = isH3Family
+                  ? "h3"
+                  : isWearActFamily
+                    ? "wearact"
+                    : "loxi";
+                const multiReport = isH3Family
+                  ? h3Report
+                  : isWearActFamily
+                    ? wearactReport
+                    : isLoxiFamily
+                      ? loxiReport
+                      : null;
+                const multiStatusById = isH3Family
+                  ? h3StatusById
+                  : isWearActFamily
+                    ? wearactStatusById
+                    : loxiStatusById;
                 const isExpanded = expandedFamilies[fam.id] ?? !isPlanned;
                 const s3ManifestId = S3_FAMILY_MANIFEST_MAP[fam.id];
                 const s3ManifestComp = s3ManifestId ? s3StatusById.get(s3ManifestId) : undefined;
@@ -549,7 +750,35 @@ export function ModelsView({
                             </span>
                           </button>
                         )}
-                        {!isH3Family && canDownloadS3 && s3ManifestId && (
+                        {isWearActFamily && isTauriEnv() && wearactMissingIds.length > 0 && wearactReport?.can_download !== false && (
+                          <button
+                            type="button"
+                            className="lc-btn-primary"
+                            disabled={Boolean(downloadingKind)}
+                            onClick={() => void handleDownload("wearact", wearactMissingIds)}
+                          >
+                            <Download size={13} />
+                            <span>
+                              {t(locale, "downloadWearActCore")}
+                              {wearactMissingBytes > 0 ? ` (${formatBytes(wearactMissingBytes)})` : ""}
+                            </span>
+                          </button>
+                        )}
+                        {isLoxiFamily && isTauriEnv() && loxiMissingIds.length > 0 && loxiReport?.can_download !== false && (
+                          <button
+                            type="button"
+                            className="lc-btn-primary"
+                            disabled={Boolean(downloadingKind)}
+                            onClick={() => void handleDownload("loxi", loxiMissingIds)}
+                          >
+                            <Download size={13} />
+                            <span>
+                              {t(locale, "downloadLoxiCore")}
+                              {loxiMissingBytes > 0 ? ` (${formatBytes(loxiMissingBytes)})` : ""}
+                            </span>
+                          </button>
+                        )}
+                        {!isManagedMultiComp && canDownloadS3 && s3ManifestId && (
                           <button
                             type="button"
                             className="lc-btn-secondary"
@@ -565,7 +794,7 @@ export function ModelsView({
                             </span>
                           </button>
                         )}
-                        {!isH3Family &&
+                        {!isManagedMultiComp &&
                           isTauriEnv() &&
                           s3ManifestId &&
                           s3ManifestId !== "core_video" &&
@@ -595,8 +824,8 @@ export function ModelsView({
                           <div className="h3-family-info-bar">
                             <span className="page-subtitle" style={{ margin: 0 }}>
                               {zh
-                                ? `推荐 DiT：${isBlackwell5090 ? "SVDQuant NVFP4 (RTX 5090)" : "NVFP4 ConvRot (RTX 4090 / SM89)"} · 共享 MOSS TTS / SenseVoice / Silero VAD`
-                                : `Recommended DiT: ${isBlackwell5090 ? "SVDQuant NVFP4 (RTX 5090)" : "NVFP4 ConvRot (RTX 4090 / SM89)"} · Shares MOSS TTS / SenseVoice / Silero VAD`}
+                                ? `推荐 DiT：${isBlackwell5090 ? "SVDQuant NVFP4 (RTX 5090)" : isAmdGpu ? "NVFP4 ConvRot (AMD ROCm / HIP)" : "NVFP4 ConvRot (RTX 4090 / SM89)"} · 共享 MOSS TTS / SenseVoice / Silero VAD`
+                                : `Recommended DiT: ${isBlackwell5090 ? "SVDQuant NVFP4 (RTX 5090)" : isAmdGpu ? "NVFP4 ConvRot (AMD ROCm / HIP)" : "NVFP4 ConvRot (RTX 4090 / SM89)"} · Shares MOSS TTS / SenseVoice / Silero VAD`}
                             </span>
                             {h3Report && !h3Report.engine_available && onOpenEngineSettings && (
                               <button
@@ -612,18 +841,20 @@ export function ModelsView({
                         )}
 
                         {fam.components.map((comp) => {
-                          const h3Comp = isH3Family ? h3StatusById.get(comp.id) : undefined;
-                          const isReady = isH3Family ? Boolean(h3Comp?.ready) : comp.exists;
+                          const multiComp = isManagedMultiComp ? multiStatusById.get(comp.id) : undefined;
+                          const isReady = isManagedMultiComp ? Boolean(multiComp?.ready) || comp.exists : comp.exists;
                           const isPartial =
-                            isH3Family && h3Comp
-                              ? !h3Comp.ready && h3Comp.present_bytes > 0
+                            isManagedMultiComp && multiComp
+                              ? !multiComp.ready && multiComp.present_bytes > 0
                               : false;
-                          const hasFilesOnDisk = isH3Family
-                            ? Boolean(h3Comp && h3Comp.present_bytes > 0) || comp.exists
+                          const hasFilesOnDisk = isManagedMultiComp
+                            ? Boolean(multiComp && multiComp.present_bytes > 0) || comp.exists
                             : comp.exists;
                           const isRecommended = isH3Family && comp.id === recommendedH3Dit;
                           const isActiveDownload =
-                            downloadingKind === "h3" && downloadProgress?.component_id === comp.id;
+                            isManagedMultiComp &&
+                            downloadingKind === multiKind &&
+                            downloadProgress?.component_id === comp.id;
 
                           return (
                             <div key={comp.id} className="subcomponent-row">
@@ -640,9 +871,9 @@ export function ModelsView({
                                     {zh ? "当前显卡推荐" : "Recommended"}
                                   </span>
                                 )}
-                                {isH3Family && h3Comp && (
+                                {isManagedMultiComp && multiComp && (
                                   <span className="page-subtitle" style={{ margin: 0, fontSize: 11.5 }}>
-                                    {h3Comp.files_done}/{h3Comp.files_total}
+                                    {multiComp.files_done}/{multiComp.files_total}
                                   </span>
                                 )}
                               </div>
@@ -656,25 +887,25 @@ export function ModelsView({
                               >
                                 <code className="subcomponent-path">{comp.rel_path}</code>
                                 <span className="telemetry-v" style={{ minWidth: 92, textAlign: "right" }}>
-                                  {isH3Family && h3Comp
+                                  {isManagedMultiComp && multiComp
                                     ? isReady
-                                      ? formatBytes(h3Comp.size_bytes)
-                                      : h3Comp.present_bytes > 0
-                                        ? `${formatBytes(h3Comp.present_bytes)} / ${formatBytes(h3Comp.size_bytes)}`
-                                        : formatBytes(h3Comp.size_bytes)
+                                      ? formatBytes(comp.size_bytes > 0 ? comp.size_bytes : multiComp.size_bytes)
+                                      : multiComp.present_bytes > 0
+                                        ? `${formatBytes(multiComp.present_bytes)} / ${formatBytes(multiComp.size_bytes)}`
+                                        : formatBytes(multiComp.size_bytes)
                                     : comp.exists
                                       ? formatBytes(comp.size_bytes)
                                       : "—"}
                                 </span>
-                                {isH3Family && isTauriEnv() && h3Comp && (
+                                {isManagedMultiComp && isTauriEnv() && multiComp && (
                                   <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                                    {!isReady && h3Report?.can_download !== false && (
+                                    {!isReady && multiReport?.can_download !== false && (
                                       <button
                                         type="button"
                                         className="lc-btn-secondary"
                                         style={{ padding: "4px 9px", fontSize: 12 }}
                                         disabled={Boolean(downloadingKind)}
-                                        onClick={() => void handleDownload("h3", [comp.id])}
+                                        onClick={() => void handleDownload(multiKind, [comp.id])}
                                       >
                                         {isActiveDownload ? (
                                           <Loader2 size={12} className="spin" />
@@ -693,9 +924,9 @@ export function ModelsView({
                                         type="button"
                                         className="lc-btn-danger"
                                         style={{ padding: "4px 8px" }}
-                                        disabled={Boolean(downloadingKind) || deletingKey === `h3:${comp.id}`}
+                                        disabled={Boolean(downloadingKind) || deletingKey === `${multiKind}:${comp.id}`}
                                         title={t(locale, "deleteModel")}
-                                        onClick={() => void handleDelete("h3", comp.id, comp.name)}
+                                        onClick={() => void handleDelete(multiKind, comp.id, comp.name)}
                                       >
                                         <Trash2 size={12} />
                                       </button>
