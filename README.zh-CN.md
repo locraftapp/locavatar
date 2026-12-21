@@ -2,102 +2,433 @@
 
 # LocAvatar
 
-**基于 Vidu S3 与 SenseNova-Realita（H3）的本地实时交互数字人引擎**
+**本地视频生成 · S3 与 H3 语音数字人、WearAct 虚拟换衣、Loxi-Edit 角色替换**
 
 [![Product](https://img.shields.io/badge/官网-locraft.app%2Fzh--cn%2Flocavatar-087db7.svg)](https://locraft.app/zh-cn/locavatar/)
-[![Platform](https://img.shields.io/badge/Platform-Linux%20(CUDA)-blue.svg)](docs/LINUX_NVIDIA.md)
-[![Windows](https://img.shields.io/badge/Windows-Coming%20Soon-lightgrey.svg)](docs/ARCHITECTURE.md)
-[![macOS](https://img.shields.io/badge/macOS-Coming%20Soon-lightgrey.svg)](docs/ARCHITECTURE.md)
-[![Models](https://img.shields.io/badge/HuggingFace-vidu--s3--avatar--mini--int4-yellow.svg)](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)
-[![License](https://img.shields.io/badge/License-Vidu%20S3%20Community-green.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%26%20Windows%20(CUDA)-blue.svg)](#windows-桌面应用)
+[![Windows](https://img.shields.io/badge/Windows-Supported-0078d4.svg)](#windows-桌面应用)
+[![Vidu S3](https://img.shields.io/badge/HF-vidu--s3--avatar--mini--int4-yellow.svg)](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)
+[![H3 Realtime](https://img.shields.io/badge/HF-h3--realtime-purple.svg)](https://huggingface.co/locraftapp/h3-realtime)
+[![WearAct-480p](https://img.shields.io/badge/HF-wearact--480p--fp8-10b981.svg)](https://huggingface.co/locraftapp/wearact-480p-fp8)
+[![Loxi-Edit](https://img.shields.io/badge/HF-loxi--edit--fp8-2563eb.svg)](https://huggingface.co/locraftapp/loxi-edit-fp8)
+[![License](https://img.shields.io/badge/License-Vidu%20S3%20%26%20MiniMax%20H3-green.svg)](THIRD_PARTY_NOTICES.md)
 
 [English](README.md) | **简体中文**
 
 </div>
 
----
-
-## 项目解决什么问题？
-
-传统的实时交互式视频数字人通常高度依赖云端多卡集群与流媒体传输，不仅部署成本高，还会引入网络往返延时与隐私顾虑。**LocAvatar** 将完整的「语音检测 → 语音识别 → 对话生成 → 语音合成 → 口型同步视频生成 → 超分输出」链路全部压缩到**单张本地消费级 GPU** 上：
-
-- **100% 本地闭环与隐私安全**：Silero VAD 端点检测、SenseVoice-Small-INT8 语音识别、MOSS-TTS-Nano-100M 语音合成、Vidu S3 Avatar Mini INT4 视频生成及 NanoVSR 2×/4× 超分全部在本地运行。
-- **超越实时的生成吞吐**：原生 C++20/CUDA 引擎在 RTX 5090 上以 `384×640` + `2× NanoVSR` 输出 **768×1280** 达到 **40.66 fps**（**1.69× 实时**）；在 RTX 4090 上以 `288×480` + `2× NanoVSR` 输出 **576×960** 达到 **24.39 fps**，突破 24 fps 实时线。
-- **任意人像上传与自适应尺寸**：支持上传任意比例照片，按短边（`288×2` 至 `768`）等比缩放，并通过「镜像模糊」或「居中裁剪」自动对齐到 32 像素网格。
-- **零门槛对话体验**：内置常用回复即可开箱即用，也可在页面中直接添加、测试并切换多个兼容 OpenAI Chat Completions 的大语言模型。
-
----
-
-## Demo 演示
-
 <p align="center">
-  <a href="https://files.locraft.app/locavatar/demo-zh.mp4">
-    <img src="docs/images/demo-zh.png" alt="播放 LocAvatar 中文演示" width="880" />
+  <a href="docs/videos/overview-zh.mp4"><img src="docs/images/overview-zh.gif" width="720" alt="S3 · H3 · WearAct · Loxi-Edit" /></a>
+  <br />
+  <a href="docs/videos/overview-zh.mp4"><strong>▶ 播放四模型界面同屏合集 · 22 秒</strong></a>
+</p>
+
+---
+
+## 为什么选择 LocAvatar？
+
+**LocAvatar** 将完整的「语音检测 → 语音识别 → 对话生成 → 语音合成 → 口型同步视频生成 → 2×/4× 超分输出」全部压缩到**单张本地消费级 NVIDIA GPU** 上运行，原生提供 **Vidu S3** 与 **SenseNova-Realita V1.0（MiniMax-H3）** 双 C++20/CUDA 推理引擎：
+
+- **100% 本地闭环与隐私安全**：Silero VAD、SenseVoice-Small-INT8（ASR）、MOSS-TTS-Nano-100M（TTS + 零样本声音克隆）、**Vidu S3 / SenseNova-Realita H3** 视频生成及 **NanoVSR** 超分全链路本地执行。
+- **超越实时的生成吞吐**：单卡 RTX 5090 上 Vidu S3 可达 **40.66 fps**（`384×2 → 768×1280`）与 **29.7 fps**（`480×2 → 960×1280` 实时流式）；SenseNova-Realita H3 可达 **29.0 fps**（`480×640` 原生）与 **27.6 fps**（`384` Sol-24L VAE）；单卡 RTX 4090 上 Vidu S3 `288×2` 实测 **24.57 fps**（`288` 批测均值 **26.68 fps**）、Realita H3 `Sol-24L` 可达 **21.5 fps**。
+- **双引擎与多档 VAE 自由切换**：支持 **Vidu S3**（两阶段高锐度 Backbone+Refiner）与 **SenseNova-Realita H3**（17 帧因果 KV-Cache 流式推理、RefA2V / RefA2VA、FAST8 / Sol-24L / Full 36L 三档 Video VAE）。
+- **任意人像 & 自由对接 LLM**：支持上传任意比例人像（`288×2` 至 `768`），开箱即用并可随时接入本地/云端 OpenAI 兼容大模型。
+- **实时视频换衣（`WearAct-480p`）**：全新纯 C++20/CUDA 原生引擎（零 Python、零 LibTorch），单卡 RTX 5090 `480×832` 稳态达 **35.4–36.5 fps**（端到端 `33.76 fps`、显存 **10.69 GiB**），单卡 **RTX 4090（`sm_89`）** `480×832` 稳态达 **24.53 fps**（显存 **10.57 GiB**）、`384×672` 稳态高达 **40.25 fps**（显存 **9.30 GiB**），并已无缝集成至 Web Demo（`实时换衣 · WearAct` 模式）。
+
+---
+
+## 实时语音数字人
+
+| 模型 | 演示视频 |
+| --- | --- |
+| Vidu S3 Avatar Mini | [▶ 带界面数字人合集 · 22 秒](docs/videos/demo-zh.mp4) |
+| SenseNova-Realita H3 | [▶ 带界面数字人合集 · 6 例](docs/videos/h3-avatar-showcase-zh.mp4) · [网页对话演示 · 30 秒](https://huggingface.co/locraftapp/h3-realtime/resolve/main/demos/char01_realita_h3_zh_480x2_ui.mp4) |
+
+## 三引擎同屏对比（RTX 5090 & RTX 4090）
+
+同一张二次元角色人像（`locavatar-char-01`，3:4）与同一段本地 MOSS-TTS 48 kHz 三轮中文语音对话，在 RTX 5090 上同屏对比 **Vidu S3**、**SenseNova-Realita H3（Sol-24L VAE）** 与 **原版 H3（Pi-H3 1.5 2-step DWD）**：
+
+<!-- GITHUB_INLINE_VIDEO: 将 char01_compare_3in1_zh_480x2.mp4 拖入 GitHub 网页编辑框并替换下方链接即可直接内嵌播放 -->
+<p align="center">
+  <a href="https://huggingface.co/locraftapp/h3-realtime/resolve/main/demos/char01_compare_3in1_zh_480x2.mp4">
+    <img src="docs/images/char01-compare-zh.jpg" alt="播放三引擎同屏对比视频（中文 480×2）" width="900" />
   </a>
 </p>
 
-[▶ 播放中文演示（22 秒）](https://files.locraft.app/locavatar/demo-zh.mp4)
+<p align="center">
+  <a href="https://huggingface.co/locraftapp/h3-realtime/resolve/main/demos/char01_compare_3in1_zh_480x2.mp4"><strong>▶ 播放 RTX 5090 三引擎同屏对比视频（480×2 → 960×1280，1080p）</strong></a>
+</p>
+
+同一套中英双语对话与角色在单卡 **RTX 4090（`sm_89`，22.5 GiB）** 上的 **`384×2`（`384×512` → `768×1024`）** 与 **`288×2`（`288×384` → `576×768`）** 三引擎同屏实测对比：
+
+<!-- GITHUB_INLINE_VIDEO: 将 char01_compare_3in1_zh_384x2_4090.mp4 拖入 GitHub 网页编辑框并替换下方链接即可直接内嵌播放 -->
+<p align="center">
+  <a href="https://huggingface.co/locraftapp/h3-realtime/resolve/main/demos/char01_compare_3in1_zh_384x2_4090.mp4">
+    <img src="docs/images/char01-compare-4090-zh.jpg" alt="播放 RTX 4090 三引擎同屏对比视频（中文 384×2）" width="900" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://huggingface.co/locraftapp/h3-realtime/resolve/main/demos/char01_compare_3in1_zh_384x2_4090.mp4"><strong>▶ 播放 RTX 4090 三引擎对比（384×2 → 768×1024，1080p）</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://huggingface.co/locraftapp/h3-realtime/resolve/main/demos/char01_compare_3in1_zh_288x2_4090.mp4"><strong>▶ 播放 RTX 4090 实时 288×2 对比（576×768）</strong></a>
+</p>
 
 ---
 
-## 性能表现
+## 实时视频换衣（`WearAct-480p`）
 
-以下数据均基于 `vidu_generate --benchmark` 实测（5 秒驱动音频、24 fps 共 120 帧、seed 42）。完整复现步骤与细节请参阅 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
+LocAvatar 现已新增**纯 C++20/CUDA 12.8 原生流式视频换衣引擎（`wearact_native`）**，配套预量化 FP8 E4M3 DiT + cuDNN 9 + 64 通道 LightVAE 权重包（[`locraftapp/wearact-480p-fp8`](https://huggingface.co/locraftapp/wearact-480p-fp8)），并直接集成到 Web Demo 顶栏的 **`实时换衣 · WearAct`** 模式中。
 
-### RTX 5090（`sm_120`，`384×640` → `768×1280` 2× NanoVSR）
+<!-- GITHUB_INLINE_VIDEO: 将 wearact_demo_showcase_zh.mp4 拖入 GitHub 网页编辑框并替换下方链接即可直接内嵌播放 -->
+<p align="center">
+  <a href="https://huggingface.co/locraftapp/wearact-480p-fp8/resolve/main/demos/wearact_demo_showcase_zh.mp4">
+    <img src="docs/images/wearact-demo-zh.jpg" alt="播放 LocAvatar WearAct-480p 实时视频换衣界面合集演示（中文，6 组官方示例）" width="900" />
+  </a>
+</p>
 
-| 优化配置 | 5 秒视频热推理耗时 | 吞吐率 | 加速比 |
-| --- | ---: | ---: | ---: |
-| 基线（BF16 投影缓存） | 6.99 s | 17.17 fps | 1.00× |
-| **MXFP8 缓存 + SageAttention + 算子融合** | **2.95 s** | **40.66 fps** | **2.37×** |
-| + `VIDU_FAST_CUDNN=1`（非确定性） | 2.85 s | 42.19 fps | 2.46× |
+<p align="center">
+  <a href="https://huggingface.co/locraftapp/wearact-480p-fp8/resolve/main/demos/wearact_demo_showcase_zh.mp4"><strong>▶ 播放 LocAvatar 实时换衣完整界面合集演示 — 中文（6 组官方案例，1600×960）</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://huggingface.co/locraftapp/wearact-480p-fp8/resolve/main/demos/wearact_demo_showcase_en.mp4"><strong>▶ 观看英文界面演示</strong></a>
+</p>
 
-### RTX 5090 不同分辨率吞吐率
+### WearAct-480p 单卡 RTX 5090 实测性能（`480×832`，6 组官方案例全复现）
 
-| 基础分辨率 | 纯生成 FPS（实时倍率） | 开启 2× NanoVSR | 输出分辨率 | 2× 实时倍率 |
-| --- | ---: | ---: | --- | ---: |
-| `384×640` | — | **40.66 fps** | `768×1280` | **1.69×** |
-| `480×800` | 33.09 fps (1.38×) | **26.99 fps** | `960×1600` | **1.12×** |
-| `512×864` | 27.47 fps (1.14×) | 22.90 fps | `1024×1728` | 0.95× |
-| `640×1056` | 17.66 fps (0.74×) | 14.67 fps | `1280×2112` | 0.61× |
-| `768×1280` | 11.45 fps (0.48×) | 9.68 fps | `1536×2560` | 0.40× |
+在统一输入视频、目标服装、提示词与随机种子下完整复现 6 组官方案例（官方仓库自带 `dance_01`/`dance_02` + `WearAct-Bench` 上装/下装/服装交互/全身换装），**单卡即超越官方 5 卡集群的 `35.2 fps`**，全部 `584/584` 帧零噪点、零跳帧：
 
-```mermaid
-xychart-beta
-    title "RTX 5090 各基础分辨率 + 2x 超分吞吐率 (FPS，24 FPS 为实时线)"
-    x-axis ["384x640 (2x)", "480x800 (2x)", "512x864 (2x)", "640x1056 (2x)", "768x1280 (2x)"]
-    y-axis "FPS" 0 --> 45
-    bar [40.66, 26.99, 22.90, 14.67, 9.68]
+| 官方案例 | 类型 | 帧数 | 官方 PyTorch BF16（稳态 / E2E） | 纯 C++/CUDA 原生引擎（稳态 / E2E） | 提速倍率 | 峰值显存（官方 → 原生） |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `dance_01`（粉白粗花呢外套） | Official Bundled · 上装 | 125 | 8.39 / 7.50 fps（`16.68 s`） | **35.51 / 33.76 fps**（`3.70 s`） | **4.23×** | `28.4 GiB` → **`10.69 GiB`** |
+| `dance_02`（藏青荷叶边开衫） | Official Bundled · 上装 | 125 | 8.38 / 7.78 fps（`16.06 s`） | **35.50 / 33.74 fps**（`3.71 s`） | **4.24×** | `28.4 GiB` → **`10.69 GiB`** |
+| `short_diversity_000002`（黑色羽绒马甲） | WearAct-Bench · 多样性 | 71 | 7.84 / 7.21 fps（`9.84 s`） | **36.03 / 30.40 fps**（`2.34 s`） | **4.60×** | `28.4 GiB` → **`10.69 GiB`** |
+| `short_diversity_000003`（深绿工装荷叶裙） | WearAct-Bench · 下装 | 81 | 8.27 / 7.63 fps（`10.61 s`） | **35.63 / 31.50 fps**（`2.57 s`） | **4.31×** | `28.4 GiB` → **`10.69 GiB`** |
+| `interaction_expected_000001`（蓝橙条纹 T 恤） | WearAct-Bench · 服装交互 | 57 | 7.87 / 7.11 fps（`8.02 s`） | **36.50 / 30.42 fps**（`1.87 s`） | **4.64×** | `28.4 GiB` → **`10.69 GiB`** |
+| `long_video_000015`（橙红亮片连衣裙） | WearAct-Bench · 全身换装 | 125 | 8.59 / 7.96 fps（`15.70 s`） | **35.41 / 33.66 fps**（`3.71 s`） | **4.12×** | `28.4 GiB` → **`10.69 GiB`** |
+
+### WearAct-480p RTX 4090（`sm_89`）& RTX 5090（`sm_120`）分档实测（`125 帧 / 16 chunks`）
+
+以下均为单卡本地真机实测结果（纯 C++20/CUDA FP8 E4M3 + cuDNN 9 + 双流异步流水线，零伪影）：
+
+| 显卡（架构） | 分辨率 | 稳态 FPS | 端到端 E2E FPS | 125 帧总耗时 | 稳态 8 帧均值 | 峰值显存 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **RTX 5090**（`sm_120`，32 GB） | `480×832` | **35.51 fps** | **33.76 fps** | `3.70 s` | `225.3 ms` | `10.69 GiB` |
+| **RTX 5090**（`sm_120`，32 GB） | `384×672` | **55.08 fps** | **51.90 fps** | `2.41 s` | `145.2 ms` | `9.42 GiB` |
+| **RTX 4090**（`sm_89`，24 GB） | `480×832` | **24.53 fps** | **23.26 fps** | `5.38 s` | `326.1 ms` | `10.57 GiB` |
+| **RTX 4090**（`sm_89`，24 GB） | `384×672` | **40.25 fps** | **37.90 fps** | `3.30 s` | `198.7 ms` | `9.30 GiB` |
+
+- **核心技术栈**：融合 QKV 的 FP8 E4M3 cuBLASLt GEMM（含 `sm_89` 融合 Bias 自动回退）+ FlashAttention-2（`hdim=128`）+ cuDNN 9 64 通道 LightVAE（`31.6 ms / 8f`，解码提速 **15.3×**，按形状自动探测 `mathType`）+ 双流异步流水线（运行期零 Python / LibTorch 依赖）。
+
+---
+
+## 实时视频换人 · Loxi-Edit
+
+换人合集在 DEMO 界面中同步播放原视频和换人结果，侧栏展示当前案例、目标人物参考图，以及实测帧率和显存。
+
+| 合集 · RTX 5090 | 案例数 | 稳态 FPS | E2E FPS | 显存 |
+| --- | ---: | ---: | ---: | ---: |
+| [▶ Genjutsu · 运动、舞蹈等七类场景](docs/videos/loxi-genjutsu-zh.mp4) | 14 | 20.83 | 20.33 | 12.18 GiB |
+| [▶ Loxi-Edit · 官方案例](docs/videos/loxi-compare-zh.mp4) | 8 | 20.20 | 19.10 | 11.79–11.80 GiB |
+
+两组合集均采用 C++/CUDA FP8 原生 480×832 或 832×480，LightVAE 编码器和解码器均为 24 通道。FPS 按案例取算术平均，显存为报告记录范围。Genjutsu 组启用了空镜门控，无人片段直接透传。
+
+[![换人预览](docs/images/loxi-genjutsu-zh.jpg)](docs/videos/loxi-genjutsu-zh.mp4)
+
+[**逐例性能与剪辑说明**](docs/LOXI_RESULTS.md) · [**RTX 4090 同步与复现**](docs/RTX4090_SYNC_AND_BENCHMARK.md#loxi-edit)
+
+### 运行换人 · CLI & Web Demo
+
+安装 [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/en/guides/cli)，并在 LocAvatar 仓库根目录运行以下命令。[FP8 权重包](https://huggingface.co/locraftapp/loxi-edit-fp8)包含两阶段 DiT 权重和两份 VAE（共 2.83 GiB）。如需从原版权重自行量化，可参考[引擎指南](engines/nvidia/loxi-edit/README.md#export-from-the-upstream-weights)。编译需要 CUDA 12.8、cuDNN 9 开发文件、CMake 3.25+、Ninja 和 FFmpeg。RTX 4090 请改为 `arch=89`。
+
+```bash
+arch=120
+hf download locraftapp/loxi-edit-fp8 --local-dir models/Loxi-Edit-FP8 --exclude "demos/*"
+export LOXI_FP8_DIR="$PWD/models/Loxi-Edit-FP8"
+cmake -S engines/nvidia/loxi-edit/native -B build-loxi-sm$arch -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=$arch
+cmake --build build-loxi-sm$arch --target loxi_native -j4
+export LOXI_NATIVE_BIN="$PWD/build-loxi-sm$arch/bin/loxi_native"
+
+"$LOXI_NATIVE_BIN" --high "$LOXI_FP8_DIR/loxi_high_fp8_e4m3.safetensors" \
+  --low "$LOXI_FP8_DIR/loxi_low_fp8_e4m3.safetensors" \
+  --vae "$LOXI_FP8_DIR/lightvaew2_1_bf16.safetensors" \
+  --input-video driving.mp4 --ref-image target.png --width 480 --height 832 \
+  --max-frames 125 --out-mp4 swapped.mp4
 ```
 
-### RTX 4090（`sm_89`，`288×480` → `576×960` 2× NanoVSR）
+运行 Web Demo 时，沿用上面导出的路径，并使用 Node.js 22+ 和 Python 3.10+。可选的空镜检测还需要 NumPy、PyTorch 和 torchvision。
 
-| 优化配置 | 5 秒视频热推理耗时 | 吞吐率 |
-| --- | ---: | ---: |
-| 优化前 | 5.69 s | 21.10 fps |
-| BF16 投影缓存 + 算子融合 + Channels-Last VAE | **4.92 s** | **24.39 fps** |
-| + `--sage-attention all` | **4.85 s** | **24.72 fps** |
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install aiohttp
+(cd apps/web && npm ci && npm run build)
+LOCAVATAR_PYTHON="$PWD/.venv/bin/python" apps/web/run-loxi-demo.sh --host 127.0.0.1 --port 8894
+```
 
-### 权重体积、Blackwell NVFP4 与持久化权重缓存
+打开[实时换人 · Loxi-Edit](http://127.0.0.1:8894/?mode=swap)，上传驱动视频和参考图，选择 **480×832（原生 480p · Light 24 通道）**即可使用与上面 CLI 相同的配置。网页默认档以 384×672 推理，再通过 CAS 放大到 480×832。
 
-| 权重格式 / 模式 | Backbone | Refiner | 合计体积 | 冷加载 → 热缓存加载 | 说明 |
-| --- | ---: | ---: | ---: | :---: | :--- |
-| 原始权重（`int4` + `int8`） | 16.00 GiB | 15.60 GiB | 31.60 GiB | ~31 s + ~29 s（无缓存） | 含 15.2 GiB 加载期即折叠丢弃的 AdaLN `modulate_proj` 权重 |
-| **Packed + `--weight-cache`**（RTX 4090） | **6.90 GiB** | **9.60 GiB** | **16.50 GiB** | **`2.25 s` + `2.48 s`**（**提速 12–20×**） | 折叠 AdaLN + 预打包权重，输出像素完全一致（`PSNR = inf`） |
-| **Blackwell NVFP4**（`sm_120`，cuBLAS 12.8+） | **7.46 GiB** | **5.17 GiB** | **12.63 GiB** | 自动直连加载预导出 `*_nvfp4.safetensors` | 体积缩小 60%，两套模型 + VAE + MOSS-TTS 可同时常驻单张 32 GB RTX 5090（E2M1/`SWIZZLE_32_4_4` 字节级 100% 校验通过，5090 原生 GEMM FPS 待上机实测） |
+---
 
-### RTX 2080 Ti（`sm_75`，`multigpu` 分支）
+## Windows 桌面应用
 
-| 配置 | 基础 → 输出分辨率 | 测试时长 | 耗时明细 | 吞吐率 |
-| --- | --- | --- | --- | ---: |
-| **4× RTX 2080 Ti（`--pipeline`）** | `288×480` → `576×960` (2×) | 5 s (120 帧) | `pipeline_4gpu` **6.52 s** / 总热态 **7.42 s** | **16.17 fps** |
-| **4× RTX 2080 Ti（`--no-pipeline`）** | `288×480` → `576×960` (2×) | 5 s (120 帧) | 总热态 25.56 s | 4.69 fps |
-| **单卡 RTX 2080 Ti（离线最大尺寸）** | `384×640` → `768×1280` (2×) | 1 s (24 帧) | Backbone 2.73 s / Refiner 323.74 s | 非实时 |
+LocAvatar 现已正式支持 **Windows 10/11 (x64)** 原生桌面应用（`apps/desktop`，基于 **Tauri 2 + Rust + React**，零 Python 依赖即可运行完整本地语音链路与 Vidu S3 CUDA 实时推理），顶栏集成 **实时数字人（支持 Vidu S3 / SenseNova-Realita H3 切换）**、**实时换衣（WearAct-480p）** 与 **实时换人（Loxi-Edit）** 三大工作区，内置中英文即时切换、输入视频/摄像头预览、输出尺寸与 NanoVSR 超分选择，以及「设置 → 模型管理」内的断点续传下载与校验功能。
 
-### 语音链路性能（RTX 5090）
+### 界面预览（中文）
 
-- **ASR（`SenseVoice-Small-INT8`，ONNX CPU 4 线程）**：4.8 秒音频单次完整识别仅 **71.4 ms**（约 **67× 实时**，支持中/英及标点 ITN）。
-- **TTS（`MOSS-TTS-Nano-100M`，ONNX CUDA EP）**：约 **4.5× 实时**（短句 2.24 s 耗时 0.50 s；长句 6.96 s 耗时 1.58 s；原生输出 48 kHz 立体声）。
+| 实时数字人（Vidu S3 / Realita H3） | 实时换衣（WearAct-480p） | 实时换人（Loxi-Edit） |
+| :---: | :---: | :---: |
+| <img src="docs/images/desktop-win-avatar-zh.png" alt="Windows 桌面应用 - 实时数字人（中文）" width="320" /> | <img src="docs/images/desktop-win-tryon-zh.png" alt="Windows 桌面应用 - 实时换衣（中文）" width="320" /> | <img src="docs/images/desktop-win-swap-zh.png" alt="Windows 桌面应用 - 实时换人（中文）" width="320" /> |
+
+<details>
+<summary><strong>展开查看英文界面截图（Live Avatar / Live Try-On / Live Swap）</strong></summary>
+
+| Live Avatar (Vidu S3 / Realita H3) | Live Try-On (WearAct-480p) | Live Swap (Loxi-Edit) |
+| :---: | :---: | :---: |
+| <img src="docs/images/desktop-win-avatar-en.png" alt="Windows Desktop App - Live Avatar (EN)" width="320" /> | <img src="docs/images/desktop-win-tryon-en.png" alt="Windows Desktop App - Live Try-On (EN)" width="320" /> | <img src="docs/images/desktop-win-swap-en.png" alt="Windows Desktop App - Live Swap (EN)" width="320" /> |
+
+</details>
+
+### 启动 Windows App 所需条件
+
+| 类别 | 要求与说明 |
+| --- | --- |
+| **操作系统** | Windows 10 / Windows 11（64 位 x64），已安装 Microsoft WebView2 Runtime（Win10/11 通常已预装，NSIS 安装器内置离线包）与 Visual C++ x64 运行库。 |
+| **显卡与驱动** | 本地原生视频推理推荐 **NVIDIA RTX 4090（24 GB，`sm_89`）** 及以上显卡与最新官方 NVIDIA 驱动；无本地 NVIDIA 显卡时，也可使用纯文字/本地 MOSS 语音模式，或在「设置 → 引擎与服务」中直连远端 Linux GPU 服务。 |
+| **磁盘空间** | 核心模型（Vidu S3 Avatar Mini INT4 + MOSS-TTS）约需 **42.5 GB** 可用空间；可选下载 SenseVoice ASR + Silero VAD 约 242 MB；若需在「设置 → 模型管理」中额外下载 **SenseNova-Realita H3** 核心模型，需再预留约 **36 GB**。 |
+| **源码启动依赖** | 从源码运行 `npm run tauri dev` 需要：**Node.js 18+**（推荐 20/22）、**Rust / Cargo 1.77+**、**VS 2022 C++ Build Tools**（勾选「使用 C++ 的桌面开发」）；如需同时在本机编译/运行原生 CUDA 引擎（`build-win\bin\vidu_generate.exe`），还需 **CUDA Toolkit 12.4+**、**LibTorch 2.5.1+cu124**、**cuDNN 9**、**CMake 3.25+**、**Ninja** 与 **FFmpeg**。 |
+| **设备与可选能力** | 「文字」模式无需麦克风或外部 LLM 即可开箱对话；切换「语音」模式需麦克风并安装 SenseVoice + Silero VAD；实时换衣 / 实时换人支持本地上传视频或调用摄像头预览，推理执行需连接对应 `WearAct` / `Loxi-Edit` GPU 引擎服务。 |
+
+<details>
+<summary><strong>快速上手 — Windows 桌面应用启动方式（PowerShell）</strong></summary>
+
+```powershell
+# 1. 参考 docs/windows-nvidia-engine.md 编译本地 CUDA 引擎至 build-win\bin\
+#    (包含 vidu_generate.exe、vidu_worker.dll、vidu-tokenizer.exe)
+
+# 2. 注入 CUDA / LibTorch 运行库路径；如已有完整模型目录可通过 LOCAVATAR_MODEL_ROOT 复用避免重下
+$env:PATH = "D:\path\to\libtorch\lib;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4\bin;$env:PATH"
+$env:LOCAVATAR_MODEL_ROOT = "D:\path\to\models\avatar-mini-int4"
+
+# 3. 安装前端依赖并启动 Windows 桌面端窗口
+cd apps\desktop
+npm install
+npm run tauri dev
+```
+
+如需构建可分发的 Windows NSIS 安装包，请参阅 [docs/windows-nvidia-installer.md](docs/windows-nvidia-installer.md) 与 [apps/desktop/README.md](apps/desktop/README.md)。
+
+</details>
+
+---
+
+## 三引擎性能表现
+
+### 1. RTX 5090 三引擎同规格对照（`480×640` → `960×1280`，2× NanoVSR）
+
+基于上述中英文 6 段完整对话回复实测均值（24 fps 即为实时线）：
+
+| 引擎 | 量化与解码栈 | `480×2` 实测吞吐 | `480` 1× 基础速度 | 首帧 TTFF | 峰值显存 | 运行模式 |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| **Vidu S3** | Avatar Mini INT4 · MXFP8 双常驻 + Sage + 2× NanoVSR | **29.7 fps**（CLI `34.2 fps`） | **33.1+ fps** | 2.30 s | 30.4 GiB（CLI `18.1 GiB`） | 流式实时（`--live-worker`） |
+| **SenseNova-Realita H3** | SVDQuant-r32 NVFP4（W4A4 TC）+ **Sol-H3 24L VAE** + 2× NanoVSR | **21.1 fps** | **29.0 fps**（稳态 **29.5**） | **1.25 s** | **24.3 GiB** | 17 帧因果流式 |
+| **原版 H3（Pi-H3 2-step）** | Ref2VA NVFP4 + Pi-H3 1.5 2-step DWD + Sol-H3 24L + 2× NanoVSR | 10.5 fps | 12.1 fps | 整段生成 | **22.2 GiB** | 整段非因果 |
+
+### 2. SenseNova-Realita H3 三档 Video VAE 单变量对比（RTX 5090，6 组官方用例 5 秒均值）
+
+同一 SVDQuant-r32 NVFP4 DiT、同一 4-bit Qwen3-VL-32B 条件缓存与同一驱动音频，仅切换 Video VAE：
+
+| 短边 | Video VAE 方案 | 5 秒生成耗时 | 端到端 / 稳态 FPS | VAE 耗时 | 峰值显存（均值） | 清晰度（Lap / Ten） |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **384** | FAST8（8L，CAS 0.42） | 4.41 s | 28.14 / **28.68 fps** | 0.71 s | 23.54 GiB | 637.7 / 581 |
+| **384** | **Sol-H3（24L 非因果，CAS 0.25）** | **4.60 s** | **26.95 / 27.56 fps** | **1.31 s** | 26.33 GiB | **747.5 / 689** |
+| **384** | Full 36L（FP8+Sage，CAS 0.28） | 5.23 s | 23.70 / 24.16 fps | 2.89 s | 24.67 GiB | 821.0 / 639 |
+| **480** | FAST8（8L，CAS 0.42） | 5.45 s | 22.78 / **23.47 fps** | 1.21 s | 24.59 GiB | 514.2 / 462 |
+| **480** | **Sol-H3（24L 非因果，CAS 0.25）** | **5.87 s** | **21.14 / 21.71 fps** | **2.28 s** | 27.07 GiB | **629.3 / 569** |
+| **480** | Full 36L（FP8+Sage，CAS 0.28） | 6.60 s | 18.78 / 19.22 fps | 4.47 s | 24.90 GiB | 650.7 / 527 |
+| **512** | FAST8（8L，CAS 0.42） | 6.20 s | 20.02 / 20.56 fps | 1.75 s | 25.37 GiB | 532.8 / 472 |
+| **512** | **Sol-H3（24L 非因果，CAS 0.25）** | **6.61 s** | **18.77 / 19.21 fps** | **2.63 s** | 28.09 GiB | **650.3 / 578** |
+| **512** | Full 36L（FP8+Sage，CAS 0.28） | 8.11 s | 15.29 / 15.57 fps | 6.31 s | 25.93 GiB | 687.8 / 541 |
+
+### 3. RTX 4090（`sm_89`，22.5 GiB）全量官方评测实测汇总（648 / 648 零 OOM）
+
+单卡 **NVIDIA GeForce RTX 4090**（`sm_89`，23,028 MiB）完整跑通 **18 组官方用例 × 12 档尺寸 = 648 条 5 秒视频**（零 OOM）+ 6 用例 `384/480/512` 三档 VAE 对比 + `locavatar-char-01` 实时双语对比：
+
+| 尺寸 | Vidu S3（216/216 均值） | Realita H3 FAST8（216/216 均值） | 原版 H3 + Pi-H3 2-step DWD（216/216 均值） |
+| --- | ---: | ---: | ---: |
+| **`288`** / **`288+2x`** | **26.68** / **24.29 fps**（`17.1 GiB`） | 稳态 **18.64** / ~16.5 fps（`19.1 GiB`） | **24.54** / **21.20 fps**（`14.8 GiB`） |
+| **`384`** / **`384+2x`** | **16.61** / **14.83 fps**（`17.9 GiB`） | **12.23** / **10.70 fps**（`19.8 GiB`） | **15.09** / **12.83 fps**（`17.0 GiB`） |
+| **`480`** / **`480+2x`** | 10.38 / 9.03 fps（`14.2–15.7 GiB`） | **11.29** / **9.36 fps**（`20.8 GiB`） | 9.40 / 8.02 fps（`19.0 GiB`） |
+| **`512`** / **`512+2x`** | 9.43 / 8.05 fps（`14.7–16.4 GiB`） | **10.09** / **8.32 fps**（`21.5 GiB`） | 8.09 / 6.92 fps（`18.9 GiB`） |
+| **`544`** / **`640`** / **`768`** | **8.18** / 5.69 / 3.82 fps（`15.2–17.0 GiB`） | 稳态 **8.86** / **6.26** / **4.35 fps**（`22.4 GiB`） | 7.01 / 4.46 / 3.04 fps（`17.2–18.7 GiB`） |
+
+- **RTX 4090 `locavatar-char-01` 实时对比实测**：
+  - `288×2`（`576×768`）：Vidu S3 纯流式 **24.57 fps**（含未压缩 RGB 落盘 `18.69 fps`，TTFF `2.6–4.9s`，`21.5 GiB`）；Realita H3（Sol-24L）1× 稳态 **21.5 fps** / 2× **12.82 fps**（TTFF **1.99s**，`20.0 GiB`）。
+  - `384×2`（`768×1024`）：Vidu S3 纯流式 **15.63 fps**（含落盘 `12.37 fps`，TTFF `4.2–6.5s`，`22.5 GiB`）；Realita H3（Sol-24L）1× 稳态 **16.8 fps** / 2× **8.86 fps**（TTFF **2.34s**，`21.9 GiB`）。
+- **RTX 4090 Sol-H3（24L）vs Full 36L VAE**（6 组官方用例均值）：Sol-24L 解码提速 **2.03×–2.50×**（`384`: `2.78s` vs `5.64s`、`480`: `4.35s` vs `9.06s`、`512`: `4.65s` vs `11.63s`），且 Tenengrad 清晰度更高（`638/606/599` vs `580/571/563`）。
+- **24 GB 显存 `--cache-backbone-bf16` 重要提示**：在 RTX 4090（22–24 GB）上，**实时 `--live-worker` 切勿传 `--cache-backbone-bf16`**（14 GiB BF16 Backbone + 9.5 GiB INT8 Refiner > 23.5 GiB 会触发 Unified Memory 频繁换页，导致帧率腰斩：`288×2` `24.57 → 13.61 fps`、`384×2` `15.63 → 8.88 fps`），离线批处理 `>=480` 也会 OOM；改用紧凑的 `--sage-attention all`（~15 GiB）即可提速近 2 倍且零 OOM。同时 24 GB 卡**禁止传 `--cache-refiner-bf16`**（~19 GiB）。详见 [docs/RTX4090_SYNC_AND_BENCHMARK.md](docs/RTX4090_SYNC_AND_BENCHMARK.md) 与 [docs/VIDU_S3.md](docs/VIDU_S3.md)。
+
+### 4. Vidu S3 分辨率扩展与多卡性能摘要
+
+| 显卡与引擎 | 基础 → 输出分辨率 | 热态吞吐 | 关键配置说明 |
+| --- | --- | ---: | --- |
+| **RTX 5090 · Vidu S3** | `384×640` → **`768×1280`** (2×) | **40.66 fps**（`1.69× 实时`） | MXFP8 + Sage + NanoVSR（`VIDU_FAST_CUDNN=1` 可达 `42.19 fps`） |
+| **RTX 5090 · Vidu S3** | `480×800` → **`960×1600`** (2×) | **26.99 fps**（`1.12× 实时`） | 基础 1× `33.09 fps`；`512×864` 2× 为 `22.90 fps` |
+| **RTX 4090 · Vidu S3** | `288×384` → **`576×768`** (2×) | **24.57 fps**（`1.02× 实时`） | INT4/INT8 紧凑常驻 `--live-worker` + Sage（18 用例批处理均值 `24.29 fps`） |
+| **RTX 4090 · Realita H3** | `288×384`（因果流式） | **21.5 fps**（`Sol-24L`）/ **18.6 fps**（`288×512`） | SM89 W4A8 INT8/FP8 TC + 三级锁页内存异步 DMA（溢存提速 **3.65×**） |
+| **4× RTX 2080 Ti · Vidu S3** | `288×480` → **`576×960`** (2×) | **16.17 fps** | `--pipeline` 4 卡并发流水线 |
+
+- **语音链路（RTX 5090）**：**ASR**（`SenseVoice-Small-INT8`，CPU 4 线程）4.8 秒音频仅 **71.4 ms**（~67× 实时）；**TTS**（`MOSS-TTS-Nano-100M`，CUDA）约 **4.5× 实时**，原生 48 kHz 立体声输出。
+- 完整基准测试方法与多卡复现文档：[docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [docs/RTX4090_SYNC_AND_BENCHMARK.md](docs/RTX4090_SYNC_AND_BENCHMARK.md)。
+
+---
+
+## 实时全链路工作流
+
+```mermaid
+flowchart LR
+    Browser["浏览器麦克风与 Web UI"] -->|WebRTC / WebSocket| Bridge["Python 媒体桥接服务"]
+    Bridge --> VAD["Silero VAD（0.4s 静音断句）"]
+    VAD --> ASR["SenseVoice-Small-INT8（ASR）"]
+    ASR --> LLM["内置回复 / OpenAI 兼容 LLM"]
+    LLM --> TTS["MOSS-TTS-Nano-100M（48kHz CUDA）"]
+    TTS -->|驱动语音| Engine{"双视频生成引擎"}
+    Engine -->|Vidu S3| S3["vidu_generate --live-worker（0.5s 窗口）"]
+    Engine -->|Realita H3| H3["h3_stream_daemon（17 帧因果流式）"]
+    S3 --> SR["NanoVSR 2× GPU 实时超分"]
+    H3 --> SR
+    SR -->|RGB24 + 48kHz PCM| Bridge
+    Bridge -->|平滑交叉淡入 & 毫秒打断| Browser
+```
+
+- **毫秒级抢话打断与无缝过渡**：用户在数字人说话途中开口时，于下一个流式窗口边界协作式取消当前渲染并平滑切回待机循环。
+- **免重启切换音色与双引擎**：切换 TTS 音色保持视频引擎常驻显存；同时部署双引擎时支持在 Web 界面直接切换 **Vidu S3** 与 **SenseNova-Realita H3**。
+
+---
+
+## 快速上手
+
+为保持首页简洁，详细环境准备、编译参数、模型清单、多卡与 RTX 4090 指南已整理至独立文档，也可直接展开下方折叠栏复制命令：
+
+- **Vidu S3 完整使用指南**：[docs/VIDU_S3.md](docs/VIDU_S3.md) · [docs/LINUX_NVIDIA.md](docs/LINUX_NVIDIA.md)
+- **SenseNova-Realita（H3）完整使用指南**：[docs/H3_REALITA.md](docs/H3_REALITA.md) · [docs/RTX4090_SYNC_AND_BENCHMARK.md](docs/RTX4090_SYNC_AND_BENCHMARK.md)
+- **WearAct-480p 实时视频换衣指南**：[engines/nvidia/wearact/README.md](engines/nvidia/wearact/README.md) · [HF `locraftapp/wearact-480p-fp8`](https://huggingface.co/locraftapp/wearact-480p-fp8)
+
+<details>
+<summary><strong>快速上手 — Vidu S3（模型下载、编译与 CLI）</strong></summary>
+
+```bash
+# 1. 下载 Vidu S3 + 共享 ASR/TTS/VAD 模型包
+huggingface-cli download locraftapp/vidu-s3-avatar-mini-int4 --local-dir models/avatar-mini-int4
+
+# 2. 编译（RTX 4090 请将 cuda_arch 改为 89）
+python3 -m venv .venv
+.venv/bin/python -m pip install 'torch==2.8.0' --index-url https://download.pytorch.org/whl/cu128
+torch_root=$(.venv/bin/python -c 'import torch; from pathlib import Path; print(Path(torch.__file__).parent)')
+cmake -S . -B build-sm120 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=120 -DLOCAVATAR_BUILD_VIDU_S3=ON -DLOCAVATAR_BUILD_H3=OFF \
+  -DLOCAVATAR_LIBTORCH_ROOT="$torch_root" -DLOCAVATAR_CUDNN_ROOT="$torch_root/../nvidia/cudnn"
+cmake --build build-sm120 --target vidu_generate vidu_validate -j "$(nproc)"
+
+# 3. 运行 5 秒 CLI 生成（RTX 5090 768x1280 达 40.66 fps）
+build-sm120/bin/vidu_generate \
+  --model-root models/avatar-mini-int4 --avatar-size 384 640 \
+  --image assets/demo/avatar_example_image.png --audio assets/demo/avatar_example_audio.wav \
+  --prompt-file assets/demo/avatar_example_prompt.json --duration 5 --exact-duration --seed 42 \
+  --weight-cache runs/weight-cache --cache-backbone-mxfp8 --cache-refiner-mxfp8 --sage-attention all \
+  --nanovsr models/avatar-mini-int4/upscale_models/nanovsr_644k_x4.safetensors --upscale 2 \
+  --output output.mp4
+```
+
+更多 RTX 4090、Blackwell NVFP4 与多卡配置详见 [docs/VIDU_S3.md](docs/VIDU_S3.md)。
+
+</details>
+
+<details>
+<summary><strong>快速上手 — SenseNova-Realita V1.0 H3（模型下载、编译与 CLI）</strong></summary>
+
+```bash
+# 1. 下载 H3 Realtime 模型包（含 SenseNova-Realita V1.0 与原版 H3 Pi2 DWD；跳过旧版 25.3 GiB INT8 Qwen3-VL）
+huggingface-cli download locraftapp/h3-realtime \
+  --local-dir models/h3-realtime \
+  --exclude "text_encoders/*int8_convrot*"
+
+# 2. 独立编译 H3 引擎（无需 LibTorch；RTX 4090 将 cuda_arch 改为 89）
+cmake -S . -B build-sm120-h3 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=120 -DLOCAVATAR_BUILD_VIDU_S3=OFF -DLOCAVATAR_BUILD_H3=ON -DLOCAVATAR_BUILD_TESTS=OFF
+cmake --build build-sm120-h3 --target h3_stream_daemon h3_generate h3_decode -j "$(nproc)"
+
+# 3. 运行流式 RefA2V（--vae fast8 追求最高帧率，--vae sol24 获得 24 层 36L 级画质）
+.venv/bin/python engines/nvidia/h3/scripts/h3_run.py \
+  --models models/h3-realtime --mode streaming --variant nvfp4-auto \
+  --vae sol24 --force-vae --schedule euler --sampler renoise --steps 4 --video-shift 5.0 \
+  --image assets/demo/avatar_example_image.png --driving-audio assets/demo/avatar_example_audio.wav \
+  --prompt "<Picture 1> Fixed tripod close-up portrait speaking naturally to the camera, no subtitles." \
+  --width 480 --height 640 --frames 124 --out runs/h3-stream
+```
+
+更多 RefA2VA、离线量化脚本及 RTX 4090 参数详见 [docs/H3_REALITA.md](docs/H3_REALITA.md)。
+
+</details>
+
+<details>
+<summary><strong>快速上手 — 实时语音 Web Demo（双引擎通用）</strong></summary>
+
+```bash
+# 安装 Python 桥接依赖并构建前端（Node.js 22+）
+.venv/bin/python -m pip install -r apps/web/server/vidu_live_requirements.txt
+(cd apps/web && npm ci && npm run build)
+
+# 启动 Vidu S3 实时 Demo：
+ENGINE="$PWD/build-sm120/bin/vidu_generate" MODELS="$PWD/models/avatar-mini-int4" VENV="$PWD/.venv" \
+  apps/web/run-demo.sh --host 0.0.0.0 --port 8894 --weight-cache runs/weight-cache
+
+# 启动 SenseNova-Realita H3 实时 Demo（同时提供双引擎二进制时支持网页内切换）：
+ENGINE="$PWD/build-sm120-h3/bin/h3_stream_daemon" \
+H3_MODELS="$PWD/models/h3-realtime" \
+MODELS="$PWD/models/avatar-mini-int4" VENV="$PWD/.venv" \
+  apps/web/run-h3-demo.sh --host 0.0.0.0 --port 8894
+```
+
+</details>
+
+<details>
+<summary><strong>快速上手 — WearAct-480p 实时视频换衣（编译、CLI 与 Web Demo）</strong></summary>
+
+```bash
+# 1. 下载预量化 FP8 + LightVAE 权重包（总计 5.8 GiB）
+huggingface-cli download locraftapp/wearact-480p-fp8 --local-dir models/wearact-480p-fp8
+
+# 2. 独立编译纯 C++20/CUDA 12.8 原生引擎（零 Python / 零 LibTorch；RTX 4090 将 arch 改为 89）
+cudnn_root=$(.venv/bin/python -c 'import nvidia.cudnn; print(list(nvidia.cudnn.__path__)[0])')
+cmake -S engines/nvidia/wearact/native -B build-wearact-sm120 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=120 -DLOCAVATAR_CUDNN_ROOT="$cudnn_root"
+cmake --build build-wearact-sm120 --target wearact_native -j "$(nproc)"
+
+# 3. 预编码换衣提示词（每个新提示词仅需运行一次，需 Wan2.2-TI2V-5B 的 UMT5-XXL 权重）
+.venv/bin/python engines/nvidia/wearact/encode_prompt.py \
+  --base-dir models/Wan2.2-TI2V-5B \
+  --prompt "Replace the person's top with the jacket in [image1], preserving face, pose, and background." \
+  --out runs/wearact_cond.safetensors
+
+# 4. 运行 35.5 FPS 流式换衣 CLI（RTX 5090 480x832，显存 10.69 GiB）
+LD_LIBRARY_PATH="$cudnn_root/lib:$LD_LIBRARY_PATH" \
+./build-wearact-sm120/bin/wearact_native \
+  --dit models/wearact-480p-fp8/wearact-480p-fp8-e4m3.safetensors \
+  --vae-enc models/wearact-480p-fp8/wan22_vae_encoder_bf16.safetensors \
+  --vae-dec models/wearact-480p-fp8/lightvae_wan22_64ch_decoder.safetensors \
+  --cond runs/wearact_cond.safetensors \
+  --input-video input.mp4 --ref-image garment.png --out-mp4 output.mp4
+
+# 5. 启动实时换衣交互 Web Demo（打开 http://127.0.0.1:8894/?mode=tryon）
+(cd apps/web && npm ci && npm run build)
+WEARACT_FP8_DIR="$PWD/models/wearact-480p-fp8" \
+WEARACT_BASE_DIR="$PWD/models/Wan2.2-TI2V-5B" \
+PORT=8894 apps/web/run-wearact-demo.sh
+```
+
+更多 FP8 导出脚本（`export_fp8.py`）与 PyTorch/Triton 对照验证说明见 [engines/nvidia/wearact/README.md](engines/nvidia/wearact/README.md)。
+
+</details>
 
 ---
 
@@ -105,236 +436,57 @@ xychart-beta
 
 | 平台 | 推理后端 | 当前状态 |
 | --- | --- | --- |
-| **Linux** | NVIDIA CUDA（`sm_75` / `sm_89` / `sm_120`） | **已支持**（纯 CLI、Web 语音 Demo 与多卡） |
-| **Windows** | NVIDIA CUDA / AMD | *Coming Soon* |
+| **Linux** | NVIDIA CUDA（`sm_75` / `sm_89` / `sm_120`） | **已支持**（Vidu S3 + SenseNova-Realita H3 + WearAct-480p + Loxi-Edit，CLI、Web Demo 与多卡） |
+| **Windows** | NVIDIA CUDA（`sm_89`）/ 远端 GPU 桥接 | **已支持**（Windows x64 Tauri 2 桌面应用：原生 CUDA Vidu S3 实时推理、零 Python 语音链路、Realita H3 模型管理与切换、实时换衣 / 实时换人工作区与摄像头预览；详见 [docs/windows-nvidia-engine.md](docs/windows-nvidia-engine.md) 与 [docs/windows-nvidia-installer.md](docs/windows-nvidia-installer.md)） |
 | **macOS** | Apple Silicon (MLX) | *Coming Soon* |
 
-### 待办事项
+---
 
-- [x] 多 GPU 支持（`--pipeline` 2 卡 / 4 卡并发流水线 + `2/3/4/8` 卡层切分；4× RTX 2080 Ti 已实测，2 卡及 3090/4090/5090 代码就绪待实测）
-- [x] Blackwell NVFP4（`E2M1` + `1×16` UE4M3 `SWIZZLE_32_4_4`）后端与预导出权重（合计 `12.63 GiB`）+ 持久化权重缓存（`--weight-cache`）
-- [x] **SenseNova-Realita-V1.0（H3）**原生 CUDA 引擎（`engines/nvidia/h3`）：支持 RefA2VA / RefA2V、NVFP4 ConvRot-256 + Pi-H3 1.5 DWD 离线折叠、17 帧因果 KV-Cache 流式推理（`h3_stream_daemon`）、FAST8 VAE 及 Web 实时 Demo 接入（`apps/web/run-h3-demo.sh`）。详见 [docs/H3_REALITA.md](docs/H3_REALITA.md)。
-- [ ] Windows 桌面应用
-- [ ] macOS 桌面应用
+## 文档索引
+
+- [docs/VIDU_S3.md](docs/VIDU_S3.md) — Vidu S3 模型下载、编译、CLI、多卡与 Web Demo 完整说明
+- [docs/H3_REALITA.md](docs/H3_REALITA.md) — SenseNova-Realita V1.0（H3）编译、Sol-24L/FAST8 VAE、CLI 与 Web Demo 完整说明
+- [docs/RTX4090_SYNC_AND_BENCHMARK.md](docs/RTX4090_SYNC_AND_BENCHMARK.md) — RTX 4090（`sm_89`，24 GB）同步部署、三级异步 DMA 与 18 用例评测套件
+- [docs/windows-nvidia-engine.md](docs/windows-nvidia-engine.md) · [docs/windows-nvidia-installer.md](docs/windows-nvidia-installer.md) — Windows x64 原生 CUDA 引擎构建、桌面端运行与 NSIS 安装包说明
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/LINUX_NVIDIA.md](docs/LINUX_NVIDIA.md)
 
 ---
 
-## 如何开始
+## 参考项目与上游模型
 
-### 1. 下载模型
+LocAvatar 基于并借鉴了以下优秀的开源模型、推理引擎与量化优化项目：
 
-从 Hugging Face（[`locraftapp/vidu-s3-avatar-mini-int4`](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)）下载统一模型包，内含 Vidu S3 Avatar Mini 主模型、Blackwell 预导出 NVFP4 权重（`diffusion_models/*_nvfp4.safetensors`，合计 `12.63 GiB`）以及 `tts/`、`asr/`、`vad/` 目录：
-
-```bash
-hf download locraftapp/vidu-s3-avatar-mini-int4 --local-dir models/avatar-mini-int4
-
-# 可选：非 Blackwell 显卡（RTX 4090 / 3090 / 2080 Ti）可跳过 12.63 GiB 的 NVFP4 权重以节省下载空间
-hf download locraftapp/vidu-s3-avatar-mini-int4 --local-dir models/avatar-mini-int4 \
-  --exclude "diffusion_models/*_nvfp4.*"
-```
-
----
-
-### 2. 纯 CLI 运行时：编译与运行
-
-#### 环境依赖（Ubuntu / Linux）
-- CUDA Toolkit（RTX 4090 需 `12.1+`，RTX 5090 需 `12.8+`）
-- CMake `3.25+`、支持 C++20 的编译器、Rust & Cargo、`build-essential`、`libssl-dev`、`ffmpeg` / `ffprobe`
-- Python `3.10+` 与对应 CUDA 版本的 PyTorch `2.8.0`（用于提供 LibTorch 与 cuDNN 库）
-
-#### 编译构建
-
-```bash
-cuda_arch=120 # RTX 4090 请改为 89
-cuda_root=/usr/local/cuda-12.8
-build="$PWD/build-sm$cuda_arch"
-models="$PWD/models/avatar-mini-int4"
-
-python3 -m venv .venv
-.venv/bin/python -m pip install 'torch==2.8.0' --index-url https://download.pytorch.org/whl/cu128
-
-torch_root=$(.venv/bin/python -c 'import torch; from pathlib import Path; print(Path(torch.__file__).parent)')
-cudnn_root="$torch_root/../nvidia/cudnn"
-
-cmake -S . -B "$build" -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CUDA_COMPILER="$cuda_root/bin/nvcc" -DCUDAToolkit_ROOT="$cuda_root" \
-  -DCMAKE_CUDA_ARCHITECTURES="$cuda_arch" \
-  -DLOCAVATAR_LIBTORCH_ROOT="$torch_root" -DLOCAVATAR_CUDNN_ROOT="$cudnn_root"
-cmake --build "$build" -j 4
-```
-
-#### 运行生成 5 秒测试视频
-
-```bash
-nv="$torch_root/../nvidia"
-export LD_LIBRARY_PATH="$nv/cudnn/lib:$nv/cuda_nvrtc/lib:$nv/nvjitlink/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export OMP_NUM_THREADS=12 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-
-# 检查模型完整性
-"$build/bin/vidu_validate" "$models" inspect
-
-# RTX 5090 生成 5 秒 768x1280（384x640 + 2x 超分）视频（MXFP8）
-"$build/bin/vidu_generate" \
-  --model-root "$models" --avatar-size 384 640 \
-  --image assets/demo/avatar_example_image.png \
-  --audio assets/demo/avatar_example_audio.wav \
-  --prompt-file assets/demo/avatar_example_prompt.json \
-  --duration 5 --exact-duration --seed 42 --cpu-threads 12 --benchmark \
-  --cache-backbone-mxfp8 --cache-refiner-mxfp8 --cache-text-bf16 --sage-attention all \
-  --nanovsr "$models/upscale_models/nanovsr_644k_x4.safetensors" --upscale 2 \
-  --output output.mp4
-
-# 可选：RTX 5090 Blackwell 原生 NVFP4 模式（CUDA 12.8+，自动直连加载预导出的 *_nvfp4.safetensors）
-"$build/bin/vidu_generate" \
-  --model-root "$models" --avatar-size 384 640 \
-  --image assets/demo/avatar_example_image.png \
-  --audio assets/demo/avatar_example_audio.wav \
-  --prompt-file assets/demo/avatar_example_prompt.json \
-  --duration 5 --exact-duration --seed 42 --cpu-threads 12 --benchmark \
-  --cache-backbone-nvfp4 --cache-refiner-nvfp4 --sage-attention all \
-  --nanovsr "$models/upscale_models/nanovsr_644k_x4.safetensors" --upscale 2 \
-  --output output-nvfp4.mp4
-```
-
-> - **RTX 4090（`sm_89`）**：将 `--cache-backbone-mxfp8 --cache-refiner-mxfp8` 替换为 `--cache-backbone-bf16`，基础尺寸使用 `--avatar-size 288 480`。
-> - **秒级热加载（`--weight-cache`）**：追加 `--weight-cache /path/to/fast-ssd`（或设置环境变量 `LOCAVATAR_WEIGHT_CACHE`），将折叠后的 AdaLN 与预打包权重缓存到本地 SSD，可把 Backbone + Refiner 加载耗时从 ~60 s 降至 ~4.7 s（输出像素 `PSNR = inf` 完全一致）。
-> - **手动导出 NVFP4 与自检**：运行 `"$build/bin/vidu_validate" "$models" export-nvfp4 "$out_dir"` 可从 `avatar-mini-int4` 自行导出 NVFP4 safetensors；运行 `"$build/bin/vidu_validate" --probe` 或 `--nvfp4-selftest` 可查看显卡支持情况与量化精度自检。
-
-#### 多卡与单卡 RTX 2080 Ti 运行示例（`multigpu` 分支）
-
-- **2 卡并发流水线（2 卡机器直接 `--pipeline`，或设置 `LOCAVATAR_PIPELINE_GPUS=2`）**：GPU `0` 常驻 Backbone，GPU `1` 常驻 Refiner + VAE + NanoVSR 重叠流水执行，适合双 RTX 3090 / 4090 / 5090，彻底消除每轮对话的 CPU↔GPU 权重切换。
-- **4× RTX 2080 Ti（`--pipeline` 4 卡并发流水线）**：当可见卡数 `>= 4` 且单卡显存 `< 20 GiB` 时自动启用（GPU `0,1` 跑 Backbone，GPU `2,3` 跑 Refiner + VAE/NanoVSR）；在 4× 3090/4090/5090（`>= 24 GB`）上需显式传入 `--pipeline`：
-  ```bash
-  "$build/bin/vidu_generate" --model-root "$models" --avatar-size 288 480 \
-    --image assets/demo/avatar_example_image.png --audio assets/demo/avatar_example_audio.wav \
-    --prompt-file assets/demo/avatar_example_prompt.json --duration 5 --exact-duration \
-    --fast-math --pipeline --seed 42 --benchmark \
-    --nanovsr "$models/upscale_models/nanovsr_644k_x4.safetensors" --upscale 2 --output output.mp4
-  ```
-- **2 / 3 / 4 / 8 卡（层切分串行模式）**：传入 `--no-pipeline` 并显式设置 `LOCAVATAR_BACKBONE_DEVICES` 与 `LOCAVATAR_REFINER_DEVICES`（例如 `0,1` 或 `0,1,2,3,4,5,6,7`；`>= 24 GB` 显卡默认只用 GPU `0`，必须通过环境变量指定）。8 卡机器开 `--pipeline` 仅使用 GPU `0..3`，可用 `CUDA_VISIBLE_DEVICES=4,5,6,7` 起第二个实例做并发。
-- **单卡 RTX 2080 Ti（11 GB 离线）**：通过统一内存（`CudaWeightSet`）自动换页 16.7 GB INT8 Refiner，最高可跑 **`384×640` + 2× NanoVSR（输出 `768×1280`）**：
-  ```bash
-  CUDA_VISIBLE_DEVICES=0 "$build/bin/vidu_generate" --model-root "$models" --avatar-size 384 640 \
-    --image assets/demo/avatar_example_image.png --audio assets/demo/avatar_example_audio.wav \
-    --prompt-file assets/demo/avatar_example_prompt.json --duration 1 --exact-duration \
-    --fast-math --no-pipeline --seed 42 \
-    --nanovsr "$models/upscale_models/nanovsr_644k_x4.safetensors" --upscale 2 --output output-1gpu.mp4
-  ```
-
-完整多卡说明与各卡数配置矩阵请参阅 [docs/LINUX_NVIDIA.md](docs/LINUX_NVIDIA.md#multi-gpu-configuration-multigpu-branch)。
+| 类别 | 项目 / 模型 | 在 LocAvatar 中的作用 |
+| --- | --- | --- |
+| **视频数字人底模** | [Vidu S3](https://github.com/shengshu-ai/Vidu-S3)（[HF](https://huggingface.co/GensPI/Vidu-S3)） | 两阶段 Avatar Mini Backbone + Refiner + LightVAE（`locraftapp/vidu-s3-avatar-mini-int4`） |
+| | [SenseNova-Realita V1.0](https://github.com/OpenSenseNova/SenseNova-Realita)（[HF](https://huggingface.co/sensenova/SenseNova-Realita-V1.0)） | 4 步因果流式 H3 实时数字人 DiT（`locraftapp/h3-realtime`） |
+| | [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) 与 [Pi-H3 1.5](https://huggingface.co/Lakonik/pi-H3) | H3 基础架构、36L 视频/音频 VAE 及 2 步 DWD 加速适配器 |
+| **视频换人** | [Loxi-Edit](https://github.com/Soul-AILab/Loxi-Edit) · [HF](https://huggingface.co/Soul-AILab/Loxi-Edit) · [LightVAE](https://huggingface.co/lightx2v/Autoencoders) | 双阶段 FP8 视频编辑与 24 通道 VAE（`locraftapp/loxi-edit-fp8`） |
+| **实时视频换衣** | [WearAct-480p](https://github.com/TaobaoTmall-AlgorithmProducts/WearAct)（[HF](https://huggingface.co/TaobaoTmall-AlgorithmProducts/WearAct-480p)） | 5B 因果 TokenCat 流式视频换衣 DiT（`locraftapp/wearact-480p-fp8`，纯 C++/CUDA FP8 + 64 通道 LightVAE） |
+| **高速视频 VAE** | [Sol-H3-VAE（24L）](https://huggingface.co/Efficient-Large-Model/Sol-H3-VAE) | 24 层非因果移位窗口 H3 视频解码器（`--vae sol24`） |
+| | [FastH3（8L）](https://huggingface.co/locraftapp/h3-realtime) 与 [Wan2.2 VAE](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B) | 8 层流式 H3 解码器（`--vae fast8`）与 Vidu S3 图像编码器 |
+| **多模态与语音链路** | [Qwen3-VL-32B](https://huggingface.co/Qwen) 与 [T5Gemma-9B](https://huggingface.co/google/t5gemma-9b-9b-prefixlm-it) | 多模态与文本条件编码器（4-bit NVFP4 / INT4） |
+| | [MOSS-TTS-Nano-100M](https://huggingface.co/OpenMOSS-Team/MOSS-TTS-Nano-100M) | 本地 48 kHz 流式语音合成与零样本声音克隆 |
+| | [SenseVoice-Small](https://github.com/FunAudioLLM/SenseVoice) · [Silero VAD](https://github.com/snakers4/silero-vad) · [wav2vec2](https://huggingface.co/facebook/wav2vec2-base-960h) | 本地双语语音识别、端点检测与音频特征提取 |
+| **实时超分** | [NanoVSR](https://github.com/filippawlicki/nanovsr) | 实时 2× / 4× GPU 视频超分辨率 |
+| **算子与量化参考** | [CUTLASS](https://github.com/NVIDIA/cutlass) · [FlashAttention](https://github.com/Dao-AILab/flash-attention) · [SageAttention](https://github.com/thu-ml/SageAttention) | Blackwell NVFP4/MXFP8/FP8/INT8 Tensor Core 与量化注意力 |
+| | [SVDQuant](https://github.com/mit-han-lab/nunchaku) · [MiniMini-H3-Ref2VA](https://huggingface.co/OrientLuna/MiniMini-H3-Ref2VA) | rank-32 低秩旁路 NVFP4/W4A8 量化与三级锁页内存异步 DMA 架构 |
 
 ---
 
-### 3. Web Demo：环境准备与运行
+## 许可协议
 
-#### 安装前后端依赖
+- **Vidu S3**：遵循 [Vidu S3 Community Model License Agreement](LICENSE)（*“This product is based on Vidu S3.”*）。
+- **SenseNova-Realita V1.0、MiniMax-H3、Pi-H3、Sol-H3-VAE 与 FastH3**：SenseNova-Realita 与 Sol-H3-VAE 上游代码遵循 Apache-2.0，相关模型权重均遵循 [MiniMax H3 Community License Agreement](licenses/MINIMAX-H3-LICENSE)。
+- **WearAct-480p、Wan2.2-TI2V-5B 与 LightVAE（64 通道）**：均遵循 Apache-2.0（详见 [engines/nvidia/wearact/THIRD_PARTY_NOTICES.md](engines/nvidia/wearact/THIRD_PARTY_NOTICES.md)）。
+- **其余组件**：Qwen3-VL-32B（Apache-2.0）、NanoVSR（MIT）、Silero VAD（MIT）、CUTLASS（BSD-3-Clause）、FlashAttention（BSD-3-Clause）、SageAttention（Apache-2.0）。
 
-```bash
-# 安装 Python 语音桥接依赖（务必安装 onnxruntime-gpu，避免与 CPU 版冲突）
-.venv/bin/python -m pip install -r apps/web/server/vidu_live_requirements.txt
-
-# 构建 React 前端（Node.js 22+）
-(cd apps/web && npm ci && npm run build)
-```
-
-#### 启动服务
-
-使用 [apps/web/run-demo.sh](apps/web/run-demo.sh) 启动（脚本会自动将 venv 下所有 `nvidia/*/lib` 加入 `LD_LIBRARY_PATH`，确保 `onnxruntime-gpu` 能加载 `libcufft.so.11` 走 CUDA 推理）：
-
-```bash
-ENGINE="$build/bin/vidu_generate" MODELS="$models" VENV="$PWD/.venv" \
-  apps/web/run-demo.sh --host 0.0.0.0 --port 8894
-# 可选：追加 --weight-cache /path/to/fast-ssd 启用本地权重缓存，或 --size 288x2|384x2|480x2 指定初始分辨率
-```
-
-- **自动显卡档位适配**：`vidu_live.py` 启动时自动调用 `vidu_validate --probe`，在 `>= 28 GiB` Blackwell 上选用 MXFP8 + `480x2`，在 `>= 20 GiB` Ada/Ampere（如 RTX 4090/3090）上选用 BF16 Backbone 缓存 + `288x2`，在 Turing/小显存卡上选用 `--fast-math` + `288x2`。
-
-- **本机访问**：打开 `http://localhost:8894`
-- **远程 HTTPS 反向代理**：追加 `--allowed-origin https://your-proxy.example.com:port`，前端会自动从 WebRTC 切换为 WebSocket 传输，解决代理下 UDP 不可用与麦克风权限问题。
-
-#### 声音克隆（Web 界面 & 命令行）
-
-在 Web 页面「对话音色」下拉框旁点击 **克隆声音**，可上传或录制 1–15 秒清晰单人语音（超过 15 秒自动裁剪前 15 秒），输入任意文本试听效果并命名保存，随即会出现在音色列表中并自动切换（无需重启视频推理进程）。
-
-也可以通过命令行脚本 `apps/web/server/vidu_live_tts.py` 克隆并加载音色：
-
-```bash
-# 1. 克隆参考音频（超出 15 秒自动裁剪），保存音色 JSON 并合成试听 WAV
-.venv/bin/python apps/web/server/vidu_live_tts.py \
-  --moss "$models/tts/moss-tts-nano-onnx" \
-  --clone reference.wav --name "我的声音" \
-  --save-voice runs/web/voices/my-voice.json \
-  --text "你好，这是我刚刚克隆的声音。" \
-  --output cloned_test.wav
-
-# 2. 命令行加载已保存的克隆音色 JSON 进行语音合成
-.venv/bin/python apps/web/server/vidu_live_tts.py \
-  --moss "$models/tts/moss-tts-nano-onnx" \
-  --voice-file runs/web/voices/my-voice.json \
-  --text "再次使用已保存的克隆音色。" \
-  --output cloned_again.wav
-```
-
-保存到 `$WORK/voices/`（默认 `runs/web/voices/`）下的 `*.json` 音色文件会在启动 Web Demo 时自动加载到音色选择列表中。
+完整声明与逐组件条款请参阅 [NOTICE](NOTICE) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ---
 
-## 优化细节
+## 交流群
 
-1. **MXFP8 投影缓存与 SageAttention（Blackwell / RTX 5090）**：为 Backbone 和 Refiner 启用 MXFP8 权重量化缓存（`--cache-backbone-mxfp8`、`--cache-refiner-mxfp8`），配合 `--sage-attention all` 与融合 CUDA Kernel，使 `384×640` + `2× NanoVSR` 从 `17.17 fps` 提升至 `40.66 fps`（**2.37×**）。
-2. **Channels-Last LightVAE 与融合 H3 卷积**：消除 LightVAE 解码器内部的张量布局转置开销，并融合因果 H3 卷积。
-3. **NanoVSR 整数倍 2× 权重折叠**：将 2× 下采样直接折叠进 ×4 NanoVSR 末尾的 Pixel-Shuffle 卷积权重中，并按条带分块（strip tiling）计算，大幅降低显存峰值。
-4. **BF16 缓存适配（Ada / RTX 4090）**：通过 `--cache-backbone-bf16` + `--sage-attention all` 在 24 GB 显存内实现 `288×480` → `576×960` 的 24 fps 实时交付（`24.72 fps`）。
-5. **Blackwell NVFP4（`E2M1` + `1×16` UE4M3 `SWIZZLE_32_4_4`）**：将 Backbone（`7.46 GiB`）与 Refiner（`5.17 GiB`）压缩至合计 `12.63 GiB`（相比 INT4+INT8 缩小 60%），预折叠 AdaLN 调制表并接入 Blackwell cuBLASLt 12.8+ 原生 `CUDA_R_4F_E2M1` GEMM（`--cache-backbone-nvfp4`、`--cache-refiner-nvfp4`），存在预导出 `diffusion_models/*_nvfp4.safetensors` 时自动直连加载。
-6. **持久化权重缓存与 NanoVSR 冷启动加速**：`--weight-cache` 将预处理的权重持久化到本地 SSD（Backbone + Refiner 加载从 ~60 s 压缩至 ~4.7 s，输出比特级一致）；NanoVSR 默认采用 cuDNN `HEUR_MODE_A` 首选方案与单帧 `N=1` 特征提取，将首次编译耗时从 `24.1 s` 降至 `5.5 s` 且热态无回退。
-
----
-
-## 实时流水线与已解决的关键问题
-
-```mermaid
-flowchart LR
-    Browser[浏览器麦克风与界面] -->|WebRTC / WebSocket| Bridge[Python 媒体桥接服务]
-    Bridge --> VAD[Silero VAD 0.4s 静音断句]
-    VAD --> ASR[SenseVoice-Small-INT8]
-    ASR --> LLM[内置回复 / 推测式 LLM]
-    LLM --> TTS[MOSS-TTS-Nano CUDA]
-    TTS -->|48kHz 立体声 WAV| Worker[vidu_generate --live-worker]
-    Worker -->|0.5s RGB+PCM 流式窗口| Bridge
-    Bridge -->|5 帧交叉淡入淡出| Browser
-```
-
-已解决的核心实时工程问题：
-
-- **毫秒级抢话打断与协作式取消**：用户在数字人说话途中开口时，桥接服务通过 stdin 发送 `{"cancel": id}`，在下一个 0.5 秒窗口边界安全中止当前渲染，同时保证临时驱动音频 `drive.wav` 不被提前清理、stdin/stdout 协议不失步。
-- **切换音色免重启引擎**：切换 TTS 音色时保持 `vidu_generate` 进程与待机动作循环常驻显存，仅重算开场白（约 17 秒恢复就绪），避免重复 CUDA/TRT 冷预热（110+ 秒）。
-- **常用回复后台异步预热**：上传新形象或切换分辨率后，生成完待机循环和开场白即刻进入 `ready`；常用快捷回复与垫片台词在无活跃会话的空闲时间于后台逐条补齐。
-- **ORT CUDA EP 动态库静默降级修复**：`run-demo.sh` 统一导出 venv 内所有 `nvidia/*/lib`，解决因缺少 `libcufft.so.11` 导致 MOSS TTS 静默回退到 CPU 慢速推理的问题。
-
----
-
-## 参考项目
-
-- **Vidu S3**：[shengshu-ai/Vidu-S3](https://github.com/shengshu-ai/Vidu-S3)
-- **MOSS-TTS-Nano-100M**：[OpenMOSS-Team/MOSS-TTS-Nano-100M](https://huggingface.co/OpenMOSS-Team/MOSS-TTS-Nano-100M)
-- **SenseVoice-Small**：[FunAudioLLM/SenseVoice](https://github.com/FunAudioLLM/SenseVoice)
-- **Silero VAD**：[snakers4/silero-vad](https://github.com/snakers4/silero-vad)（MIT）
-- **Wan2.2 VAE / LightVAE**：[Wan-AI/Wan2.2-TI2V-5B](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B)（Apache-2.0）
-- **T5Gemma**：[google/t5gemma-9b-9b-prefixlm-it](https://huggingface.co/google/t5gemma-9b-9b-prefixlm-it)
-- **wav2vec2-base-960h**：[facebook/wav2vec2-base-960h](https://huggingface.co/facebook/wav2vec2-base-960h)（Apache-2.0）
-
----
-
-## 开源协议
-
-This product is based on Vidu S3.
-
-LocAvatar 按 [Vidu S3 Community Model License Agreement](LICENSE) 发布，其中包含可接受使用政策。仓库内第三方代码和模型组件的适用条款及署名见[第三方声明](THIRD_PARTY_NOTICES.md)和 [NOTICE](NOTICE)。
-
----
-
-## 社区交流
-
-<p>
-  <img src="assets/demo/locavatar%E4%BA%A4%E6%B5%81%E7%BE%A4.png" width="200" alt="扫码加入 LocAvatar 交流群" />
+<p align="center">
+  <img src="assets/demo/locavatar%E4%BA%A4%E6%B5%81%E7%BE%A4.JPG" width="240" alt="扫码加入 LocAvatar 微信交流群" />
 </p>

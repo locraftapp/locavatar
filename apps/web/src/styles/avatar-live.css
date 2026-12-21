@@ -186,8 +186,85 @@ details.live-log > summary .headline { margin-left: auto; color: var(--lc-text-s
 .model-item .info b { display: block; font: var(--lc-font-body-strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .model-item .info span { display: block; font: var(--lc-font-caption); color: var(--lc-text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
+/* ---- Mode switch & repo pill ---- */
+.mode-switch { display: inline-flex; flex: 0 0 auto; width: auto; }
+.mode-switch button { padding: 4px 10px; font: var(--lc-font-caption); font-weight: 600; flex: 0 0 auto; }
+.repo-pill {
+  display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px;
+  border-radius: 999px; background: var(--lc-accent-soft); border: 1px solid var(--lc-accent-stroke);
+  color: var(--lc-accent); font: var(--lc-font-caption); font-weight: 600; text-decoration: none;
+  white-space: nowrap;
+}
+.repo-pill:hover { opacity: 0.85; }
+
+/* ---- Live Try-On (WearAct) ---- */
+.tryon-layout { max-width: 1220px; grid-template-columns: 370px minmax(360px, 1fr); }
+.tryon-preset-list { display: grid; gap: 6px; max-height: 220px; overflow-y: auto; padding-right: 2px; }
+.tryon-preset-chip {
+  display: grid; grid-template-columns: 38px 1fr; gap: 8px; align-items: center; text-align: left;
+  padding: 5px 8px; border-radius: var(--lc-radius-sm); border: 1px solid var(--lc-stroke);
+  background: var(--lc-surface-muted); cursor: pointer;
+  transition: border-color var(--lc-motion-quick), background var(--lc-motion-quick);
+}
+.tryon-preset-chip:hover { border-color: var(--lc-accent-stroke); }
+.tryon-preset-chip[data-active='true'] { border-color: var(--lc-accent); background: var(--lc-accent-soft); }
+.tryon-preset-chip img { width: 38px; height: 48px; object-fit: contain; border-radius: 6px; background: #fff; border: 1px solid var(--lc-stroke); }
+.tryon-preset-chip b { display: block; font: var(--lc-font-caption); font-weight: 600; color: var(--lc-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tryon-preset-chip span { display: block; font-size: 11px; color: var(--lc-text-secondary); }
+
+.tryon-garment-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; }
+.tryon-garment-tile {
+  aspect-ratio: 3 / 4; padding: 3px; border-radius: var(--lc-radius-sm);
+  border: 1.5px solid var(--lc-stroke); background: #fff; cursor: pointer; overflow: hidden;
+}
+.tryon-garment-tile[data-active='true'] { border-color: var(--lc-accent); box-shadow: 0 0 0 2px var(--lc-accent-soft); }
+.tryon-garment-tile img { width: 100%; height: 100%; object-fit: contain; display: block; }
+
+.tryon-prompt {
+  width: 100%; resize: vertical; border: 1px solid var(--lc-stroke-strong); border-radius: var(--lc-radius-sm);
+  padding: 6px 8px; background: var(--lc-surface); color: var(--lc-text); font: var(--lc-font-caption);
+}
+.tryon-engine-pill {
+  display: inline-block; padding: 4px 10px; border-radius: 999px; margin-bottom: 8px;
+  background: var(--lc-accent-soft); color: var(--lc-accent); font: var(--lc-font-caption); font-weight: 600;
+}
+.tryon-kpi-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.tryon-kpi-grid > div {
+  padding: 6px 8px; border-radius: var(--lc-radius-sm); background: var(--lc-surface-muted); border: 1px solid var(--lc-stroke);
+}
+.tryon-kpi-grid span { display: block; font-size: 11px; color: var(--lc-text-secondary); }
+.tryon-kpi-grid b { display: block; font: var(--lc-font-section); color: var(--lc-accent); }
+.tryon-links { display: grid; gap: 4px; margin-top: 8px; }
+.tryon-links a {
+  display: inline-flex; align-items: center; gap: 5px; font: var(--lc-font-caption);
+  color: var(--lc-text-secondary); text-decoration: none;
+}
+.tryon-links a:hover { color: var(--lc-accent); }
+
+.tryon-stage-toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+.tryon-stage-title { margin-left: auto; font: var(--lc-font-caption); color: var(--lc-text-secondary); font-weight: 600; }
+.tryon-stage-dual { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; width: 100%; }
+.tryon-video-card {
+  position: relative; border-radius: var(--lc-radius-lg); overflow: hidden;
+  background: #11131a; border: 1px solid var(--lc-stroke); aspect-ratio: 480 / 832;
+}
+.tryon-video-card.main { border-color: var(--lc-accent-stroke); box-shadow: 0 8px 28px rgb(79 70 229 / 0.14); }
+.tryon-video-card video { width: 100%; height: 100%; object-fit: cover; display: block; }
+.tryon-placeholder {
+  width: 100%; height: 100%; display: flex; align-items: center; justify-content: center;
+  padding: 20px; text-align: center; color: #9ca3af; font: var(--lc-font-body);
+}
+.tryon-garment-pip {
+  position: absolute; right: 10px; bottom: 10px; width: 76px; height: 98px;
+  border-radius: 10px; padding: 4px; background: rgb(255 255 255 / 0.94);
+  border: 1.5px solid rgb(255 255 255 / 0.9); box-shadow: 0 6px 18px rgb(0 0 0 / 0.35);
+}
+.tryon-garment-pip img { width: 100%; height: 100%; object-fit: contain; display: block; }
+
 @media (max-width: 940px) {
-  .live-layout { grid-template-columns: minmax(0, 1fr); padding: var(--lc-space-md); }
+  .live-layout, .tryon-layout { grid-template-columns: minmax(0, 1fr); padding: var(--lc-space-md); }
   .live-preview { position: static; order: -1; }
   .live-stage { max-width: 320px; }
+  .tryon-stage-dual { grid-template-columns: 1fr; }
+  .repo-pill { display: none; }
 }

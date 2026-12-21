@@ -9,15 +9,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
 #include <cuda_runtime.h>
-#include <fcntl.h>
 #include <fstream>
 #include <iostream>
 #include <nlohmann/json.hpp>
-#include <openssl/sha.h>
 #include <stdexcept>
-#include <sys/stat.h>
-#include <unistd.h>
+#include <thread>
+
+#include "platform/sha256.h"
 
 namespace vidu {
 using h3::Backend;
@@ -278,16 +278,16 @@ const char* safetensors_dtype_str(DataType dtype) {
 }
 
 std::string source_fingerprint_hex(const std::filesystem::path& path) {
-    struct stat st{};
-    if (stat(path.c_str(), &st) != 0) return {};
-    SHA256_CTX ctx;
-    SHA256_Init(&ctx);
-    const uint64_t fsize = static_cast<uint64_t>(st.st_size);
-    const int64_t mtime_s = static_cast<int64_t>(st.st_mtim.tv_sec);
-    const int64_t mtime_ns = static_cast<int64_t>(st.st_mtim.tv_nsec);
-    SHA256_Update(&ctx, &fsize, sizeof(fsize));
-    SHA256_Update(&ctx, &mtime_s, sizeof(mtime_s));
-    SHA256_Update(&ctx, &mtime_ns, sizeof(mtime_ns));
+    std::error_code ec;
+    const uint64_t fsize = static_cast<uint64_t>(std::filesystem::file_size(path, ec));
+    if (ec) return {};
+    const auto mtime = std::filesystem::last_write_time(path, ec);
+    if (ec) return {};
+    const int64_t mtime_ns = static_cast<int64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(mtime.time_since_epoch()).count());
+    std::string data;
+    data.append(reinterpret_cast<const char*>(&fsize), sizeof(fsize));
+    data.append(reinterpret_cast<const char*>(&mtime_ns), sizeof(mtime_ns));
     std::ifstream in(path, std::ios::binary);
     if (in) {
         unsigned char len_bytes[8]{};
@@ -295,16 +295,15 @@ std::string source_fingerprint_hex(const std::filesystem::path& path) {
         if (in) {
             uint64_t hlen = 0;
             for (int i = 0; i < 8; ++i) hlen |= uint64_t(len_bytes[i]) << (8 * i);
-            SHA256_Update(&ctx, len_bytes, 8);
+            data.append(reinterpret_cast<const char*>(len_bytes), 8);
             const size_t read_len = static_cast<size_t>(std::min<uint64_t>(hlen, 1024 * 1024));
             std::vector<char> buf(read_len);
             if (read_len > 0 && in.read(buf.data(), read_len)) {
-                SHA256_Update(&ctx, buf.data(), read_len);
+                data.append(buf.data(), read_len);
             }
         }
     }
-    std::array<unsigned char, SHA256_DIGEST_LENGTH> digest{};
-    SHA256_Final(digest.data(), &ctx);
+    const Sha256Digest digest = sha256(data);
     static constexpr char hex[] = "0123456789abcdef";
     std::string out;
     out.reserve(16);
@@ -331,19 +330,14 @@ void save_weight_cache(const std::filesystem::path& path,
                        const std::vector<std::pair<std::string, Tensor>>& tensors) {
     if (path.empty() || tensors.empty()) return;
     std::filesystem::path tmp = path;
-    tmp += ".tmp." + std::to_string(static_cast<long>(getpid()));
+    tmp += ".tmp." + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()) ^
+                                    static_cast<size_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
     int prev_device = 0;
     const bool has_cuda = (cudaGetDevice(&prev_device) == cudaSuccess);
-    int fd = -1;
+    std::ofstream out;
     auto write_all = [&](const void* buf, size_t len) {
-        const auto* ptr = static_cast<const char*>(buf);
-        size_t written = 0;
-        while (written < len) {
-            const size_t chunk = std::min<size_t>(len - written, size_t{64} << 20);
-            const ssize_t n = ::write(fd, ptr + written, chunk);
-            if (n <= 0) throw std::runtime_error("Write failed for weight cache: " + tmp.string());
-            written += static_cast<size_t>(n);
-        }
+        out.write(static_cast<const char*>(buf), static_cast<std::streamsize>(len));
+        if (!out) throw std::runtime_error("Write failed for weight cache: " + tmp.string());
     };
     try {
         std::filesystem::create_directories(path.parent_path());
@@ -361,8 +355,8 @@ void save_weight_cache(const std::filesystem::path& path,
         }
         const std::string header_str = header.dump();
         const uint64_t header_len = header_str.size();
-        fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-        if (fd < 0) throw std::runtime_error("Cannot open cache file for writing: " + tmp.string());
+        out.open(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) throw std::runtime_error("Cannot open cache file for writing: " + tmp.string());
         unsigned char len_bytes[8]{};
         for (int i = 0; i < 8; ++i) len_bytes[i] = static_cast<unsigned char>((header_len >> (8 * i)) & 0xff);
         write_all(len_bytes, 8);
@@ -376,14 +370,11 @@ void save_weight_cache(const std::filesystem::path& path,
             Tensor host = tensor.to_cpu();
             write_all(host.data(), host.size_bytes());
         }
-        if (::close(fd) != 0) {
-            fd = -1;
-            throw std::runtime_error("Close failed for weight cache: " + tmp.string());
-        }
-        fd = -1;
+        out.close();
+        if (!out) throw std::runtime_error("Close failed for weight cache: " + tmp.string());
         std::filesystem::rename(tmp, path);
     } catch (const std::exception& error) {
-        if (fd >= 0) ::close(fd);
+        if (out.is_open()) out.close();
         std::cerr << "[locavatar] weight cache save skipped (" << path.filename().string() << "): "
                   << error.what() << '\n';
         std::error_code ec;

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "LocAvatar NVIDIA Beta",
+  "version": "0.1.3",
+  "identifier": "app.locraft.locavatar.nvidia",
+  "build": { "beforeBuildCommand": "npm run build:nvidia" },
+  "app": { "windows": [{ "label": "main", "title": "LocAvatar NVIDIA Beta", "width": 1240, "height": 860, "minWidth": 960, "minHeight": 720, "decorations": false, "center": true }] },
+  "bundle": {
+    "targets": ["nsis"],
+    "resources": {
+      "resources/model-manifest.json": "resources/model-manifest.json",
+      "resources/h3-model-manifest.json": "resources/h3-model-manifest.json",
+      "resources/portrait.png": "resources/portrait.png",
+      "resources/win-nvidia/vidu_generate.exe": "resources/win-nvidia/vidu_generate.exe",
+      "resources/win-nvidia/vidu_worker.dll": "resources/win-nvidia/vidu_worker.dll",
+      "resources/win-nvidia/vidu-tokenizer.exe": "resources/win-nvidia/vidu-tokenizer.exe",
+      "resources/win-nvidia/NOTICE": "resources/win-nvidia/NOTICE",
+      "resources/win-nvidia/LICENSE": "resources/win-nvidia/LICENSE",
+      "resources/win-nvidia/THIRD_PARTY_NOTICES.md": "resources/win-nvidia/THIRD_PARTY_NOTICES.md",
+      "resources/win-nvidia/Verify-LocAvatar-Models.ps1": "resources/win-nvidia/Verify-LocAvatar-Models.ps1"
+    },
+    "windows": {
+      "webviewInstallMode": {"type": "offlineInstaller", "silent": true},
+      "nsis": { "installMode": "currentUser" }
+    }
+  }
+}

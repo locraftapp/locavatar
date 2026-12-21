@@ -1,160 +1,170 @@
-# SenseNova-Realita-V1.0 (H3) Native Engine
+# SenseNova-Realita V1.0 (H3) Native CUDA Engine Guide
 
-LocAvatar supports **SenseNova-Realita-V1.0** (MiniMax H3 architecture) alongside **Vidu S3** via the native C++20/CUDA engine under [`engines/nvidia/h3`](../engines/nvidia/h3).
+LocAvatar natively integrates **SenseNova-Realita V1.0** (MiniMax-H3 architecture) alongside **Vidu S3** via a standalone C++20/CUDA engine under [`engines/nvidia/h3`](../engines/nvidia/h3).
 
-## Key Capabilities
+---
+
+## 1. Key Capabilities & Optimizations
 
 - **Unified Multimodal Avatar Modes**:
-  - **RefA2VA** (`--image` + `--reference-audio`): Portrait + reference voice audio → lip-synced talking avatar with cloned voice & natural audio generation.
-  - **RefA2V** (`--image` + `--driving-audio`): Portrait + driving speech audio → audio-driven talking avatar (used for real-time interactive voice avatars).
-  - **I2VA / FL2VA / T2VA**: Image-to-video-audio and first/last-frame conditioning.
-- **Native NVFP4 ConvRot-256 + Offline LoRA Folding**:
-  - Compresses the 19.53 GiB INT8 DiT down to **12.27 GiB** (`nvfp4-dwd`, with Pi-H3 1.5 2-step DWD LoRA + DWD pixel head embedded) or **11.67 GiB** (`nvfp4-base`).
-  - Runs on **RTX 4090 (`sm_89`)** via vectorized 128-bit NVFP4→FP8 E4M3 unpack + zero-host-sync ConvRot-256 FP8 activation quantization + cuBLASLt **660 TFLOPS FP8 Tensor Core GEMM** (`sm89_nvfp4_unpack_fp8_tc`), exceeding **24 fps real-time** at `288×480` (**27.0–27.2 fps steady**, every 17-frame chunk >24 fps, **0.92 s warm TTFF**).
-  - Automatically upgrades to **RTX 5090 (`sm_120`, CUDA 12.8+)** hardware `CUDA_R_4F_E2M1` Tensor Cores (`sm120_hw_nvfp4_tc`) when compiled with `-DCMAKE_CUDA_ARCHITECTURES=120`.
-- **17-Frame Causal FP8 KV-Cache Streaming (`h3_stream_daemon`)**:
-  - Persistent VRAM DiT weight cache + DWD pixel head cache + session portrait/Qwen3-VL condition cache.
-  - Emits 17-frame (0.71 s) RGB24 chunks directly over stdout (`stream_chunks: true`) for low-latency live playback.
-- **LocAvatar Live WebRTC/WebSocket Bridge Integration**:
-  - `engines/nvidia/h3/scripts/h3_live_worker.py` speaks LocAvatar's `--live-worker` protocol (`ready` / `frames` RGB24 + 48 kHz stereo PCM / `done` / `cancelled`), enabling `apps/web/server/vidu_live.py --engine-type h3` and `apps/web/run-h3-demo.sh`.
+  - **RefA2V** (`--image` + `--driving-audio`): Portrait + driving speech audio → real-time audio-driven talking avatar (Web Voice Demo & dialogue showcase).
+  - **RefA2VA** (`--image` + `--reference-audio`): Portrait + reference voice → lip-synced talking avatar with simultaneous voice-cloned speech generation.
+  - **I2VA / FL2VA / T2VA**: Image-to-video-audio and first/last-frame conditioning with multi-segment `motion_segments` control.
+- **Blackwell SM120 & Ada SM89 Quantized DiT**:
+  - **RTX 5090 (`sm_120`, CUDA 12.8+)**: `SVDQuant-r32 SmoothQuant NVFP4` (`11.5 GiB`) executing on native hardware `CUDA_R_4F_E2M1` **W4A4 FP4 Tensor Cores** + rank-32 BF16 low-rank bypass (`sm120_svdquant_r32_h16_nvfp4_tc`).
+  - **RTX 4090 (`sm_89`, CUDA 12.1–12.8)**: `ConvRot-256 NVFP4` (`11.67 GiB`, `nvfp4-base`) via vectorized 128-bit GPU unpack → **INT8 Tensor Core W4A8**, plus seamless native fallback for `SVDQuant-r32` checkpoints (`sm89_svdquant_r32_h16_int8_tc`).
+  - **3-Tier Weight Residency & `linear_2slot` Async DMA**: GPU hot cache + Tier-2 pinned host RAM (`H3_DIT_PINNED_CACHE_MIB=12288`, zero host RAM wasted when DiT fits in VRAM) + `mmap` cold tier, delivering a **3.65×** speedup (`3.14 → 11.64 fps`) under 24 GB VRAM overflow.
+- **4-bit NVFP4 Qwen3-VL-32B Multimodal Encoder**:
+  - `qwen3vl_32b_minimax_h3_nvfp4_convrot.safetensors` (**15.3 GiB**, down from 25.3 GiB INT8) runs on both SM89 and SM120 via INT8 Tensor Cores (~44% faster condition encoding), with persistent disk session caching (`condition_cache_dir`).
+- **Three Native FP8+Sage Video VAE Decoders** (`--vae fast8|sol24|full`):
+  - **`fast8` (8L FastH3)**: Fastest streaming decoder (`0.71–1.21 s` per 5 s clip, GPU FidelityFX CAS `0.42`, **28.7 fps** steady at `384`, **23.5 fps** steady at `480`).
+  - **`sol24` (24L Sol-H3-VAE, non-causal)**: Full-frame shifted `5×16×16` windowed attention + 8-warp zero-barrier global attention + FP8 E4M3 weights (`1.62 GiB` VRAM), matching official PyTorch `NonCausalViTDecoder` at **64.19 dB PSNR**. **2.0–2.4× faster** than 36L Full VAE and **+22% sharper** than FAST8 (**27.6 fps** steady at `384`, **29.5 fps** steady at `480×640`, **21.7 fps** steady at `480×864`).
+  - **`full` (36L MiniMax-H3 VAE)**: Full 36-layer FP8+Sage tiled decoder (`tile=16`, CAS `0.28`) for reference quality.
+- **Low-Priority Async Dual-Stream VAE & 17-Frame Causal KV-Cache Streaming (`h3_stream_daemon`)**:
+  - Overlaps background VAE decoding on a low-priority CUDA stream with DiT denoising, emitting seamless 17-frame (0.71 s) RGB24 chunks with halo-free FidelityFX CAS and smooth tail blending.
 
-## Model Bundle Layout (`SenseNova-Realita-V1.0-Comfyui`)
+---
 
-By default, all H3 scripts read from `/mnt/WujieAITeam/private/zgp/locraft/locavatar/SenseNova-Realita-V1.0-Comfyui` (override with `--models` or `LOCAVATAR_H3_MODELS`):
+## 2. Prerequisites & Model Download
+
+### Prerequisites (Ubuntu / Linux)
+- **GPU**: NVIDIA RTX 5090 (`sm_120`, 32 GB) or RTX 4090 (`sm_89`, 24 GB)
+- **CUDA Toolkit**: `12.8+` for RTX 5090; `12.1–12.8` for RTX 4090
+- **Build tools**: CMake `3.25+`, Ninja, C++20 compiler, `libssl-dev`, `ffmpeg` / `ffprobe`
+- **Python**: `3.10+` with `numpy`, `pillow`, `tokenizers` (plus `torch` for GPU NanoVSR 2× upscaling, and `apps/web/server/vidu_live_requirements.txt` for the Web Demo)
+
+### Download Model Bundle (`locraftapp/h3-realtime`)
+
+```bash
+# Recommended fast download (skips legacy 25.3 GiB INT8 Qwen3-VL, uses 15.3 GiB 4-bit NVFP4 Qwen3-VL)
+huggingface-cli download locraftapp/h3-realtime \
+  --local-dir models/h3-realtime \
+  --exclude "text_encoders/*int8_convrot*"
+
+# Full bundle (includes legacy INT8 Qwen3-VL)
+huggingface-cli download locraftapp/h3-realtime \
+  --local-dir models/h3-realtime
+```
+
+Expected layout (override default root with `--models` or `LOCAVATAR_H3_MODELS`):
 
 ```text
-SenseNova-Realita-V1.0-Comfyui/
+models/h3-realtime/
 ├── diffusion_models/
-│   ├── minimax_h3_sensenova_realita_v1_pi15_dwd_nvfp4_convrot.safetensors  # default (nvfp4-dwd, 12.27 GiB)
-│   ├── minimax_h3_sensenova_realita_v1_pruned_nvfp4_convrot.safetensors    # base NVFP4 (nvfp4-base, 11.67 GiB)
-│   └── minimax_h3_sensenova_realita_v1_pruned_int8_convrot.safetensors     # INT8 ConvRot (int8, 19.53 GiB)
+│   ├── minimax_h3_sensenova_realita_v1_pruned_svdquant_nvfp4.safetensors  # 11.95 GiB (RTX 5090 default; SM89 fallback supported)
+│   ├── minimax_h3_sensenova_realita_v1_pruned_nvfp4_convrot.safetensors   # 11.67 GiB (RTX 4090 default, nvfp4-base)
+│   └── minimax_h3_ref2va_pi15_2step_dwd_nvfp4_convrot.safetensors         # 12.27 GiB (Original MiniMax-H3 + Pi-H3 1.5 2-step DWD)
 ├── text_encoders/
-│   └── qwen3vl_32b_minimax_h3_int8_convrot.safetensors                     # Qwen3-VL-32B INT8 (25.28 GiB)
+│   └── qwen3vl_32b_minimax_h3_nvfp4_convrot.safetensors                   # 15.33 GiB (4-bit NVFP4, 4090 & 5090)
 ├── tokenizer/
 │   └── tokenizer.json
 ├── vae/
-│   ├── minimax_h3_video_vae_fp16.safetensors                               # condition encoder & full video VAE
-│   ├── minimax_h3_audio_vae_fp32.safetensors                               # 32 kHz stereo audio VAE
-│   └── fast-8L/
-│       ├── config.json
-│       └── decoder.safetensors                                             # FAST8 video decoder (1.02 GiB)
-├── loras/
-│   ├── pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors                # Pi-H3 1.5 2-step DWD adapter
-│   ├── pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors                # Pi-H3 1.5 4-step DWD adapter
-│   ├── pi_h3_1_5_2step_adapter/
-│   │   ├── config.json
-│   │   └── diffusion_pytorch_model.safetensors                             # Pi-H3 1.5 2-step non-DWD LoRA
-│   └── pika_h3_flex_turbo_2step_draft_ref2va.safetensors                   # Pika 2-step Ref2VA LoRA
+│   ├── fast-8L/decoder.safetensors (+ config.json)                        # 1.02 GiB (FAST8 streaming VAE, --vae fast8)
+│   ├── fast_h3_vae_noncausal_24l_bf16.safetensors                         # 3.02 GiB (Sol-H3 24L VAE, --vae sol24)
+│   ├── minimax_h3_video_vae_fp16.safetensors                              # 4.85 GiB (Condition encoder & Full 36L VAE, --vae full)
+│   └── minimax_h3_audio_vae_fp32.safetensors                              # 0.56 GiB (32 kHz stereo audio VAE)
 └── upscale_models/
-    ├── minimax_h3_latent_upscaler_3d_v1_fp16.safetensors                   # H3 3D latent upscaler
-    └── nanovsr_644k_x4.safetensors                                         # NanoVSR 2x/4x pixel SR
+    └── nanovsr_644k_x4.safetensors                                        # 2.75 MiB (2x/4x GPU upscaler)
 ```
 
-Inspect the bundle at any time:
+Inspect resolved bundle paths at any time:
 
 ```bash
-python3 engines/nvidia/h3/scripts/h3_bundle.py --inspect
+.venv/bin/python engines/nvidia/h3/scripts/h3_bundle.py \
+  --models models/h3-realtime --variant nvfp4-auto --vae sol24 --inspect
 ```
 
-## Build
+---
 
-The root CMake project builds both **Vidu S3** and **H3** by default (`-DLOCAVATAR_BUILD_VIDU_S3=ON -DLOCAVATAR_BUILD_H3=ON`):
+## 3. Build (`h3_stream_daemon`, `h3_generate`, `h3_decode`)
+
+Building the H3 engine standalone does **not** require LibTorch:
 
 ```bash
-cmake -S . -B "$build" -DCMAKE_BUILD_TYPE=Release \
+cuda_arch=120 # use 89 for RTX 4090
+cuda_root=/usr/local/cuda-12.8
+build="$PWD/build-sm${cuda_arch}-h3"
+
+cmake -S . -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_COMPILER="$cuda_root/bin/nvcc" -DCUDAToolkit_ROOT="$cuda_root" \
-  -DCMAKE_CUDA_ARCHITECTURES=89 \
-  -DLOCAVATAR_LIBTORCH_ROOT="$torch_root" \
-  -DLOCAVATAR_BUILD_VIDU_S3=ON -DLOCAVATAR_BUILD_H3=ON -DLOCAVATAR_BUILD_TESTS=ON
-cmake --build "$build" -j "$(nproc)"
-ctest --test-dir "$build" --output-on-failure
+  -DCMAKE_CUDA_ARCHITECTURES="$cuda_arch" \
+  -DLOCAVATAR_BUILD_VIDU_S3=OFF -DLOCAVATAR_BUILD_H3=ON -DLOCAVATAR_BUILD_TESTS=OFF
+cmake --build "$build" --target h3_stream_daemon h3_generate h3_decode -j "$(nproc)"
 ```
 
-To build **only** the H3 engine (no LibTorch required):
+All binaries are written to `"$build/bin/"`.
+
+---
+
+## 4. CLI Usage (`h3_run.py`)
+
+### 1) Real-Time Streaming Audio-Driven Avatar (RefA2V, 4-Step Renoise)
 
 ```bash
-cmake -S . -B "$build" -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CUDA_COMPILER="$cuda_root/bin/nvcc" -DCUDAToolkit_ROOT="$cuda_root" \
-  -DCMAKE_CUDA_ARCHITECTURES=89 \
-  -DLOCAVATAR_BUILD_VIDU_S3=OFF -DLOCAVATAR_BUILD_H3=ON
-cmake --build "$build" -j "$(nproc)"
-```
-
-All binaries are placed in `"$build/bin/"`: `h3_stream_daemon`, `h3_generate`, `h3_decode`, `h3_media`, `h3_upscale` (alongside `vidu_generate` and `vidu_validate`).
-
-## CLI Usage (`h3_run.py`)
-
-### 1. Audio-Driven Streaming Avatar (RefA2V, 17-frame Causal NVFP4+DWD)
-
-```bash
-python3 engines/nvidia/h3/scripts/h3_run.py \
+# Default FAST8 VAE (highest FPS) or pass --vae sol24 for 24L Sol-H3-VAE (36L-class sharpness)
+.venv/bin/python engines/nvidia/h3/scripts/h3_run.py \
+  --models models/h3-realtime \
   --mode streaming \
-  --variant nvfp4-dwd \
+  --variant nvfp4-auto \
+  --vae sol24 --force-vae \
+  --schedule euler --sampler renoise --steps 4 --video-shift 5.0 \
   --image assets/demo/avatar_example_image.png \
   --driving-audio assets/demo/avatar_example_audio.wav \
-  --prompt "<Picture 1> A realistic portrait of a woman speaking naturally to the camera in a softly lit room." \
-  --width 288 --height 480 --frames 68 --steps 2 \
+  --prompt "<Picture 1> Fixed tripod close-up portrait speaking naturally to the camera, natural blinks, subtle head motion, no subtitles." \
+  --width 480 --height 640 --frames 124 \
   --out runs/h3-refa2v-stream
 ```
 
-### 2. Image + Reference Voice Avatar (RefA2VA)
+### 2) Reference Portrait + Reference Voice (RefA2VA — Joint Speech & Video)
 
 ```bash
-python3 engines/nvidia/h3/scripts/h3_run.py \
+.venv/bin/python engines/nvidia/h3/scripts/h3_run.py \
+  --models models/h3-realtime \
   --mode streaming \
-  --variant nvfp4-dwd \
+  --variant nvfp4-auto \
+  --vae sol24 --force-vae \
+  --schedule euler --sampler renoise --steps 4 --video-shift 5.0 \
   --image assets/demo/avatar_example_image.png \
   --reference-audio assets/demo/avatar_example_audio.wav \
   --prompt "<Picture 1> A young woman smiling and speaking warmly: <d>Hello! Welcome to LocAvatar running SenseNova-Realita locally.</d>" \
-  --width 512 --height 288 --frames 68 --steps 2 \
+  --width 480 --height 864 --frames 124 \
   --out runs/h3-refa2va-stream
 ```
 
-### 3. Zero-Drift 4-Step Renoise Causal Streaming (Base NVFP4 + FAST8 VAE)
+---
+
+## 5. Interactive Web Voice Demo (with Shared ASR / TTS / VAD)
+
+The H3 Web Demo reuses the local speech stack (`tts/`, `asr/`, `vad/`) from `models/avatar-mini-int4` (or any directory containing those 3 folders):
 
 ```bash
-python3 engines/nvidia/h3/scripts/h3_run.py \
-  --mode streaming \
-  --variant nvfp4-base \
-  --vae fast8 --force-vae \
-  --schedule flow --sampler renoise --steps 4 --video-shift 5.0 \
+export H3_INT8_WEIGHT_CACHE=0
+export LD_LIBRARY_PATH="$(.venv/bin/python -c 'import glob, site; print(":".join(sorted(glob.glob(site.getsitepackages()[0] + "/nvidia/*/lib"))))'):/usr/local/cuda/lib64:/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/lib/x86_64-linux-gnu"
+
+.venv/bin/python apps/web/server/vidu_live.py \
+  --engine build-sm120-h3/bin/h3_stream_daemon \
+  --s3-engine build-sm120/bin/vidu_generate \
+  --h3-engine build-sm120-h3/bin/h3_stream_daemon \
+  --engine-type h3 \
+  --models models/avatar-mini-int4 \
+  --h3-models models/h3-realtime \
+  --h3-variant nvfp4-auto \
   --image assets/demo/avatar_example_image.png \
-  --driving-audio assets/demo/avatar_example_audio.wav \
-  --prompt "<Picture 1> A realistic portrait speaking naturally to the camera." \
-  --width 512 --height 288 --frames 73 \
-  --out runs/h3-renoise-stream
+  --work runs/web-live \
+  --weight-cache runs/weight-cache \
+  --size 480 \
+  --host 0.0.0.0 \
+  --port 8894
 ```
 
-### 4. Offline Full-Window Generation (`h3_generate`)
+> Or use the convenience wrapper: `apps/web/run-h3-demo.sh --host 0.0.0.0 --port 8894`.
 
-```bash
-python3 engines/nvidia/h3/scripts/h3_run.py \
-  --mode offline \
-  --variant int8 --lora pi-2step-dwd \
-  --image assets/demo/avatar_example_image.png \
-  --driving-audio assets/demo/avatar_example_audio.wav \
-  --prompt "<Picture 1> A realistic portrait speaking naturally to the camera." \
-  --width 288 --height 480 --frames 73 --steps 2 \
-  --out runs/h3-offline
-```
+---
 
-## Live Web Demo with SenseNova-Realita-V1.0 (H3)
+## 6. RTX 5090 & RTX 4090 Benchmarks & Quantization Scripts
 
-```bash
-ENGINE="$build/bin/h3_stream_daemon" \
-H3_MODELS="/mnt/WujieAITeam/private/zgp/locraft/locavatar/SenseNova-Realita-V1.0-Comfyui" \
-MODELS="$s3_models_with_asr_tts_vad" \
-VENV="$venv" \
-  apps/web/run-h3-demo.sh --host 0.0.0.0 --port 8894
-```
-
-## Verified RTX 4090 (`sm_89`) Performance
-
-Measured directly from `/mnt/WujieAITeam/private/zgp/locraft/locavatar/SenseNova-Realita-V1.0-Comfyui` (`nvfp4-dwd`, 2-step Pi-Flow + embedded DWD head + full clean KV-cache commit, `288×480` portrait):
-
-| Backend / Mode | Frames | DiT Resident VRAM | Text Encode | Prefill | TTFF (Chunk 0) | Middle Chunk (17 f) | Steady Chunk FPS |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Before (`sm89_nvfp4_unpack_bf16_tc`, warm) | 48 f (3×17 f) | 11.68 GiB | 0.00 s | 0.44 s | 1.40 s | 0.96–0.98 s (17.3–17.7 fps) | 20.13 fps |
-| **`sm89_nvfp4_unpack_fp8_tc` + `flash-bf16` (warm)** | 68 f (4×17 f) | 11.68 GiB | **0.00 s** | **0.26 s** | **0.93 s** | **0.67–0.71 s (24.0–25.4 fps)** | **27.00 fps (1.13× RT)** |
-| **`sm89_nvfp4_unpack_fp8_tc` + `sage-int8` (warm)** | 68 f (4×17 f) | 11.68 GiB | **0.00 s** | **0.26 s** | **0.92 s** | **0.66–0.70 s (24.2–25.7 fps)** | **27.19 fps (1.13× RT)** |
-
+- **Full 18-case × 12-size Official Benchmark Suite & RTX 4090 Guide**: See [docs/RTX4090_SYNC_AND_BENCHMARK.md](RTX4090_SYNC_AND_BENCHMARK.md) and [`benchmarks/official/`](../benchmarks/official/).
+- **Offline Quantization Tools** (under `engines/nvidia/h3/scripts/`):
+  - `quantize_realita_nvfp4.py`: INT8 ConvRot → NVFP4 ConvRot-256 DiT (supports `--merge-adapter` for Pi-H3 DWD folding).
+  - `quantize_realita_svdquant_nvfp4.py`: SmoothQuant + Hadamard-16 + rank-32 SVDQuant NVFP4 DiT.
+  - `quantize_qwen_nvfp4.py`: Qwen3-VL-32B INT8 → 4-bit NVFP4 ConvRot-256 (25.3 GiB → 15.3 GiB).

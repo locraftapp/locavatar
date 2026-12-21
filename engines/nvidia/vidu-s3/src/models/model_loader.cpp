@@ -7,10 +7,8 @@
 #include <limits>
 #include <algorithm>
 #include <nlohmann/json.hpp>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <fcntl.h>
-#include <unistd.h>
+#include "platform/platform.h"
+
 #include <cuda_runtime.h>
 
 namespace h3 {
@@ -28,13 +26,13 @@ struct SafetensorsLoader::Impl {
     std::string file_path;
     size_t total_size = 0;
     uint64_t data_start = 0;
-    void* mapping = MAP_FAILED;
+    void* mapping = nullptr;
     size_t mapping_bytes = 0;
     std::shared_ptr<const void> mapping_owner;
 
     bool load_from_file(const std::string& path, bool validate_payload) {
         mapping_owner.reset();
-        mapping = MAP_FAILED; mapping_bytes = 0;
+        mapping = nullptr; mapping_bytes = 0;
         tensors.clear();
         metadata.clear();
         file_path.clear();
@@ -147,20 +145,10 @@ bool SafetensorsLoader::load(const std::string& file_path, bool validate_payload
 }
 
 void SafetensorsLoader::enable_mmap_cuda() {
-    if (impl_->mapping != MAP_FAILED) return;
-    const int fd = open(impl_->file_path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) throw std::runtime_error("Cannot open safetensors mapping");
-    struct stat info{};
-    if (fstat(fd, &info) != 0 || uint64_t(info.st_size) != impl_->total_size) {
-        close(fd); throw std::runtime_error("Safetensors mapping size changed");
-    }
-    void* mapping = mmap(nullptr, impl_->total_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (mapping == MAP_FAILED) throw std::runtime_error("Safetensors mapping failed");
-    impl_->mapping_owner = std::shared_ptr<const void>(mapping, [bytes = impl_->total_size](const void* address) {
-        munmap(const_cast<void*>(address), bytes);
-    });
-    impl_->mapping = mapping; impl_->mapping_bytes = impl_->total_size;
+    if (impl_->mapping) return;
+    impl_->mapping_owner = vidu::platform::map_file(impl_->file_path, impl_->total_size);
+    impl_->mapping = const_cast<void*>(impl_->mapping_owner.get());
+    impl_->mapping_bytes = impl_->total_size;
 }
 
 SafetensorsLoader::MappedPages SafetensorsLoader::mapped_tensor_pages(const std::string& name, size_t budget_bytes) {
@@ -169,9 +157,8 @@ SafetensorsLoader::MappedPages SafetensorsLoader::mapped_tensor_pages(const std:
     const auto& info = it->second;
     MappedPages view;
     if (!budget_bytes || info.begin == info.end) return view;
-    const long page_size = sysconf(_SC_PAGESIZE);
-    if (page_size <= 0) return view;
-    const size_t page = static_cast<size_t>(page_size);
+    const size_t page = vidu::platform::page_size();
+    if (!page) return view;
     const size_t start = impl_->data_start + info.begin;
     const size_t end = impl_->data_start + info.end;
     const size_t span = end - (start / page * page);
@@ -198,7 +185,7 @@ uint64_t SafetensorsLoader::MappedPages::prefault() const {
 }
 
 Tensor SafetensorsLoader::get_tensor_cuda(const std::string& name) {
-    if (impl_->mapping == MAP_FAILED) return get_tensor(name).to_cuda();
+    if (impl_->mapping == nullptr) return get_tensor(name).to_cuda();
     const auto it = impl_->tensors.find(name);
     if (it == impl_->tensors.end()) throw std::runtime_error("Tensor not found: " + name);
     const auto& info = it->second;

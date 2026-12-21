@@ -56,10 +56,18 @@ __global__ void to_fp16(const void* src, __half* dst, int64_t count, DataType dt
 }
 struct BlasHandle {
     cublasHandle_t value = nullptr;
+    cudaStream_t bound_stream = nullptr;
     BlasHandle() {
         if (cublasCreate(&value) != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("cuBLAS create failed");
     }
     ~BlasHandle() { if (value) cublasDestroy(value); }
+    void bind_stream(cudaStream_t s) {
+        if (bound_stream != s) {
+            if (cublasSetStream(value, s) != CUBLAS_STATUS_SUCCESS)
+                throw std::runtime_error("cuBLAS set stream failed");
+            bound_stream = s;
+        }
+    }
 };
 
 // All native generation work is issued from one host thread on the default
@@ -306,6 +314,7 @@ void linear_cuda(const Tensor& input, const Tensor& weight, const Tensor& bias, 
     // A Comfy FP8 layer marked full_precision_matrix_mult must bypass both
     // native FP8 and the BF16 conversion fallback.  It is intentionally
     // handled by the decoded F32/TF32 path below, matching Comfy's policy.
+    const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
     if (tensor_core && (math_mode == MathMode::BF16 || math_mode == MathMode::FP16 || math_mode == MathMode::INT8 || math_mode == MathMode::NVFP4 || comfy) && !full_precision &&
         weight.dtype() != DataType::FP32) {
         const bool fp16 = math_mode == MathMode::FP16;
@@ -313,29 +322,30 @@ void linear_cuda(const Tensor& input, const Tensor& weight, const Tensor& bias, 
         Tensor w_conv;
         const void* w_ptr = weight.data();
         if (fp16) {
-            to_fp16<<<(input.numel() + 255) / 256, 256>>>(input.data(), static_cast<__half*>(x.data()), input.numel(), input.dtype());
+            to_fp16<<<(input.numel() + 255) / 256, 256, 0, stream>>>(input.data(), static_cast<__half*>(x.data()), input.numel(), input.dtype());
             if (weight.dtype() != DataType::FP16 || (comfy && scale != 1.f)) {
                 w_conv = Tensor(weight.shape(), DataType::FP16, Backend::CUDA);
-                to_fp16<<<(weight.numel() + 255) / 256, 256>>>(weight.data(), static_cast<__half*>(w_conv.data()), weight.numel(), weight.dtype(), comfy ? scale : 1.f);
+                to_fp16<<<(weight.numel() + 255) / 256, 256, 0, stream>>>(weight.data(), static_cast<__half*>(w_conv.data()), weight.numel(), weight.dtype(), comfy ? scale : 1.f);
                 w_ptr = w_conv.data();
             }
         } else {
-            to_bf16<<<(input.numel() + 255) / 256, 256>>>(input.data(), static_cast<__nv_bfloat16*>(x.data()), input.numel(), input.dtype());
+            to_bf16<<<(input.numel() + 255) / 256, 256, 0, stream>>>(input.data(), static_cast<__nv_bfloat16*>(x.data()), input.numel(), input.dtype());
             if (weight.dtype() != DataType::BF16 || (comfy && scale != 1.f)) {
                 w_conv = Tensor(weight.shape(), DataType::BF16, Backend::CUDA);
-                to_bf16<<<(weight.numel() + 255) / 256, 256>>>(weight.data(), static_cast<__nv_bfloat16*>(w_conv.data()), weight.numel(), weight.dtype(), comfy ? scale : 1.f);
+                to_bf16<<<(weight.numel() + 255) / 256, 256, 0, stream>>>(weight.data(), static_cast<__nv_bfloat16*>(w_conv.data()), weight.numel(), weight.dtype(), comfy ? scale : 1.f);
                 w_ptr = w_conv.data();
             }
         }
         check(cudaGetLastError());
         auto& handle = persistent_blas;
+        handle.bind_stream(stream);
         const float alpha = 1, beta = 0;
         if (cublasGemmEx(handle.value, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &alpha,
                          w_ptr, fp16 ? CUDA_R_16F : CUDA_R_16BF, k,
                          x.data(), fp16 ? CUDA_R_16F : CUDA_R_16BF, k, &beta,
                          output.data(), CUDA_R_32F, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS)
             throw std::runtime_error(fp16 ? "cuBLAS FP16 Tensor Core linear failed" : "cuBLAS BF16 Tensor Core linear failed");
-        finish_linear<<<(output.numel() + 255) / 256, 256>>>(static_cast<float*>(output.data()),
+        finish_linear<<<(output.numel() + 255) / 256, 256, 0, stream>>>(static_cast<float*>(output.data()),
             static_cast<const float*>(bias.data()), output.numel(), n, comfy ? 1.f : scale);
         check(cudaGetLastError());
         return;
@@ -344,11 +354,12 @@ void linear_cuda(const Tensor& input, const Tensor& weight, const Tensor& bias, 
     const float* w = static_cast<const float*>(weight.data());
     if (weight.dtype() != DataType::FP32) {
         decoded = Tensor(weight.shape(), DataType::FP32, Backend::CUDA);
-        decode_weight<<<(weight.numel() + 255) / 256, 256>>>(weight.data(), static_cast<float*>(decoded.data()), weight.numel(), weight.dtype());
+        decode_weight<<<(weight.numel() + 255) / 256, 256, 0, stream>>>(weight.data(), static_cast<float*>(decoded.data()), weight.numel(), weight.dtype());
         check(cudaGetLastError());
         w = static_cast<const float*>(decoded.data());
     }
     auto& handle = persistent_blas;
+    handle.bind_stream(stream);
     // Disable TF32 so this path can serve as a numerical reference.
     if (cublasSetMathMode(handle.value, tensor_core ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH) != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error("cuBLAS math mode failed");
@@ -363,7 +374,7 @@ void linear_cuda(const Tensor& input, const Tensor& weight, const Tensor& bias, 
                     w, k, static_cast<const float*>(input.data()), k, &beta,
                     static_cast<float*>(output.data()), n) != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error("cuBLAS linear failed");
-    finish_linear<<<(output.numel() + 255) / 256, 256>>>(static_cast<float*>(output.data()),
+    finish_linear<<<(output.numel() + 255) / 256, 256, 0, stream>>>(static_cast<float*>(output.data()),
         static_cast<const float*>(bias.data()), output.numel(), n, scale);
     check(cudaGetLastError());
 }

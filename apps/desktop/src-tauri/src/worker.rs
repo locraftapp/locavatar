@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -39,6 +40,7 @@ pub struct NativeWorker {
     child: Child,
     stdin: Arc<Mutex<ChildStdin>>,
     stdout: BufReader<ChildStdout>,
+    diagnostics: Arc<Mutex<VecDeque<u8>>>,
     pub fps: u32,
     pub width: u32,
     pub height: u32,
@@ -68,7 +70,10 @@ impl NativeWorker {
             .arg(work_dir);
 
         let nanovsr = model_root.join("upscale_models").join("nanovsr_644k_x4.safetensors");
-        if scale > 1 && nanovsr.exists() {
+        if scale > 1 {
+            if !nanovsr.is_file() {
+                return Err("Requested NanoVSR weight is missing".into());
+            }
             cmd.arg("--nanovsr")
                 .arg(nanovsr)
                 .arg("--upscale")
@@ -82,61 +87,151 @@ impl NativeWorker {
         cmd.arg("--prompt")
             .arg("Locked tripod portrait. Keep the face centered at a constant size and the background still. Relaxed posture, with very small head movements, natural blinks and subtle breathing.");
 
-        cmd.env("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-            .stdin(Stdio::piped())
+        cmd.env("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True");
+        Self::spawn_command(cmd, avatar_w * scale, avatar_h * scale, "vidu_generate")
+    }
+
+    pub fn spawn_h3(
+        python_bin: &Path,
+        worker_script: &Path,
+        daemon_bin: &Path,
+        h3_model_root: &Path,
+        shared_model_root: &Path,
+        image_path: &Path,
+        work_dir: &Path,
+        avatar_w: u32,
+        avatar_h: u32,
+        scale: u32,
+    ) -> Result<Self, String> {
+        let mut cmd = Command::new(python_bin);
+        cmd.arg("-u")
+            .arg(worker_script)
+            .arg("--live-worker")
+            .arg("--daemon-bin")
+            .arg(daemon_bin)
+            .arg("--model-root")
+            .arg(h3_model_root)
+            .arg("--image")
+            .arg(image_path)
+            .arg("--avatar-size")
+            .arg(avatar_w.to_string())
+            .arg(avatar_h.to_string())
+            .arg("--h3-variant")
+            .arg("nvfp4-auto")
+            .arg("--h3-vae")
+            .arg("auto")
+            .arg("--h3-attention")
+            .arg("sage-int8")
+            .arg("--output")
+            .arg(work_dir);
+
+        if scale > 1 {
+            let nanovsr_h3 = h3_model_root.join("upscale_models").join("nanovsr_644k_x4.safetensors");
+            let nanovsr_shared = shared_model_root.join("upscale_models").join("nanovsr_644k_x4.safetensors");
+            let nanovsr = if nanovsr_h3.is_file() {
+                nanovsr_h3
+            } else if nanovsr_shared.is_file() {
+                nanovsr_shared
+            } else {
+                return Err("Requested NanoVSR weight is missing".into());
+            };
+            cmd.arg("--nanovsr")
+                .arg(nanovsr)
+                .arg("--upscale")
+                .arg(scale.to_string());
+        }
+
+        Self::spawn_command(cmd, avatar_w * scale, avatar_h * scale, "h3_live_worker")
+    }
+
+    fn spawn_command(
+        mut cmd: Command,
+        expected_w: u32,
+        expected_h: u32,
+        label: &str,
+    ) -> Result<Self, String> {
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
         #[cfg(target_os = "windows")]
-        {
-            cmd.creation_flags(0x08000000);
-            let hip_root = std::env::var("HIP_PATH")
-                .or_else(|_| std::env::var("HIP_PATH_62"))
-                .unwrap_or_else(|_| r"C:\Program Files\AMD\ROCm\6.2".to_string());
-            let hip_bin = Path::new(&hip_root).join("bin");
-            if hip_bin.is_dir() {
-                let current_path = std::env::var("PATH").unwrap_or_default();
-                cmd.env("PATH", format!("{};{}", hip_bin.display(), current_path));
-            }
-        }
+        cmd.creation_flags(0x08000000);
 
         let mut child = cmd
             .spawn()
-            .map_err(|e| format!("Failed to spawn vidu_generate worker: {}", e))?;
-        let stdin = child.stdin.take().ok_or("Missing worker stdin")?;
-        let stdout = child.stdout.take().ok_or("Missing worker stdout")?;
-        if let Some(stderr) = child.stderr.take() {
+            .map_err(|e| format!("Failed to spawn {label} worker: {e}"))?;
+        // Continuously drain native diagnostics. A long-running worker can
+        // otherwise fill its stderr pipe and silently deadlock mid-response.
+        let diagnostics = Arc::new(Mutex::new(VecDeque::with_capacity(4096)));
+        if let Some(mut stderr) = child.stderr.take() {
+            let tail = diagnostics.clone();
             std::thread::spawn(move || {
-                let reader = BufReader::new(stderr);
-                for line in reader.lines().map_while(Result::ok) {
-                    eprintln!("[vidu_worker] {}", line);
+                let mut buffer = [0u8; 1024];
+                while let Ok(size) = stderr.read(&mut buffer) {
+                    if size == 0 { break; }
+                    if let Ok(mut bytes) = tail.lock() {
+                        let discard = (bytes.len() + size).saturating_sub(4096);
+                        bytes.drain(..discard);
+                        bytes.extend(&buffer[..size]);
+                    }
                 }
             });
         }
-        let mut reader = BufReader::new(stdout);
-
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
-            if n == 0 {
-                return Err("vidu_generate worker exited before ready".to_string());
-            }
-            if let Ok(ev) = serde_json::from_str::<WorkerEvent>(line.trim()) {
-                if ev.event == "ready" {
-                    return Ok(Self {
-                        child,
-                        stdin: Arc::new(Mutex::new(stdin)),
-                        stdout: reader,
-                        fps: ev.fps.unwrap_or(24),
-                        width: ev.width.unwrap_or(avatar_w * scale),
-                        height: ev.height.unwrap_or(avatar_h * scale),
-                    });
-                } else if ev.event == "error" {
-                    return Err(ev.message.unwrap_or_else(|| "Worker startup error".to_string()));
+        let ready = (|| -> Result<_, String> {
+            let stdin = child.stdin.take().ok_or("Missing worker stdin")?;
+            let stdout = child.stdout.take().ok_or("Missing worker stdout")?;
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    return Err(format!("{label} worker exited before ready"));
+                }
+                if let Ok(ev) = serde_json::from_str::<WorkerEvent>(line.trim()) {
+                    if ev.event == "ready" {
+                        if (ev.width, ev.height, ev.fps) != (Some(expected_w), Some(expected_h), Some(24)) {
+                            return Err(format!(
+                                "Unexpected worker output: {:?}x{:?} at {:?} fps, expected {}x{} at 24 fps",
+                                ev.width, ev.height, ev.fps, expected_w, expected_h
+                            ));
+                        }
+                        return Ok((stdin, reader));
+                    }
+                    if ev.event == "error" {
+                        return Err(ev.message.unwrap_or_else(|| "Worker startup error".to_string()));
+                    }
                 }
             }
-        }
+        })();
+        let (stdin, reader) = match ready {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{error}{}", Self::diagnostic_suffix(&diagnostics)));
+            }
+        };
+        Ok(Self {
+            child,
+            stdin: Arc::new(Mutex::new(stdin)),
+            stdout: reader,
+            diagnostics,
+            fps: 24,
+            width: expected_w,
+            height: expected_h,
+        })
+    }
+
+    fn diagnostic_suffix(tail: &Mutex<VecDeque<u8>>) -> String {
+        let Ok(bytes) = tail.lock() else { return String::new(); };
+        let data: Vec<u8> = bytes.iter().copied().collect();
+        if data.is_empty() { String::new() }
+        else { format!(": {}", String::from_utf8_lossy(&data).trim()) }
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
     }
 
     pub fn cancel_handle(&self) -> Arc<Mutex<ChildStdin>> {
@@ -184,7 +279,7 @@ impl NativeWorker {
             line.clear();
             let n = self.stdout.read_line(&mut line).map_err(|e| e.to_string())?;
             if n == 0 {
-                return Err("vidu_generate worker closed stdout unexpectedly".to_string());
+                return Err(format!("vidu_generate worker closed stdout unexpectedly{}", Self::diagnostic_suffix(&self.diagnostics)));
             }
             let ev: WorkerEvent = match serde_json::from_str(line.trim()) {
                 Ok(v) => v,

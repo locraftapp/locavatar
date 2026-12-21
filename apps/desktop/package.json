@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "build:nvidia": "tsc --noEmit && vite build --mode nvidia",
     "preview": "vite preview",
     "tauri": "tauri"
   },

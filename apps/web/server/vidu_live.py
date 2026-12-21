@@ -32,6 +32,8 @@ from yarl import URL
 import vidu_live_asr as asr_engine
 import vidu_live_portrait as portraits
 import vidu_live_tts as tts
+import wearact_live
+import loxi_live
 from vidu_live_llm import DialogueConfig, DialogueError
 
 FPS = 24
@@ -153,10 +155,26 @@ def comparable(text):
 
 
 def blend(outgoing, incoming, weight):
-    """Mix two RGB frames; weight is the share of the incoming frame."""
+    """Mix two RGB frames using smooth cosine easing; weight is the share of the incoming frame."""
+    w = 0.5 * (1.0 - math.cos(math.pi * max(0.0, min(1.0, weight))))
     start = np.frombuffer(outgoing, np.uint8).astype(np.float32)
     end = np.frombuffer(incoming, np.uint8).astype(np.float32)
-    return (start + (end - start) * weight + 0.5).astype(np.uint8).tobytes()
+    return (start + (end - start) * w + 0.5).astype(np.uint8).tobytes()
+
+
+def pingpong_loop(clip):
+    """Turn a single quiet clip into a mathematically seamless forward+reverse idle loop.
+
+    For RefA2V engines (like SenseNova-Realita H3) where distinct random seeds can shift
+    head pose/framing/lighting slightly, stitching multiple seeds with a short crossfade
+    causes a visible ~3-5s repaint/flash. Playing one calm clip forward then backward
+    keeps every adjacent frame pair strictly 1 natural video frame apart (0 seam jump).
+    """
+    if len(clip) <= 2:
+        return [(rgb, SILENT) for rgb, _ in clip]
+    forward = [(rgb, SILENT) for rgb, _ in clip]
+    reverse = [(rgb, SILENT) for rgb, _ in clip[-2:0:-1]]
+    return forward + reverse
 
 
 def crossfade_loop(clips):
@@ -233,7 +251,10 @@ def detect_gpu_profile(engine_path):
         flags = ["--cache-backbone-mxfp8", "--cache-refiner-mxfp8", "--sage-attention", "all"]
         default_size = portraits.DEFAULT_SIZE
     elif major >= 8 and vram_gib >= 20.0:
-        flags = ["--cache-backbone-bf16", "--sage-attention", "all"]
+        # On 24 GiB GPUs (RTX 4090 / 3090), omit --cache-backbone-bf16 (~14 GiB) in --live-worker:
+        # packed INT4 Backbone + packed INT8 Refiner (~15 GiB total) stays hot in HBM without PCIe
+        # Unified Memory thrashing, ~2x faster (288x2 ~24.5 fps, 384x2 ~15.6 fps).
+        flags = ["--sage-attention", "all"]
         default_size = "288x2"
     elif major > 0 and major < 8:
         flags = ["--fast-math"]
@@ -1030,12 +1051,21 @@ class Service:
             await self.worker.start(self.portrait, *self.avatar_size, scale, engine_type=self.engine_type)
             self.vad = await asyncio.to_thread(self.load_vad)
             self.phase = "generating_idle"
-            clips = []
-            for seed in IDLE_SEEDS:
-                clips.append([])
-                measured = await self.worker.generate(duration=IDLE_SECONDS, seed=seed, receive=clips[-1].extend)
-                LOG.info("Generated silent motion %s in %.3fs", seed, measured["seconds"])
-            self.idle = crossfade_loop(clips)
+            if self.engine_type == "h3":
+                # Single calm 5s silent clip wrapped via seamless ping-pong (~10s cycle):
+                # eliminates the ~3-5s multi-seed RefA2V repaint/flash AND speeds up startup ~2x.
+                idle_clip = []
+                measured = await self.worker.generate(duration=5, seed=IDLE_SEEDS[0], receive=idle_clip.extend)
+                LOG.info("Generated H3 seamless ping-pong idle (%d frames -> %d loop) in %.3fs",
+                         len(idle_clip), max(len(idle_clip), 2 * len(idle_clip) - 2), measured["seconds"])
+                self.idle = pingpong_loop(idle_clip)
+            else:
+                clips = []
+                for seed in IDLE_SEEDS:
+                    clips.append([])
+                    measured = await self.worker.generate(duration=IDLE_SECONDS, seed=seed, receive=clips[-1].extend)
+                    LOG.info("Generated silent motion %s in %.3fs", seed, measured["seconds"])
+                self.idle = crossfade_loop(clips)
             if self.tts is None:
                 self.tts = await asyncio.to_thread(tts.MossTts, self.config.moss)
                 await asyncio.to_thread(self.load_custom_voices)
@@ -1531,9 +1561,22 @@ def main():
                         help="Path to vidu_generate binary (auto-detected beside --engine if omitted)")
     parser.add_argument("--h3-engine", type=lambda value: Path(value).resolve(), default=None,
                         help="Path to h3_stream_daemon binary (auto-detected beside --engine if omitted)")
+    _repo_root = Path(__file__).resolve().parents[3]
+    _default_h3_models = next(
+        (
+            p for p in (
+                _repo_root / "models" / "h3-realtime",
+                _repo_root / "models" / "SenseNova-Realita-V1.0-Comfyui",
+                _repo_root.parent / "models" / "h3-realtime",
+                _repo_root.parent / "models" / "SenseNova-Realita-V1.0-Comfyui",
+            )
+            if p.is_dir()
+        ),
+        _repo_root / "models" / "h3-realtime",
+    )
     parser.add_argument("--h3-models", type=lambda value: Path(value).resolve(),
-                        default=Path("/mnt/WujieAITeam/private/zgp/locraft/locavatar/SenseNova-Realita-V1.0-Comfyui"),
-                        help="SenseNova-Realita-V1.0 (H3) ComfyUI model root when --engine-type h3")
+                        default=_default_h3_models,
+                        help="H3 Realtime (SenseNova-Realita-V1.0) model root when --engine-type h3")
     parser.add_argument("--h3-variant", default="nvfp4-base",
                         help="H3 DiT variant (nvfp4-base [default: 4-step Renoise + FAST8], nvfp4-dwd [2-step], int8)")
     parser.add_argument("--h3-lora", default=None,
@@ -1584,9 +1627,8 @@ def main():
         config.size,
     )
     service = Service(config)
-    # 96 KiB covers an SDP offer and the LLM form; a portrait upload is the only large body,
-    # and 24 MiB is well past any camera JPEG while still refusing a file meant to exhaust memory.
-    app = web.Application(client_max_size=24 * 1024 * 1024)
+    # 64 MiB covers portrait/audio uploads and short try-on video uploads.
+    app = web.Application(client_max_size=64 * 1024 * 1024)
 
     async def lifetime(_app):
         service.warmup_task = asyncio.create_task(service.warmup())
@@ -1625,9 +1667,16 @@ def main():
     app.router.add_post("/api/avatar-live/voice/save", service.save_clone_voice)
     app.router.add_post("/api/avatar-live/offer", service.offer)
     app.router.add_get("/api/avatar-live/stream", service.stream)
+    tryon_service = wearact_live.WearActTryOnService()
+    tryon_service.register_routes(app)
+    swap_service = loxi_live.LoxiSwapService()
+    swap_service.register_routes(app)
     app.router.add_get("/", index)
     app.router.add_get("/avatar-live.html", index)
     app.router.add_static("/assets", config.dist / "assets")
+    bench_dir = os.environ.get("LOCAVATAR_BENCHMARK_DIR", "").strip()
+    if bench_dir and Path(bench_dir).is_dir():
+        app.router.add_static("/benchmark", Path(bench_dir).resolve(), show_index=True)
     web.run_app(app, host=config.host, port=config.port, access_log_format='%a %t "%r" %s %b')
 
 

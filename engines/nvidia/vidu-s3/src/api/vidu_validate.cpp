@@ -1,6 +1,7 @@
 #include "models/vidu_avatar.h"
 #include "models/vidu_dac.h"
 #include "cuda/flash_attention.h"
+#include "platform/platform.h"
 
 #include <chrono>
 #include <cuda_runtime.h>
@@ -116,7 +117,7 @@ int main(int argc, char** argv) {
             const auto tmp_cache = out_dir / ".nvfp4-export-tmp";
             std::filesystem::remove_all(tmp_cache);
             std::filesystem::create_directories(tmp_cache);
-            setenv("LOCAVATAR_WEIGHT_CACHE", tmp_cache.c_str(), 1);
+            vidu::platform::set_env("LOCAVATAR_WEIGHT_CACHE", tmp_cache.string());
             h3::configure_cuda_memory_pool(size_t{512} << 20);
             const auto move_single = [&](const std::filesystem::path& dst) {
                 std::filesystem::path found;

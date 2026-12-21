@@ -83,6 +83,9 @@ public:
     size_t merged_qkv_builds() const { return merged_qkv_builds_; }
     size_t merged_qkv_hits() const { return merged_qkv_hits_; }
     size_t merged_qkv_host_bytes() const { return merged_qkv_host_bytes_; }
+    bool is_svdquant_nvfp4() const { return is_svdquant_nvfp4_; }
+    int svdquant_hadamard() const { return svdquant_hadamard_; }
+    std::string active_nvfp4_backend() const;
     struct Prediction {
         Tensor video; // CUDA FP32 [T,H,W,24], data-ward velocity
         Tensor audio; // CUDA FP32 [2,audio_T,32], data-ward velocity
@@ -175,6 +178,22 @@ private:
     std::unordered_map<std::string, Tensor> host_weights_;
     size_t host_cache_budget_ = 0, host_cache_bytes_ = 0;
     size_t host_cache_hits_ = 0, host_cache_reads_ = 0;
+    // Tier-2 pinned host RAM warm cache + 2-slot async DMA prefetch stream for GPU-cache-overflow weights.
+    std::unordered_map<std::string, Tensor> pinned_host_weights_;
+    size_t pinned_host_budget_ = size_t(12) << 30;
+    size_t pinned_host_bytes_ = 0, pinned_host_hits_ = 0;
+    void* h2d_stream_ = nullptr;
+    struct LinearPrefetchSlot {
+        std::string key;
+        Tensor device;
+        void* ready_event = nullptr;
+        bool valid = false;
+    };
+    std::array<LinearPrefetchSlot, 2> linear_slots_{};
+    int next_linear_slot_ = 0;
+    void ensure_h2d_stream();
+    void clear_linear_slots();
+    void prefetch_linear_weight(const std::string& key);
     // Scalar metadata is tiny but otherwise reopens the safetensors file on
     // every projection/LoRA application. Cache only validated values; this
     // does not retain model payloads or change arithmetic.
@@ -227,7 +246,8 @@ private:
                                   const std::string& entry_key,
                                   const std::vector<std::string>& prefix_keys, bool persist,
                                   bool persist_roped = false, bool skip_post_kv = false,
-                                  const Tensor* prepared_mods = nullptr);
+                                  const Tensor* prepared_mods = nullptr,
+                                  uint64_t prefix_pos_hash = 0);
     struct Nvfp4RowScales {
         Tensor inv_row_max;
         Tensor w_row_scale;
@@ -235,6 +255,16 @@ private:
     std::unordered_map<std::string, Nvfp4RowScales> nvfp4_row_scales_;
     const Nvfp4RowScales& get_nvfp4_row_scales(const std::string& prefix,
                                                const Tensor& block_scales, float scale2);
+    std::unordered_map<std::string, Tensor> nvfp4_swizzled_scales_;
+    const Tensor& get_nvfp4_swizzled_scales(const std::string& prefix, const Tensor& block_scales);
+    bool is_svdquant_nvfp4_ = false;
+    int svdquant_hadamard_ = 0;
+    std::unordered_map<std::string, Tensor> inv_smooth_scales_;
+    const Tensor& get_inv_smooth_scale(const std::string& prefix);
+    std::string act_dump_path_;
+    struct ActStats { std::vector<double> sum_sq; std::vector<float> amax; int64_t count = 0; };
+    std::unordered_map<std::string, ActStats> act_stats_;
+    void dump_act_stats() const;
     bool allow_int8_promotion_ = false;
     std::unordered_map<std::string, Tensor> int8_weight_cache_;
     const Tensor* maybe_get_cached_int8_weight(const std::string& prefix, const Tensor& packed_w,
@@ -249,7 +279,9 @@ private:
     Tensor cached_adaln_table_;
     // Reusable scratch for zero-allocation fused KV streaming blocks
     Tensor kv_x_i8_buf_, kv_x_scale_buf_, kv_q_rot_buf_, kv_k_tmp_buf_, kv_v_tmp_buf_;
+    Tensor kv_x_fp4_buf_, kv_x_fp4_scales_buf_, kv_x_bf16_buf_;
     int64_t kv_x_i8_elems_ = 0, kv_x_scale_elems_ = 0;
+    int64_t kv_x_fp4_bytes_ = 0, kv_x_fp4_scales_bytes_ = 0, kv_x_bf16_elems_ = 0;
     int kv_qkv_tokens_ = 0;
     struct AdalnCacheEntry {
         std::vector<std::vector<float>> timestep_rows;

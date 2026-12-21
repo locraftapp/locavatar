@@ -115,6 +115,12 @@ void configure_cuda_memory_pool(size_t release_threshold_bytes);
 void configure_cuda_tensor_cache(size_t cache_bytes);
 void release_cuda_tensor_cache();
 
+// Thread-local CUDA stream for Tensor allocations/copies and VAE kernels.
+// Defaults to nullptr (legacy default stream 0). Setting a non-blocking stream
+// on a worker thread lets it run concurrently with the main thread.
+void* current_cuda_stream();
+void set_current_cuda_stream(void* stream);
+
 class CudaWeightSet {
 public:
     CudaWeightSet();

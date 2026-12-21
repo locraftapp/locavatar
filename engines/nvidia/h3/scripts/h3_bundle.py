@@ -5,17 +5,30 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-DEFAULT_H3_MODEL_ROOT = Path(
-    os.environ.get(
-        "LOCAVATAR_H3_MODELS",
-        "/mnt/WujieAITeam/private/zgp/locraft/locavatar/SenseNova-Realita-V1.0-Comfyui",
-    )
-)
+def _default_h3_model_root() -> Path:
+    env = os.environ.get("LOCAVATAR_H3_MODELS")
+    if env:
+        return Path(env)
+    repo_root = Path(__file__).resolve().parents[4]
+    for candidate in (
+        repo_root / "models" / "h3-realtime",
+        repo_root / "models" / "SenseNova-Realita-V1.0-Comfyui",
+        repo_root.parent / "models" / "h3-realtime",
+        repo_root.parent / "models" / "SenseNova-Realita-V1.0-Comfyui",
+    ):
+        if candidate.is_dir():
+            return candidate
+    return repo_root / "models" / "h3-realtime"
+
+
+DEFAULT_H3_MODEL_ROOT = _default_h3_model_root()
 
 DIT_VARIANTS = {
+    "nvfp4-svdquant": "minimax_h3_sensenova_realita_v1_pruned_svdquant_nvfp4.safetensors",
     "nvfp4-dwd": "minimax_h3_sensenova_realita_v1_pi15_dwd_nvfp4_convrot.safetensors",
     "nvfp4-base": "minimax_h3_sensenova_realita_v1_pruned_nvfp4_convrot.safetensors",
     "int8": "minimax_h3_sensenova_realita_v1_pruned_int8_convrot.safetensors",
@@ -54,9 +67,53 @@ class H3BundlePaths:
         return paths
 
 
+_CACHED_SM_MAJOR: int | None = None
+
+
+def _detect_sm_major() -> int:
+    """Return local CUDA GPU compute capability major (e.g. 12 for RTX 5090, 8 for RTX 4090)."""
+    global _CACHED_SM_MAJOR
+    if _CACHED_SM_MAJOR is not None:
+        return _CACHED_SM_MAJOR
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            text=True,
+            timeout=5,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        if out:
+            _CACHED_SM_MAJOR = int(out.splitlines()[0].strip().split(".")[0])
+            return _CACHED_SM_MAJOR
+    except Exception:
+        pass
+    try:
+        import torch
+        if torch.cuda.is_available():
+            _CACHED_SM_MAJOR = int(torch.cuda.get_device_capability(0)[0])
+            return _CACHED_SM_MAJOR
+    except Exception:
+        pass
+    _CACHED_SM_MAJOR = 0
+    return _CACHED_SM_MAJOR
+
+
 def resolve_dit(root: Path, variant: str = "nvfp4-base", explicit_dit: Path | None = None) -> Path:
     if explicit_dit is not None:
         return explicit_dit.resolve()
+    if variant == "nvfp4-auto":
+        # Blackwell SM120+ prefers SVDQuant-r32 NVFP4 (hardware W4A4 FP4 TC).
+        # RTX 4090 (SM89) prefers ConvRot-256 NVFP4 (W4A8 INT8 TC, no rank-32 overhead),
+        # and falls back seamlessly to SVDQuant-r32 W4A8 INT8 TC if only the SVDQuant checkpoint is present.
+        candidates = (
+            ("nvfp4-svdquant", "nvfp4-base", "int8")
+            if _detect_sm_major() >= 12
+            else ("nvfp4-base", "nvfp4-svdquant", "int8")
+        )
+        for cand_key in candidates:
+            cand = root / "diffusion_models" / DIT_VARIANTS[cand_key]
+            if cand.is_file():
+                return cand.resolve()
     rel = DIT_VARIANTS.get(variant, variant)
     candidate = root / "diffusion_models" / rel
     if candidate.is_file():
@@ -93,11 +150,23 @@ def resolve_bundle(
 ) -> H3BundlePaths:
     model_root = (root or DEFAULT_H3_MODEL_ROOT).resolve()
     dit = resolve_dit(model_root, variant=variant, explicit_dit=explicit_dit)
-    text_encoder = (model_root / "text_encoders" / "qwen3vl_32b_minimax_h3_int8_convrot.safetensors").resolve()
+    te_nvfp4 = model_root / "text_encoders" / "qwen3vl_32b_minimax_h3_nvfp4_convrot.safetensors"
+    te_int8 = model_root / "text_encoders" / "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+    text_encoder = (te_nvfp4 if te_nvfp4.is_file() else te_int8).resolve()
     tokenizer = (model_root / "tokenizer" / "tokenizer.json").resolve()
     full_vae = (model_root / "vae" / "minimax_h3_video_vae_fp16.safetensors").resolve()
     fast8_vae = (model_root / "vae" / "fast-8L" / "decoder.safetensors").resolve()
-    video_vae = fast8_vae if (vae == "fast8" and fast8_vae.is_file()) else full_vae
+    sol24_bf16 = (model_root / "vae" / "fast_h3_vae_noncausal_24l_bf16.safetensors").resolve()
+    sol24_f32 = (model_root / "vae" / "sol_h3_vae.safetensors").resolve()
+    sol24_vae = sol24_bf16 if sol24_bf16.is_file() else sol24_f32
+    if vae == "sol24" and sol24_vae.is_file():
+        video_vae = sol24_vae
+    elif vae == "fast8" and fast8_vae.is_file():
+        video_vae = fast8_vae
+    elif vae == "auto":
+        video_vae = sol24_vae if sol24_vae.is_file() else (fast8_vae if fast8_vae.is_file() else full_vae)
+    else:
+        video_vae = full_vae
     audio_vae = (model_root / "vae" / "minimax_h3_audio_vae_fp32.safetensors").resolve()
     lora_path = resolve_lora(model_root, lora)
     latent_upscaler = model_root / "upscale_models" / "minimax_h3_latent_upscaler_3d_v1_fp16.safetensors"
@@ -151,7 +220,7 @@ def main() -> None:
     parser.add_argument("--models", type=Path, default=DEFAULT_H3_MODEL_ROOT)
     parser.add_argument("--variant", default="nvfp4-base")
     parser.add_argument("--lora", default=None)
-    parser.add_argument("--vae", choices=("fast8", "full"), default="fast8")
+    parser.add_argument("--vae", choices=("fast8", "sol24", "full", "auto"), default="fast8")
     parser.add_argument("--inspect", action="store_true")
     args = parser.parse_args()
 

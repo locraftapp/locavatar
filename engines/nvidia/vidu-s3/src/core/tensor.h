@@ -126,6 +126,8 @@ public:
     CudaWeightSet& operator=(const CudaWeightSet&) = delete;
     void finish_allocation();
     void prefetch(int device) const;
+    void pin_to_device(int device) const;
+    size_t total_bytes() const;
     void track(const std::shared_ptr<void>& pointer, size_t bytes);
 
 private:

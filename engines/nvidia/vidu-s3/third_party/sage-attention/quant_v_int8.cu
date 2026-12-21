@@ -63,7 +63,7 @@ template <typename T, int THREADS>
 __global__ void
 quant_v_int8_kernel(const T *__restrict__ v, int8_t *__restrict__ out,
                    float *__restrict__ scale_out, int N, int padded_N, int H,
-                   int D, int64_t sb, int64_t sh, int64_t sn) {
+                   int D, int64_t sb, int64_t sh, int64_t sn, float scale_margin = 1.0f) {
   const int d_tiles = D / kDTile;
   const int d_tile = blockIdx.x % d_tiles;
   const int bh = blockIdx.x / d_tiles;
@@ -131,7 +131,7 @@ quant_v_int8_kernel(const T *__restrict__ v, int8_t *__restrict__ out,
     for (int w = 0; w < WARPS; ++w)
       val = fmaxf(val, warp_mx[threadIdx.x][w]);
 
-    float sc = fmaxf(val * (1.f / 127.f), 1e-12f);
+    float sc = fmaxf(val * scale_margin * (1.f / 127.f), 1e-12f);
     scale_out[(b * H + h) * D + d0 + threadIdx.x] = sc;
     inv_sc_sh[threadIdx.x] = 1.f / sc;
   }
@@ -171,22 +171,54 @@ quant_v_int8_kernel(const T *__restrict__ v, int8_t *__restrict__ out,
   }
 }
 
+template <int THREADS>
+__global__ void quant_v_tail_int8_kernel(
+    const nv_bfloat16 *__restrict__ v_tail, int8_t *__restrict__ out_full,
+    const float *__restrict__ scale_in, int v_prefix_full, int tail_len,
+    int total_N, int padded_N, int H, int D) {
+  const int d_tiles = D / kDTile;
+  const int d_tile = blockIdx.x % d_tiles;
+  const int h = blockIdx.x / d_tiles;
+  const int d0 = d_tile * kDTile;
+  const nv_bfloat16 *base = v_tail + static_cast<int64_t>(h) * tail_len * D + d0;
+  const int64_t out_row = static_cast<int64_t>(h * D + d0);
+
+  float inv_sc[kDTile];
+#pragma unroll
+  for (int di = 0; di < kDTile; ++di)
+    inv_sc[di] = 1.0f / scale_in[out_row + di];
+
+  for (int local_n = threadIdx.x; local_n < tail_len; local_n += THREADS) {
+    const int src = v_prefix_full + local_n;
+    const int dst = (src & ~15) | inv_perm16(src & 15);
+    float tmp[kDTile];
+    load_tile(base + static_cast<int64_t>(local_n) * D, tmp);
+#pragma unroll
+    for (int di = 0; di < kDTile; ++di) {
+      out_full[(out_row + di) * padded_N + dst] =
+          comfy::float_to_int8_rn(tmp[di] * inv_sc[di]);
+    }
+  }
+  for (int src = total_N + threadIdx.x; src < padded_N; src += THREADS) {
+    const int dst = (src & ~15) | inv_perm16(src & 15);
+#pragma unroll
+    for (int di = 0; di < kDTile; ++di)
+      out_full[(out_row + di) * padded_N + dst] = 0;
+  }
+}
+
 } // namespace
 
 namespace jasna_ltx::sage_attention {
 
-void launch_quant_v_int8_kernel(const void *v, void *out, void *scale,
-                                int B, int H, int N, int D,
-                                int padded_N, int64_t sb, int64_t sh,
-                                int64_t sn, int input_dtype_code,
-                                cudaStream_t stream) {
+void launch_quant_v_int8_kernel_scaled(const void *v, void *out, void *scale,
+                                       int B, int H, int N, int D,
+                                       int padded_N, int64_t sb, int64_t sh,
+                                       int64_t sn, int input_dtype_code,
+                                       float scale_margin, cudaStream_t stream) {
   if (input_dtype_code != kBFloat16) {
     throw std::runtime_error("quant_v_int8: only bf16 inputs are compiled");
   }
-  // An extent of one forms no offset, and PyTorch rewrites such a stride to 1 on
-  // the way through DLPack (ATen/DLConvertor.cpp, gh-83069) on 2.9 and older, so
-  // policing it would reject a tensor the caller has no way to hand over
-  // differently.
   const size_t element_size = input_dtype_code == 0 ? sizeof(float) : sizeof(half);
   const auto stride_ok = [element_size](int64_t stride, int extent) {
     return extent < 2 || (static_cast<size_t>(stride) * element_size) % 16 == 0;
@@ -201,23 +233,51 @@ void launch_quant_v_int8_kernel(const void *v, void *out, void *scale,
   }
 
   const int blocks = B * H * (D / kDTile);
-
   {
     using T = nv_bfloat16;
     if (N <= 256) {
       quant_v_int8_kernel<T, 128><<<blocks, 128, 0, stream>>>(
           static_cast<const T *>(v), static_cast<int8_t *>(out),
-          static_cast<float *>(scale), N, padded_N, H, D, sb, sh, sn);
+          static_cast<float *>(scale), N, padded_N, H, D, sb, sh, sn, scale_margin);
     } else {
       quant_v_int8_kernel<T, 512><<<blocks, 512, 0, stream>>>(
           static_cast<const T *>(v), static_cast<int8_t *>(out),
-          static_cast<float *>(scale), N, padded_N, H, D, sb, sh, sn);
+          static_cast<float *>(scale), N, padded_N, H, D, sb, sh, sn, scale_margin);
     }
   }
-
   cudaError_t error = cudaGetLastError();
   if (error != cudaSuccess) {
     throw std::runtime_error(std::string("quant_v_int8 kernel launch failed: ") +
+                             cudaGetErrorString(error));
+  }
+}
+
+void launch_quant_v_int8_kernel(const void *v, void *out, void *scale,
+                                int B, int H, int N, int D,
+                                int padded_N, int64_t sb, int64_t sh,
+                                int64_t sn, int input_dtype_code,
+                                cudaStream_t stream) {
+  launch_quant_v_int8_kernel_scaled(v, out, scale, B, H, N, D, padded_N, sb, sh, sn,
+                                    input_dtype_code, 1.0f, stream);
+}
+
+void launch_quant_v_tail_int8_kernel(const void *v_tail_bf16, void *out_full,
+                                     const void *scale, int H, int v_prefix_full,
+                                     int tail_len, int total_N, int D,
+                                     int padded_N, cudaStream_t stream) {
+  const int blocks = H * (D / kDTile);
+  if (tail_len <= 512) {
+    quant_v_tail_int8_kernel<128><<<blocks, 128, 0, stream>>>(
+        static_cast<const nv_bfloat16 *>(v_tail_bf16), static_cast<int8_t *>(out_full),
+        static_cast<const float *>(scale), v_prefix_full, tail_len, total_N, padded_N, H, D);
+  } else {
+    quant_v_tail_int8_kernel<256><<<blocks, 256, 0, stream>>>(
+        static_cast<const nv_bfloat16 *>(v_tail_bf16), static_cast<int8_t *>(out_full),
+        static_cast<const float *>(scale), v_prefix_full, tail_len, total_N, padded_N, H, D);
+  }
+  cudaError_t error = cudaGetLastError();
+  if (error != cudaSuccess) {
+    throw std::runtime_error(std::string("quant_v_tail_int8 kernel launch failed: ") +
                              cudaGetErrorString(error));
   }
 }

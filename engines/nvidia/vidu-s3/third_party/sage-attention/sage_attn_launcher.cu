@@ -200,6 +200,20 @@ void launch_sage_attn_kernel(
     return;
   }
 
+  // Blackwell SM120 (RTX 5090, 170 SMs): CTA_Q=64 doubles grid blocks on
+  // rectangular H3 streaming shapes (h=56, nq=1300..2200, nk=4000..12000),
+  // eliminating SM tail-wave underutilization for a 12-15% bit-exact speedup.
+  static const bool disable_cta_q64 = []() {
+    const char* e = std::getenv("H3_DISABLE_SAGE_CTA_Q64");
+    return e && e[0] == '1';
+  }();
+  if (!disable_cta_q64 && mask == nullptr && head_dim == 128 && cta_k == 128 &&
+      num_qo_heads == 56 && qo_len <= 3072 && kv_len <= 20480 &&
+      current_device_sm() >= 120) {
+    LAUNCH_Q(128, 128, MaskMode::kNone, nv_bfloat16, true, 64);
+    return;
+  }
+
   // Keep smaller unmasked query tiles limited to Blackwell image shapes.
   // Ada retains 128-query tiles: warmed ComfyUI workloads regress with the
   // smaller tiles under stock-clock thermal throttling.

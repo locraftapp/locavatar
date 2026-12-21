@@ -9,7 +9,7 @@
 - **上游代码与输入**：`https://github.com/OpenSenseNova/SenseNova-Realita`
 - **完整 Prompt 清单**：[`examples/examples.json`](https://raw.githubusercontent.com/OpenSenseNova/SenseNova-Realita/main/examples/examples.json)（共 30 组输入，其中下方 8 组同时具备官方完整输入 + 官方输出视频）
 - **官网展示页**：`https://www.sensenova.ai/realita`
-- **本地已缓存目录**（4090 机）：`/mnt/WujieAITeam/private/zgp/locraft/locavatar/realita-official-matrix/official_inputs/`
+- **本地统一输入生成**：运行 `.venv/bin/python benchmarks/official/prepare_official_inputs.py` 将全部 18 组用例下载并整理至 `<benchmark_dir>/inputs/`（默认 `../official_benchmark/inputs/`）
 
 ### 1. `RefA2V`（图片 + 驱动音频 → 严格对口型，数字人核心场景，2 个）
 
@@ -22,11 +22,11 @@
 
 | ID | 原始画幅 | 参考音频 / 成片时长 | 输入参考图（GitHub Raw） | 输入参考音频（GitHub Raw） | 官方输出视频（MP4） |
 |---|---|---|---|---|---|
-| `09_refa2va`<br>中文女生切块控制 | `768×1344` | `3.0 s` / `22.2 s` | [reference.png](https://raw.githubusercontent.com/OpenSenseNova/SenseNova-Realita/main/examples/09_refa2va/reference.png) | [audio.wav](https://raw.githubusercontent.com/OpenSenseNova/SenseNova-Realita/main/examples/09_refa2va/audio.wav) | [README Demo MP4](https://github.com/user-attachments/assets/f6a005bf-3a7f-4735-90f0-41705f688acd) |
+| `09_refa2va`<br>中文女生切块控制 | `768×1344` | `3.0 s` / `22.2 s` | [reference.png](https://raw.githubusercontent.com/OpenSenseNova/SenseNova-Realita/main/examples/09_refa2va/reference.png) | [audio.wav](https://raw.githubusercontent.com/OpenSenseNova/SenseNova-Realita/main/examples/09_refa2va/audio.wav) | 上游未公开对应官方 MP4（原 README 演示为无关印度舞视频） |
 | `07_refa2va`<br>中文健身举哑铃 | `768×1344` | `3.0 s` / `20.1 s` | [reference.png](https://raw.githubusercontent.com/OpenSenseNova/SenseNova-Realita/main/examples/07_refa2va/reference.png) | [audio.wav](https://raw.githubusercontent.com/OpenSenseNova/SenseNova-Realita/main/examples/07_refa2va/audio.wav) | [r015-r005-dumbbell-color-refa2va.mp4](https://www.sensenova.ai/realita/media/r015-r005-dumbbell-color-refa2va.mp4) |
 | `25_refa2va`<br>滑雪粉发女孩 | `768×1344` | `6.0 s` / `60.4 s` | [reference.jpg](https://raw.githubusercontent.com/OpenSenseNova/SenseNova-Realita/main/examples/25_refa2va/reference.jpg) | [audio.wav](https://raw.githubusercontent.com/OpenSenseNova/SenseNova-Realita/main/examples/25_refa2va/audio.wav) | [README Skiing MP4](https://github.com/user-attachments/assets/fe7ca8b0-630c-4b35-a5e8-439e61dbed33) |
 | `10_refa2va`<br>2D 动漫中文角色 | `768×1344` | `3.0 s` / `14.4 s` | [reference.jpg](https://raw.githubusercontent.com/OpenSenseNova/SenseNova-Realita/main/examples/10_refa2va/reference.jpg) | [audio.wav](https://raw.githubusercontent.com/OpenSenseNova/SenseNova-Realita/main/examples/10_refa2va/audio.wav) | [README Illustrated MP4](https://github.com/user-attachments/assets/d0362eda-2d42-4474-a529-3ea1b1ab6366) |
-| `01_refa2va`<br>波兰语横屏口播 | `1344×768` | `4.5 s` / `60.4 s` | [reference.jpg](https://raw.githubusercontent.com/OpenSenseNova/SenseNova-Realita/main/examples/01_refa2va/reference.jpg) | [audio.wav](https://raw.githubusercontent.com/OpenSenseNova/SenseNova-Realita/main/examples/01_refa2va/audio.wav) | [README Polish MP4](https://github.com/user-attachments/assets/57eeffad-1192-47eb-9905-982a87a3e137) |
+| `01_refa2va`<br>波兰语横屏口播 | `1344×768` | `4.5 s` / `60.4 s` | [reference.jpg](https://raw.githubusercontent.com/OpenSenseNova/SenseNova-Realita/main/examples/01_refa2va/reference.jpg) | [audio.wav](https://raw.githubusercontent.com/OpenSenseNova/SenseNova-Realita/main/examples/01_refa2va/audio.wav) | 上游未公开对应官方 MP4（原 README 波兰语视频为另一人物） |
 | `05_refa2va`<br>哥伦布中文横屏 | `1344×768` | `3.0 s` / `20.1 s` | [reference.png](https://raw.githubusercontent.com/OpenSenseNova/SenseNova-Realita/main/examples/05_refa2va/reference.png) | [audio.wav](https://raw.githubusercontent.com/OpenSenseNova/SenseNova-Realita/main/examples/05_refa2va/audio.wav) | [r015-r005-columbus-refa2va.mp4](https://www.sensenova.ai/realita/media/r015-r005-columbus-refa2va.mp4) |
 
 > **说明**：`OpenSenseNova/SenseNova-Realita` 的 `examples/` 下另外还有 `02_refa2v`、`27_refa2v`、`29_refa2v` 等仅有输入（图+音频+Prompt）但未公开对应官方输出 MP4 的样本；上面 8 组是官网和 README 中已公开完整输入+输出对照的全部样本。
@@ -84,7 +84,7 @@
 ### 1. 下载 4090/5090 共用 H3 精简模型包（43.39 GiB）
 
 ```bash
-huggingface-cli download locraftapp/SenseNova-Realita-V1.0-Comfyui \
+huggingface-cli download locraftapp/h3-realtime \
   --local-dir ./SenseNova-Realita-V1.0-Comfyui
 ```
 

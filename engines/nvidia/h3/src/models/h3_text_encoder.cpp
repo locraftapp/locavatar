@@ -1,6 +1,7 @@
 #include "h3_text_encoder.h"
 #include "core/ops.h"
 #include "cuda/h3_kernels.h"
+#include "cuda/h3_nvfp4_gemm.h"
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <cuda_runtime.h>
@@ -10,9 +11,13 @@
 
 namespace h3 {
 H3TextEncoder::H3TextEncoder(const std::string& path) {
-    if (!weights_.load(path) || weights_.tensor_shape("model.layers.49.self_attn.q_proj.weight") != std::vector<int64_t>{8192, 5120} ||
-        weights_.tensor_shape("model.embed_tokens.weight") != std::vector<int64_t>{151936, 5120})
-        throw std::runtime_error("Expected H3 pruned Qwen3-VL-32B INT8 convrot text encoder");
+    if (!weights_.load(path) || weights_.tensor_shape("model.embed_tokens.weight") != std::vector<int64_t>{151936, 5120})
+        throw std::runtime_error("Expected H3 pruned Qwen3-VL-32B convrot text encoder");
+    const auto q_shape = weights_.tensor_shape("model.layers.49.self_attn.q_proj.weight");
+    const bool ok_i8 = (q_shape == std::vector<int64_t>{8192, 5120});
+    const bool ok_fp4 = (q_shape == std::vector<int64_t>{8192, 2560});
+    if (!ok_i8 && !ok_fp4)
+        throw std::runtime_error("Expected H3 pruned Qwen3-VL-32B INT8 or NVFP4 convrot text encoder");
 }
 void H3TextEncoder::set_weight_loading(const std::string& mode) {
     if (mode == "mmap") weights_.enable_mmap_cuda();
@@ -34,8 +39,21 @@ void H3TextEncoder::finish_prefault(std::future<uint64_t>& pending, bool ready_o
 Tensor H3TextEncoder::project(const Tensor& x, const std::string& prefix) {
     auto config = weights_.get_tensor(prefix + ".comfy_quant");
     const auto quant = nlohmann::json::parse(static_cast<const char*>(config.data()), static_cast<const char*>(config.data()) + config.size_bytes());
-    if (quant.value("format", "") != "int8_tensorwise" || !quant.value("convrot", false) || quant.value("convrot_groupsize", 0) != 256)
-        throw std::runtime_error("Unsupported Qwen projection quantization");
+    const std::string fmt = quant.value("format", "");
+    if (!quant.value("convrot", false) || quant.value("convrot_groupsize", 0) != 256)
+        throw std::runtime_error("Unsupported Qwen projection quantization (requires convrot_groupsize=256)");
+    if (fmt == "nvfp4") {
+        auto s2_t = weights_.get_tensor(prefix + ".weight_scale_2");
+        const float s2 = static_cast<const float*>(s2_t.data())[0];
+        return cuda::h3_convrot_linear_nvfp4_int8_tc(
+            x,
+            weights_.get_tensor_cuda(prefix + ".weight"),
+            weights_.get_tensor_cuda(prefix + ".weight_scale"),
+            s2,
+            Tensor());
+    }
+    if (fmt != "int8_tensorwise")
+        throw std::runtime_error("Unsupported Qwen projection quantization format: " + fmt);
     return cuda::convrot_linear(x, weights_.get_tensor_cuda(prefix + ".weight"), weights_.get_tensor_as_float(prefix + ".weight_scale").to_cuda());
 }
 Tensor H3TextEncoder::norm(const Tensor& x, const std::string& prefix) {

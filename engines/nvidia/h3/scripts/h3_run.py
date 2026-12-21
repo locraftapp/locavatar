@@ -5,7 +5,7 @@ Supports:
   - streaming (default): 17-frame causal KV-cache streaming via `h3_stream_daemon`
   - offline: full-window generation via `h3_generate`
 
-Models are loaded from `/mnt/WujieAITeam/private/zgp/locraft/locavatar/SenseNova-Realita-V1.0-Comfyui`
+Models are loaded from `models/h3-realtime` (or legacy `models/SenseNova-Realita-V1.0-Comfyui`)
 by default (override with `--models` or `LOCAVATAR_H3_MODELS`).
 """
 from __future__ import annotations
@@ -47,9 +47,8 @@ def find_binary(name: str, bin_dir: Path | None = None) -> Path:
     env_build = os.environ.get("LOCAVATAR_BUILD_DIR")
     if env_build:
         candidates.append(Path(env_build) / "bin" / name)
-    for rel in ("build/bin", "build-sm89/bin", "build-sm120/bin", "build-sm75/bin"):
+    for rel in ("build/bin", "build-sm89/bin", "build-sm89-h3/bin", "build-sm120/bin", "build-sm120-h3/bin", "build-sm75/bin"):
         candidates.append(REPO_ROOT / rel / name)
-    candidates.append(Path("/mnt/WujieAITeam/private/zgp/locraft/locavatar/build-sm89-h3/bin") / name)
     for c in candidates:
         if c.is_file() and os.access(c, os.X_OK):
             return c.resolve()
@@ -141,6 +140,9 @@ def build_request(args: argparse.Namespace, out: Path) -> tuple[Path, bool]:
     ra.prompt = args.prompt.strip()
     ra.ic = False
 
+    # MiniMax H3 ViT Video VAE is trained on 16x16 latent tiles (256x256 px) with tile-normalized RoPE.
+    auto_vae_tile = 16
+
     request: dict = {
         "prompt": args.prompt.strip(),
         "width": args.width,
@@ -158,7 +160,7 @@ def build_request(args: argparse.Namespace, out: Path) -> tuple[Path, bool]:
         "math_mode": math_mode,
         "attention_backend": args.attention_backend,
         "qwen_weight_loading": "mmap",
-        "video_vae_tile_size": 16,
+        "video_vae_tile_size": auto_vae_tile,
         "dit_weight_cache_mib": args.dit_weight_cache_mib,
         "dit_weight_cache_reserve_mib": args.dit_weight_cache_reserve_mib,
         "mlp_chunk_rows": args.mlp_chunk_rows,

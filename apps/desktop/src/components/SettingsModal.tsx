@@ -26,6 +26,9 @@ interface SettingsModalProps {
   onChangeEndpoint: (ep: string) => void;
   modelRoot: string;
   onChangeModelRoot: (next: string) => void;
+  h3ModelRoot: string;
+  onChangeH3ModelRoot: (next: string) => void;
+  onModelsChanged?: () => void;
   launcher: LauncherConfig;
   onChangeLauncher: (cfg: LauncherConfig) => void;
   llmModels: LlmModelConfig[];
@@ -49,6 +52,9 @@ export function SettingsModal({
   onChangeEndpoint,
   modelRoot,
   onChangeModelRoot,
+  h3ModelRoot,
+  onChangeH3ModelRoot,
+  onModelsChanged,
   launcher,
   onChangeLauncher,
   llmModels,
@@ -181,6 +187,11 @@ export function SettingsModal({
               locale={locale}
               modelRoot={modelRoot}
               onChangeModelRoot={onChangeModelRoot}
+              h3ModelRoot={h3ModelRoot}
+              onChangeH3ModelRoot={onChangeH3ModelRoot}
+              platform={platform}
+              onModelsChanged={onModelsChanged}
+              onOpenEngineSettings={() => setTab("engine")}
             />
           )}
 
@@ -355,6 +366,8 @@ export function SettingsModal({
               endpoint={endpoint}
               onChangeEndpoint={onChangeEndpoint}
               modelRoot={modelRoot}
+              h3ModelRoot={h3ModelRoot}
+              onChangeH3ModelRoot={onChangeH3ModelRoot}
               launcher={launcher}
               onChangeLauncher={onChangeLauncher}
             />

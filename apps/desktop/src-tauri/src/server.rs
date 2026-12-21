@@ -1,6 +1,7 @@
 use crate::asr::SenseVoiceAsr;
 use crate::llm::{compose_reply, test_llm_connection, DialogueConfig};
-use crate::portrait::{available_sizes, fit_portrait, parse_size_preset};
+use crate::local_dialogue;
+use crate::portrait::{available_sizes, fit_portrait, UpscalerCheck, parse_size_preset, DEFAULT_SIZE};
 use crate::tts::{encode_wav_stereo_48k, MossTts, VoiceInfo, TTS_SAMPLE_RATE};
 use crate::vad::{SileroVad, VAD_CHUNK};
 use crate::worker::NativeWorker;
@@ -12,8 +13,9 @@ use axum::routing::{get, post};
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -27,9 +29,24 @@ const CROSSFADE_FRAMES: usize = 5;
 #[derive(Clone)]
 pub struct EnginePaths {
     pub engine_path: PathBuf,
+    pub h3_engine_path: Option<PathBuf>,
+    pub h3_worker_script: Option<PathBuf>,
+    pub h3_model_root: PathBuf,
     pub model_root: PathBuf,
     pub image_path: PathBuf,
     pub work_dir: PathBuf,
+    pub initial_video_engine: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct VideoEngineOption {
+    pub key: String,
+    pub name: String,
+    pub available: bool,
+    pub models_ready: bool,
+    pub binary_ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -48,6 +65,8 @@ pub struct StatusSnapshot {
     pub output_height: u32,
     pub voices: Vec<VoiceInfo>,
     pub voice: String,
+    pub video_engine: String,
+    pub video_engines: Vec<VideoEngineOption>,
     pub server_clock_ms: u128,
 }
 
@@ -63,6 +82,27 @@ struct CloneDraft {
     duration_s: f64,
 }
 
+// A receipt identifies bytes actually applied, not a mutable source path.
+// It lives under the same exclusive lease as portrait changes and calls.
+#[derive(PartialEq, Eq)]
+struct AppliedPortrait {
+    source: [u8; 32],
+    size: String,
+    fit: String,
+    native: bool,
+}
+
+impl AppliedPortrait {
+    fn new(bytes: &[u8], size: &str, fit: &str, native: bool) -> Self {
+        Self {
+            source: Sha256::digest(bytes).into(),
+            size: size.into(),
+            fit: fit.into(),
+            native,
+        }
+    }
+}
+
 pub struct NativeEngineState {
     pub paths: EnginePaths,
     pub phase: RwLock<String>,
@@ -73,41 +113,141 @@ pub struct NativeEngineState {
     pub output_dims: RwLock<(u32, u32)>,
     pub portrait_png: RwLock<PathBuf>,
     pub current_voice: RwLock<String>,
+    pub video_engine: RwLock<String>,
     pub worker: Mutex<Option<NativeWorker>>,
     pub tts: Mutex<Option<MossTts>>,
     pub asr: Mutex<Option<SenseVoiceAsr>>,
     pub vad_path: PathBuf,
     pub idle_loop: RwLock<Option<RenderedClip>>,
     pub clone_drafts: Mutex<HashMap<String, CloneDraft>>,
-    pub active_session: AtomicBool,
     pub next_req_id: AtomicU64,
     pub logs: Mutex<Vec<String>>,
+    video_lease: Arc<Mutex<Option<AppliedPortrait>>>,
+    upscaler: UpscalerCheck,
 }
 
 impl NativeEngineState {
     pub fn new(paths: EnginePaths) -> Arc<Self> {
         let vad_path = paths.model_root.join("vad").join("silero_vad.onnx");
         let portrait_png = paths.work_dir.join("portrait_fitted.png");
+        let initial_engine = if paths.initial_video_engine == "h3" {
+            "h3".to_string()
+        } else {
+            "vidu-s3".to_string()
+        };
         Arc::new(Self {
             paths,
             phase: RwLock::new("loading".to_string()),
             error: RwLock::new(None),
-            size: RwLock::new("288x2".to_string()),
+            // Installing NanoVSR exposes the option; only an explicit choice
+            // may opt out of the faster native-resident path.
+            size: RwLock::new(DEFAULT_SIZE.to_string()),
             fit: RwLock::new("pad".to_string()),
             avatar_dims: RwLock::new((288, 512)),
-            output_dims: RwLock::new((576, 1024)),
+            output_dims: RwLock::new((288, 512)),
             portrait_png: RwLock::new(portrait_png),
             current_voice: RwLock::new(String::new()),
+            video_engine: RwLock::new(initial_engine),
             worker: Mutex::new(None),
             tts: Mutex::new(None),
             asr: Mutex::new(None),
             vad_path,
             idle_loop: RwLock::new(None),
             clone_drafts: Mutex::new(HashMap::new()),
-            active_session: AtomicBool::new(false),
             next_req_id: AtomicU64::new(1),
             logs: Mutex::new(Vec::new()),
+            video_lease: Arc::new(Mutex::new(None)),
+            upscaler: UpscalerCheck::default(),
         })
+    }
+
+    pub fn video_engine_catalog(&self) -> Vec<VideoEngineOption> {
+        let s3_binary = self.paths.engine_path.is_file();
+        let s3_models = self.paths.model_root.join("avatar-mini-int4.json").is_file()
+            && self.paths.model_root.join("diffusion_models").is_dir();
+        let s3_available = s3_binary && s3_models;
+        let s3_reason = if s3_available {
+            None
+        } else if !s3_binary {
+            Some("vidu_generate binary not found".to_string())
+        } else {
+            Some("Vidu S3 weights not downloaded".to_string())
+        };
+
+        let h3_models = crate::models::h3_core_ready(&self.paths.h3_model_root);
+        let h3_binary = self
+            .paths
+            .h3_engine_path
+            .as_ref()
+            .is_some_and(|p| p.is_file())
+            && self
+                .paths
+                .h3_worker_script
+                .as_ref()
+                .is_some_and(|p| p.is_file());
+        let h3_available = h3_binary && h3_models;
+        let h3_reason = if h3_available {
+            None
+        } else if !h3_models && !h3_binary {
+            Some("Realita H3 weights and h3_stream_daemon engine are not installed".to_string())
+        } else if !h3_models {
+            Some("Realita H3 models not downloaded — install in Settings → Models".to_string())
+        } else {
+            Some("h3_stream_daemon engine binary not found — configure in Settings → Engine".to_string())
+        };
+
+        vec![
+            VideoEngineOption {
+                key: "vidu-s3".to_string(),
+                name: "Vidu S3 Avatar Mini".to_string(),
+                available: s3_available,
+                models_ready: s3_models,
+                binary_ready: s3_binary,
+                reason: s3_reason,
+            },
+            VideoEngineOption {
+                key: "h3".to_string(),
+                name: "SenseNova-Realita (H3)".to_string(),
+                available: h3_available,
+                models_ready: h3_models,
+                binary_ready: h3_binary,
+                reason: h3_reason,
+            },
+        ]
+    }
+
+    fn resolve_python_bin(&self) -> PathBuf {
+        if let Some(env_py) = std::env::var_os("LOCAVATAR_PYTHON").filter(|v| !v.is_empty()) {
+            return PathBuf::from(env_py);
+        }
+        if let Some(script) = &self.paths.h3_worker_script {
+            if let Some(repo_root) = script.ancestors().nth(5) {
+                for candidate in [
+                    repo_root.join(".venv").join("Scripts").join("python.exe"),
+                    repo_root.join(".venv").join("bin").join("python"),
+                ] {
+                    if candidate.is_file() {
+                        return candidate;
+                    }
+                }
+            }
+        }
+        if cfg!(target_os = "windows") {
+            PathBuf::from("python")
+        } else {
+            PathBuf::from("python3")
+        }
+    }
+
+    fn engine_binary_ready(&self, engine: &str) -> bool {
+        match engine {
+            "h3" => {
+                crate::models::h3_core_ready(&self.paths.h3_model_root)
+                    && self.paths.h3_engine_path.as_ref().is_some_and(|p| p.is_file())
+                    && self.paths.h3_worker_script.as_ref().is_some_and(|p| p.is_file())
+            }
+            _ => self.paths.engine_path.is_file(),
+        }
     }
 
     pub async fn log(&self, msg: impl Into<String>) {
@@ -119,59 +259,179 @@ impl NativeEngineState {
         g.push(s);
     }
 
+    async fn spawn_video(&self, image: PathBuf, dims: (u32, u32), scale: u32) -> Result<NativeWorker, String> {
+        let engine = self.video_engine.read().await.clone();
+        self.spawn_video_for(&engine, image, dims, scale).await
+    }
+
+    async fn spawn_video_for(&self, engine: &str, image: PathBuf, dims: (u32, u32), scale: u32) -> Result<NativeWorker, String> {
+        let paths = self.paths.clone();
+        if engine == "h3" {
+            if !crate::models::h3_core_ready(&paths.h3_model_root) {
+                return Err(format!(
+                    "Realita H3 models are incomplete under {}. Download them in Settings → Models.",
+                    paths.h3_model_root.display()
+                ));
+            }
+            let daemon_bin = paths
+                .h3_engine_path
+                .clone()
+                .filter(|p| p.is_file())
+                .ok_or_else(|| "h3_stream_daemon binary not found; configure its path in Settings → Engine.".to_string())?;
+            let worker_script = paths
+                .h3_worker_script
+                .clone()
+                .filter(|p| p.is_file())
+                .ok_or_else(|| "h3_live_worker.py not found in repository.".to_string())?;
+            let python_bin = self.resolve_python_bin();
+            return tokio::task::spawn_blocking(move || {
+                NativeWorker::spawn_h3(
+                    &python_bin,
+                    &worker_script,
+                    &daemon_bin,
+                    &paths.h3_model_root,
+                    &paths.model_root,
+                    &image,
+                    &paths.work_dir,
+                    dims.0,
+                    dims.1,
+                    scale,
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+
+        tokio::task::spawn_blocking(move || {
+            NativeWorker::spawn(&paths.engine_path, &paths.model_root, &image, &paths.work_dir,
+                dims.0, dims.1, scale, &[])
+        }).await.map_err(|e| e.to_string())?
+    }
+
+    // Updates run under video_lease. The committed PNG, sizes and idle buffers
+    // are untouched until the candidate is ready. Only one CUDA process fits.
+    async fn recover_portrait(&self, restart_native: bool, error: String) -> Response {
+        let mut message = error;
+        if restart_native {
+            let previous = self.portrait_png.read().await.clone();
+            let dims = *self.avatar_dims.read().await;
+            let scale = parse_size_preset(&self.size.read().await).expect("applied preset").1;
+            match self.spawn_video(previous, dims, scale).await {
+                Ok(worker) => {
+                    *self.worker.lock().await = Some(worker);
+                    self.log(format!("Restored previous portrait after failed update: {message}")).await;
+                    *self.phase.write().await = "ready".into();
+                    return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
+                }
+                Err(reason) => message.push_str(&format!("; could not restore previous worker: {reason}")),
+            }
+        }
+        *self.error.write().await = Some(message.clone());
+        *self.phase.write().await = "error".into();
+        (StatusCode::INTERNAL_SERVER_ERROR, message).into_response()
+    }
+
+    async fn can_reuse_portrait(&self, receipt: &AppliedPortrait) -> bool {
+        if self.phase.read().await.as_str() != "ready"
+            || self.error.read().await.is_some()
+            || !self.portrait_png.read().await.is_file()
+        {
+            return false;
+        }
+        let mut guard = self.worker.lock().await;
+        match guard.as_mut() {
+            None => !receipt.native,
+            Some(worker) => {
+                receipt.native && worker.is_alive()
+                    && (worker.width, worker.height) == *self.output_dims.read().await
+                    && self.idle_loop.read().await.as_ref().is_some_and(|clip| !clip.frames_rgb.is_empty())
+            }
+        }
+    }
+
     pub async fn initialize(&self) -> Result<(), String> {
+        let mut applied = self.video_lease.lock().await;
         *self.phase.write().await = "loading".to_string();
         *self.error.write().await = None;
 
         std::fs::create_dir_all(&self.paths.work_dir).map_err(|e| e.to_string())?;
-        let src_bytes = std::fs::read(&self.paths.image_path)
-            .map_err(|e| format!("Read default portrait failed: {}", e))?;
         let size = self.size.read().await.clone();
         let fit = self.fit.read().await.clone();
         let out_png = self.paths.work_dir.join("portrait_fitted.png");
-
-        let (aw, ah, ow, oh) = fit_portrait(&src_bytes, &out_png, &size, &fit)?;
+        let saved = self.paths.work_dir.join("applied_portrait.bin");
+        let fitted = std::fs::read(&saved)
+            .ok()
+            .and_then(|p| fit_portrait(&p, &out_png, &size, &fit).ok().map(|dims| (p, dims)));
+        let (src, (aw, ah, ow, oh)) = match fitted {
+            Some(valid) => valid,
+            None => {
+                let src = std::fs::read(&self.paths.image_path)
+                    .map_err(|e| format!("Read default portrait failed: {}", e))?;
+                let dims = fit_portrait(&src, &out_png, &size, &fit)?;
+                (src, dims)
+            }
+        };
+        let active_engine = {
+            let requested = self.video_engine.read().await.clone();
+            if requested == "h3" && !self.engine_binary_ready("h3") && self.engine_binary_ready("vidu-s3") {
+                *self.video_engine.write().await = "vidu-s3".to_string();
+                "vidu-s3".to_string()
+            } else {
+                requested
+            }
+        };
+        let receipt = AppliedPortrait::new(&src, &size, &fit, self.engine_binary_ready(&active_engine));
+        drop(src);
         *self.avatar_dims.write().await = (aw, ah);
         *self.output_dims.write().await = (ow, oh);
         *self.portrait_png.write().await = out_png.clone();
 
         let (_, scale) = parse_size_preset(&size)?;
-        self.log(format!("Spawning native vidu_generate worker ({}x{}, scale={})", aw, ah, scale)).await;
+        // The native video engine is optional: without it the app still runs,
+        // with TTS/ASR available and video generation disabled.
+        if receipt.native {
+            self.log(format!("Spawning native {active_engine} worker ({}x{}, scale={})", aw, ah, scale)).await;
 
-        let worker = NativeWorker::spawn(
-            &self.paths.engine_path,
-            &self.paths.model_root,
-            &out_png,
-            &self.paths.work_dir,
-            aw,
-            ah,
-            scale,
-            &[],
-        )?;
-        let w_w = worker.width;
-        let w_h = worker.height;
-        *self.output_dims.write().await = (w_w, w_h);
-        *self.worker.lock().await = Some(worker);
+            let worker = self.spawn_video_for(&active_engine, out_png.clone(), (aw, ah), scale).await?;
+            let w_w = worker.width;
+            let w_h = worker.height;
+            *self.output_dims.write().await = (w_w, w_h);
+            *self.worker.lock().await = Some(worker);
 
-        *self.phase.write().await = "generating_idle".to_string();
-        self.log("Rendering 3 idle loop clips...").await;
-        let idle = self.generate_idle_loop(w_w, w_h).await?;
-        *self.idle_loop.write().await = Some(idle);
+            *self.phase.write().await = "generating_idle".to_string();
+            self.log("Rendering idle loop clips...").await;
+            let idle = self.generate_idle_loop(w_w, w_h).await?;
+            *self.idle_loop.write().await = Some(idle);
+        } else {
+            self.log(format!("{active_engine} engine not found: video disabled, audio-only mode.")).await;
+        }
 
         let moss_dir = self.paths.model_root.join("tts").join("moss-tts-nano-onnx");
         let voices_dir = self.paths.work_dir.join("voices");
         self.log("Loading MOSS-TTS-Nano ONNX...").await;
-        let tts = MossTts::load(&moss_dir, &voices_dir)?;
-        *self.current_voice.write().await = tts.default_voice.clone();
-        *self.tts.lock().await = Some(tts);
+        match tokio::task::spawn_blocking(move || MossTts::load(&moss_dir, &voices_dir)).await {
+            Ok(Ok(tts)) => {
+                *self.current_voice.write().await = tts.default_voice.clone();
+                *self.tts.lock().await = Some(tts);
+            }
+            Ok(Err(error)) => self.log(format!("TTS unavailable; text can still reply: {error}")).await,
+            Err(error) => self.log(format!("TTS initialization task failed: {error}")).await,
+        }
 
-        let asr_dir = self.paths.model_root.join("asr").join("sensevoice-small-int8");
-        self.log("Loading SenseVoice ASR ONNX...").await;
-        let asr = SenseVoiceAsr::load(&asr_dir)?;
-        *self.asr.lock().await = Some(asr);
-
+        *applied = Some(receipt);
         *self.phase.write().await = "ready".to_string();
         self.log("LocAvatar native engine ready.").await;
+        Ok(())
+    }
+
+    async fn ensure_voice_asr(&self) -> Result<(), String> {
+        let mut asr = self.asr.lock().await;
+        if asr.is_none() {
+            let dir = self.paths.model_root.join("asr").join("sensevoice-small-int8");
+            *asr = Some(tokio::task::spawn_blocking(move || SenseVoiceAsr::load(&dir))
+                .await
+                .map_err(|e| e.to_string())??);
+        }
         Ok(())
     }
 
@@ -180,8 +440,46 @@ impl NativeEngineState {
         let frame_rgb_bytes = (width * height * 3) as usize;
         let frame_pcm_bytes = 8000usize;
 
+        let active_engine = self.video_engine.read().await.clone();
         let mut worker_guard = self.worker.lock().await;
         let worker = worker_guard.as_mut().ok_or("Worker not running")?;
+
+        if active_engine == "h3" {
+            // Single seamless ping-pong clip for Realita H3 (matching vidu_live.py).
+            let id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+            let mut rgbs = Vec::new();
+            let mut pcms = Vec::new();
+            worker.render_stream(id, 3.0, true, IDLE_SEEDS[0], None, |chunk| {
+                for f in 0..chunk.count {
+                    let r0 = f * frame_rgb_bytes;
+                    let r1 = r0 + frame_rgb_bytes;
+                    if r1 <= chunk.rgb.len() {
+                        rgbs.push(chunk.rgb[r0..r1].to_vec());
+                    }
+                    let p0 = f * frame_pcm_bytes;
+                    let p1 = p0 + frame_pcm_bytes;
+                    if p1 <= chunk.pcm.len() {
+                        pcms.push(chunk.pcm[p0..p1].to_vec());
+                    } else {
+                        pcms.push(vec![0u8; frame_pcm_bytes]);
+                    }
+                }
+                Ok(())
+            })?;
+            let n = rgbs.len();
+            if n > 2 {
+                let mut rev_rgb: Vec<Vec<u8>> = rgbs[1..n - 1].iter().rev().cloned().collect();
+                let rev_pcm = vec![vec![0u8; frame_pcm_bytes]; rev_rgb.len()];
+                rgbs.append(&mut rev_rgb);
+                pcms.extend(rev_pcm);
+            }
+            return Ok(RenderedClip {
+                width,
+                height,
+                frames_rgb: rgbs,
+                frames_pcm: pcms,
+            });
+        }
 
         for seed in IDLE_SEEDS {
             let id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
@@ -209,36 +507,7 @@ impl NativeEngineState {
             }
         }
 
-        let mut merged_rgb = Vec::new();
-        let mut merged_pcm = Vec::new();
-        for (idx, (rgbs, pcms)) in clips.iter().enumerate() {
-            let body_end = rgbs.len().saturating_sub(CROSSFADE_FRAMES);
-            for f in CROSSFADE_FRAMES..body_end {
-                merged_rgb.push(rgbs[f].clone());
-                merged_pcm.push(pcms[f].clone());
-            }
-            let next_clip = &clips[(idx + 1) % clips.len()];
-            for k in 0..CROSSFADE_FRAMES {
-                let alpha = (k + 1) as f32 / (CROSSFADE_FRAMES + 1) as f32;
-                let tail = &rgbs[body_end + k];
-                let head = &next_clip.0[k];
-                let mut blended = vec![0u8; tail.len()];
-                for i in 0..tail.len() {
-                    blended[i] = ((1.0 - alpha) * (tail[i] as f32) + alpha * (head[i] as f32))
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
-                }
-                merged_rgb.push(blended);
-                merged_pcm.push(vec![0u8; frame_pcm_bytes]);
-            }
-        }
-
-        Ok(RenderedClip {
-            width,
-            height,
-            frames_rgb: merged_rgb,
-            frames_pcm: merged_pcm,
-        })
+        Ok(merge_idle_clips(clips, width, height))
     }
 
     pub async fn status_snapshot(&self) -> StatusSnapshot {
@@ -262,9 +531,10 @@ impl NativeEngineState {
             phase,
             error,
             languages: vec!["zh".to_string(), "en".to_string()],
-            busy: self.active_session.load(Ordering::Relaxed),
+            busy: self.video_lease.try_lock().is_err(),
             configured_dialogue: false,
-            sizes: available_sizes().into_iter().map(String::from).collect(),
+            sizes: available_sizes(self.upscaler.available(&self.paths.model_root, false))
+                .into_iter().map(String::from).collect(),
             size,
             fit,
             avatar_width: aw,
@@ -273,8 +543,52 @@ impl NativeEngineState {
             output_height: oh,
             voices,
             voice,
+            video_engine: self.video_engine.read().await.clone(),
+            video_engines: self.video_engine_catalog(),
             server_clock_ms: now_ms,
         }
+    }
+}
+
+fn merge_idle_clips(
+    mut clips: Vec<(Vec<Vec<u8>>, Vec<Vec<u8>>)>,
+    width: u32,
+    height: u32,
+) -> RenderedClip {
+    let frame_pcm_bytes = 8000usize;
+    let mut merged_rgb = Vec::new();
+    let mut merged_pcm = Vec::new();
+    for idx in 0..clips.len() {
+        let (rgbs, pcms) = &mut clips[idx];
+        let body_end = rgbs.len().saturating_sub(CROSSFADE_FRAMES);
+        for f in CROSSFADE_FRAMES..body_end {
+            // Only the untouched head and tail participate in the blend.
+            // Transfer the body buffers directly instead of cloning every frame.
+            merged_rgb.push(std::mem::take(&mut rgbs[f]));
+            merged_pcm.push(std::mem::take(&mut pcms[f]));
+        }
+        let rgbs = &clips[idx].0;
+        let next_clip = &clips[(idx + 1) % clips.len()];
+        for k in 0..CROSSFADE_FRAMES {
+            let alpha = (k + 1) as f32 / (CROSSFADE_FRAMES + 1) as f32;
+            let tail = &rgbs[body_end + k];
+            let head = &next_clip.0[k];
+            let mut blended = vec![0u8; tail.len()];
+            for i in 0..tail.len() {
+                blended[i] = ((1.0 - alpha) * (tail[i] as f32) + alpha * (head[i] as f32))
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+            merged_rgb.push(blended);
+            merged_pcm.push(vec![0u8; frame_pcm_bytes]);
+        }
+    }
+
+    RenderedClip {
+        width,
+        height,
+        frames_rgb: merged_rgb,
+        frames_pcm: merged_pcm,
     }
 }
 
@@ -283,12 +597,17 @@ pub async fn start_http_server(state: Arc<NativeEngineState>, port: u16) -> Resu
         .route("/api/avatar-live/status", get(handle_status))
         .route("/api/avatar-live/poster", get(handle_poster))
         .route("/api/avatar-live/portrait", post(handle_portrait))
+        .route("/api/avatar-live/engine", post(handle_engine))
         .route("/api/avatar-live/voice", post(handle_voice))
         .route("/api/avatar-live/voice/clone", post(handle_voice_clone))
         .route("/api/avatar-live/voice/preview", post(handle_voice_preview))
         .route("/api/avatar-live/voice/save", post(handle_voice_save))
         .route("/api/avatar-live/llm/test", post(handle_llm_test))
         .route("/api/avatar-live/native-ws", get(handle_native_ws))
+        .route("/api/tryon/status", get(handle_tryon_status))
+        .route("/api/tryon/run", post(handle_tryon_run))
+        .route("/api/swap/status", get(handle_swap_status))
+        .route("/api/swap/run", post(handle_swap_run))
         .layer(DefaultBodyLimit::max(24 * 1024 * 1024))
         .layer(CorsLayer::permissive())
         .with_state(state);
@@ -308,8 +627,15 @@ async fn handle_status(State(st): State<Arc<NativeEngineState>>) -> Json<StatusS
 async fn handle_poster(State(st): State<Arc<NativeEngineState>>) -> Response {
     let p = st.portrait_png.read().await.clone();
     match tokio::fs::read(&p).await {
-        Ok(bytes) => ([(header::CONTENT_TYPE, "image/png")], bytes).into_response(),
-        Err(_) => (StatusCode::NOT_FOUND, "Poster not found").into_response(),
+        Ok(bytes) => (
+            [(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "no-store")],
+            bytes,
+        ).into_response(),
+        Err(_) => (
+            StatusCode::NOT_FOUND,
+            [(header::CACHE_CONTROL, "no-store")],
+            "Poster not found",
+        ).into_response(),
     }
 }
 
@@ -317,83 +643,213 @@ async fn handle_portrait(
     State(st): State<Arc<NativeEngineState>>,
     mut mp: Multipart,
 ) -> Response {
+    let Ok(mut applied) = st.video_lease.try_lock() else {
+        return (StatusCode::CONFLICT, "A call or portrait update is already active").into_response();
+    };
+    if !matches!(st.phase.read().await.as_str(), "ready" | "error") {
+        return (StatusCode::CONFLICT, "Wait for the desktop to be ready and stop any active call").into_response();
+    }
     let mut size = st.size.read().await.clone();
     let mut fit = st.fit.read().await.clone();
-    let mut file_bytes: Option<Vec<u8>> = None;
-
-    while let Ok(Some(field)) = mp.next_field().await {
-        let name = field.name().unwrap_or_default().to_string();
-        if name == "size" {
-            if let Ok(v) = field.text().await {
-                size = v;
-            }
-        } else if name == "fit" {
-            if let Ok(v) = field.text().await {
-                fit = v;
-            }
-        } else if name == "portrait" {
-            if let Ok(b) = field.bytes().await {
-                file_bytes = Some(b.to_vec());
-            }
+    let mut upload: Option<Vec<u8>> = None;
+    loop {
+        let field = match mp.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        };
+        match field.name().unwrap_or_default() {
+            "size" => match field.text().await {
+                Ok(v) => size = v,
+                Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+            },
+            "fit" => match field.text().await {
+                Ok(v) => fit = v,
+                Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+            },
+            "portrait" => match field.bytes().await {
+                Ok(v) if !v.is_empty() => upload = Some(v.to_vec()),
+                Ok(_) => return (StatusCode::BAD_REQUEST, "Portrait file is empty").into_response(),
+                Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+            },
+            _ => {}
         }
     }
 
-    let src = match file_bytes {
-        Some(b) if !b.is_empty() => b,
-        _ => match std::fs::read(&st.paths.image_path) {
-            Ok(b) => b,
+    if !matches!(fit.as_str(), "pad" | "crop") {
+        return (StatusCode::BAD_REQUEST, "Unknown portrait fit").into_response();
+    }
+    // Validate the optional small weight before stopping a good CUDA process.
+    let allow_upscale = size.ends_with("x2") && st.upscaler.available(&st.paths.model_root, true);
+    if !available_sizes(allow_upscale).contains(&size.as_str()) {
+        return (StatusCode::BAD_REQUEST, "This size needs a supported local preset and installed upscaler").into_response();
+    }
+    let (_, scale) = parse_size_preset(&size).expect("configured portrait size");
+    let saved = st.paths.work_dir.join("applied_portrait.bin");
+    let is_upload = upload.is_some();
+    let src = match upload {
+        Some(bytes) => bytes,
+        None => match std::fs::read(&saved).or_else(|_| std::fs::read(&st.paths.image_path)) {
+            Ok(bytes) => bytes,
             Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
         },
     };
 
-    if let Err(e) = std::fs::write(st.paths.work_dir.join("uploaded_source.bin"), &src) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    let active_engine = st.video_engine.read().await.clone();
+    let receipt = AppliedPortrait::new(&src, &size, &fit, st.engine_binary_ready(&active_engine));
+    if applied.as_ref() == Some(&receipt) && st.can_reuse_portrait(&receipt).await {
+        return Json(serde_json::json!({
+            "size": size, "fit": fit, "phase": "ready", "unchanged": true
+        })).into_response();
     }
 
-    *st.size.write().await = size.clone();
-    *st.fit.write().await = fit.clone();
-    *st.phase.write().await = "loading".to_string();
-
-    let out_png = st.paths.work_dir.join("portrait_fitted.png");
+    // Stage and validate geometry before changing any live state. A rejected
+    // image must not poison the currently running model or its saved portrait.
+    let revision = st.next_req_id.fetch_add(1, Ordering::Relaxed);
+    let out_png = st.paths.work_dir.join(format!("portrait_fitted-{revision}.png"));
     let (aw, ah, ow, oh) = match fit_portrait(&src, &out_png, &size, &fit) {
         Ok(dims) => dims,
-        Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
-    };
-    *st.avatar_dims.write().await = (aw, ah);
-    *st.output_dims.write().await = (ow, oh);
-    *st.portrait_png.write().await = out_png.clone();
-
-    // Restart worker with new portrait size
-    *st.worker.lock().await = None;
-    let (_, scale) = parse_size_preset(&size).unwrap_or((288, 2));
-    match NativeWorker::spawn(
-        &st.paths.engine_path,
-        &st.paths.model_root,
-        &out_png,
-        &st.paths.work_dir,
-        aw,
-        ah,
-        scale,
-        &[],
-    ) {
-        Ok(w) => {
-            let ww = w.width;
-            let wh = w.height;
-            *st.output_dims.write().await = (ww, wh);
-            *st.worker.lock().await = Some(w);
-            *st.phase.write().await = "generating_idle".to_string();
-            if let Ok(idle) = st.generate_idle_loop(ww, wh).await {
-                *st.idle_loop.write().await = Some(idle);
-            }
-            *st.phase.write().await = "ready".to_string();
-            Json(serde_json::json!({ "size": size, "fit": fit, "phase": "ready" })).into_response()
-        }
         Err(e) => {
-            *st.phase.write().await = "error".to_string();
-            *st.error.write().await = Some(e.clone());
-            (StatusCode::INTERNAL_SERVER_ERROR, e).into_response()
+            let _ = std::fs::remove_file(&out_png);
+            return (StatusCode::BAD_REQUEST, e).into_response();
+        }
+    };
+
+    *st.phase.write().await = "loading".to_string();
+    *st.error.write().await = None;
+    // Dropping NativeWorker synchronously kills and waits for the old PID.
+    let restart_native = st.worker.lock().await.take().is_some();
+    let worker = if receipt.native {
+        match st.spawn_video(out_png.clone(), (aw, ah), scale).await {
+            Ok(worker) => Some(worker),
+            Err(e) => {
+                let _ = std::fs::remove_file(&out_png);
+                return st.recover_portrait(restart_native, e).await;
+            }
+        }
+    } else { None };
+
+    if is_upload {
+        let scratch = st.paths.work_dir.join(format!("applied_portrait-{revision}.tmp"));
+        if let Err(e) = std::fs::write(&scratch, &src).and_then(|_| std::fs::rename(&scratch, &saved)) {
+            drop(worker);
+            let _ = std::fs::remove_file(&scratch);
+            let _ = std::fs::remove_file(&out_png);
+            return st.recover_portrait(restart_native, format!("Could not save portrait: {e}")).await;
         }
     }
+    let (width, height) = worker.as_ref().map(|w| (w.width, w.height)).unwrap_or((ow, oh));
+    let native = worker.is_some();
+    *st.idle_loop.write().await = None;
+    *st.worker.lock().await = worker;
+    *st.size.write().await = size.clone();
+    *st.fit.write().await = fit.clone();
+    *st.avatar_dims.write().await = (aw, ah);
+    *st.output_dims.write().await = (width, height);
+    let previous = std::mem::replace(&mut *st.portrait_png.write().await, out_png.clone());
+    if previous != out_png && previous.parent() == Some(st.paths.work_dir.as_path()) {
+        let _ = std::fs::remove_file(previous);
+    }
+
+    if native {
+        *st.phase.write().await = "generating_idle".to_string();
+        match st.generate_idle_loop(width, height).await {
+            Ok(idle) => *st.idle_loop.write().await = Some(idle),
+            Err(e) => st.log(format!("Idle animation unavailable; using the applied portrait: {e}")).await,
+        }
+    }
+    *applied = Some(receipt);
+    *st.phase.write().await = "ready".to_string();
+    Json(serde_json::json!({
+        "size": size, "fit": fit, "phase": "ready", "unchanged": false
+    })).into_response()
+}
+
+#[derive(Deserialize)]
+struct EngineSwitchReq {
+    engine: String,
+}
+
+async fn handle_engine(
+    State(st): State<Arc<NativeEngineState>>,
+    Json(req): Json<EngineSwitchReq>,
+) -> Response {
+    let target = req.engine.trim().to_string();
+    let catalog = st.video_engine_catalog();
+    let Some(entry) = catalog.iter().find(|item| item.key == target) else {
+        return (StatusCode::BAD_REQUEST, format!("Unsupported video engine: {target}")).into_response();
+    };
+    if !entry.available {
+        let detail = entry
+            .reason
+            .clone()
+            .unwrap_or_else(|| format!("Video engine '{target}' is not available"));
+        return (StatusCode::BAD_REQUEST, detail).into_response();
+    }
+
+    let Ok(mut applied) = st.video_lease.try_lock() else {
+        return (StatusCode::CONFLICT, "A call or portrait update is already active").into_response();
+    };
+    if !matches!(st.phase.read().await.as_str(), "ready" | "error") {
+        return (StatusCode::CONFLICT, "Wait for the desktop to be ready and stop any active call").into_response();
+    }
+
+    let previous_engine = st.video_engine.read().await.clone();
+    if previous_engine == target && st.phase.read().await.as_str() == "ready" {
+        let alive = st.worker.lock().await.as_mut().is_some_and(|w| w.is_alive());
+        if alive {
+            return Json(serde_json::json!({
+                "video_engine": target,
+                "phase": "ready",
+                "unchanged": true
+            }))
+            .into_response();
+        }
+    }
+
+    let portrait_png = st.portrait_png.read().await.clone();
+    let dims = *st.avatar_dims.read().await;
+    let size = st.size.read().await.clone();
+    let fit = st.fit.read().await.clone();
+    let scale = parse_size_preset(&size).map(|(_, s)| s).unwrap_or(1);
+
+    st.log(format!("Switching avatar video engine: {previous_engine} -> {target}")).await;
+    *st.phase.write().await = "loading".to_string();
+    *st.error.write().await = None;
+    let had_worker = st.worker.lock().await.take().is_some();
+
+    let worker = match st.spawn_video_for(&target, portrait_png.clone(), dims, scale).await {
+        Ok(w) => w,
+        Err(err) => {
+            *st.video_engine.write().await = previous_engine;
+            return st.recover_portrait(had_worker, err).await;
+        }
+    };
+
+    let (width, height) = (worker.width, worker.height);
+    *st.video_engine.write().await = target.clone();
+    *st.output_dims.write().await = (width, height);
+    *st.idle_loop.write().await = None;
+    *st.worker.lock().await = Some(worker);
+
+    *st.phase.write().await = "generating_idle".to_string();
+    match st.generate_idle_loop(width, height).await {
+        Ok(idle) => *st.idle_loop.write().await = Some(idle),
+        Err(e) => st.log(format!("Idle animation unavailable after switching to {target}: {e}")).await,
+    }
+    if let Ok(src) = std::fs::read(st.paths.work_dir.join("applied_portrait.bin"))
+        .or_else(|_| std::fs::read(&st.paths.image_path))
+    {
+        *applied = Some(AppliedPortrait::new(&src, &size, &fit, true));
+    }
+    *st.phase.write().await = "ready".to_string();
+    st.log(format!("Switched avatar video engine to {target}.")).await;
+    Json(serde_json::json!({
+        "video_engine": target,
+        "phase": "ready",
+        "unchanged": false
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -551,6 +1007,70 @@ async fn handle_llm_test(Json(cfg): Json<DialogueConfig>) -> Response {
     }
 }
 
+async fn handle_tryon_status(State(st): State<Arc<NativeEngineState>>) -> Response {
+    let vsr_available = st.upscaler.available(&st.paths.model_root, false);
+    Json(serde_json::json!({
+        "available": false,
+        "busy": false,
+        "engine_name": "WearAct-480p (FP8 + LightVAE)",
+        "models": [
+            {
+                "id": "wearact-480p",
+                "name": "WearAct-480p (FP8 + LightVAE)",
+                "available": false
+            }
+        ],
+        "resolutions": ["480x832", "384x672", "320x576"],
+        "default_resolution": "480x832",
+        "vsr_available": vsr_available,
+        "repo_url": "https://github.com/locraftapp/locavatar",
+        "hf_model_url": "https://huggingface.co/locraftapp/wearact-480p-fp8",
+        "presets": [],
+        "last_metrics": null
+    }))
+    .into_response()
+}
+
+async fn handle_tryon_run() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "WearAct-480p native engine is not configured on this desktop host. Connect Settings → Engine to a WearAct service endpoint (apps/web/run-wearact-demo.sh) or build wearact_native.",
+    )
+        .into_response()
+}
+
+async fn handle_swap_status(State(st): State<Arc<NativeEngineState>>) -> Response {
+    let vsr_available = st.upscaler.available(&st.paths.model_root, false);
+    Json(serde_json::json!({
+        "available": false,
+        "busy": false,
+        "engine_name": "Loxi-Edit (FP8 + SageAttn INT8)",
+        "models": [
+            {
+                "id": "loxi-edit-fp8",
+                "name": "Loxi-Edit (FP8 + SageAttn INT8)",
+                "available": false
+            }
+        ],
+        "resolutions": ["480p_rt", "480p_light", "384x672", "480x832", "320x576"],
+        "default_resolution": "480p_rt",
+        "vsr_available": vsr_available,
+        "repo_url": "https://github.com/locraftapp/locavatar",
+        "upstream_url": "https://github.com/Soul-AILab/Loxi-Edit",
+        "presets": [],
+        "last_metrics": null
+    }))
+    .into_response()
+}
+
+async fn handle_swap_run() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Loxi-Edit native engine is not configured on this desktop host. Connect Settings → Engine to a Loxi-Edit service endpoint (apps/web/run-loxi-demo.sh) or build loxi_native.",
+    )
+        .into_response()
+}
+
 fn pack_av_frame(width: u32, height: u32, rgb: &[u8], pcm: &[u8]) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(17 + rgb.len() + pcm.len());
     pkt.push(0x01);
@@ -563,23 +1083,362 @@ fn pack_av_frame(width: u32, height: u32, rgb: &[u8], pcm: &[u8]) -> Vec<u8> {
     pkt
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum InputMode {
+    Text,
+    Voice,
+}
+
 #[derive(Deserialize)]
 struct WsControlMsg {
     #[serde(rename = "type")]
     msg_type: String,
     language: Option<String>,
     llm: Option<DialogueConfig>,
+    mode: Option<InputMode>,
+    /// Optional, exact MOSS voice ID requested by this connection.
+    /// Older callers still use the global voice selection.
+    voice: Option<String>,
+    /// Payload for `{"type":"text"}` turns.
+    text: Option<String>,
+}
+
+/// Synthetic RGB frame used when the native video engine is unavailable.
+/// It keeps the transport and the canvas rendering path identical to a real
+/// frame, so the UI can be exercised end-to-end without vidu_generate.
+/// Source image for the synthetic stream. It is rendered slightly larger than
+/// the output so every frame can be cropped from a slowly drifting window,
+/// which reads as camera/head movement instead of a frozen photo.
+struct MockSource {
+    width: usize,
+    height: usize,
+    rgb: Vec<u8>,
+}
+
+const MOCK_OVERSCAN: f32 = 1.08;
+
+fn mock_source(width: u32, height: u32, portrait: Option<&[u8]>) -> MockSource {
+    let sw = ((width as f32) * MOCK_OVERSCAN).ceil() as u32;
+    let sh = ((height as f32) * MOCK_OVERSCAN).ceil() as u32;
+    if let Some(bytes) = portrait {
+        if let Ok(img) = image::load_from_memory(bytes) {
+            let fitted = img.resize_to_fill(sw, sh, image::imageops::FilterType::Triangle);
+            let rgb = fitted.to_rgb8();
+            if rgb.len() == (sw as usize) * (sh as usize) * 3 {
+                return MockSource {
+                    width: sw as usize,
+                    height: sh as usize,
+                    rgb: rgb.into_raw(),
+                };
+            }
+        }
+    }
+    let mut rgb = vec![0u8; (sw as usize) * (sh as usize) * 3];
+    for y in 0..sh as usize {
+        for x in 0..sw as usize {
+            let i = (y * sw as usize + x) * 3;
+            let fx = x as f32 / sw as f32;
+            let fy = y as f32 / sh as f32;
+            rgb[i] = (60.0 + fx * 120.0) as u8;
+            rgb[i + 1] = (70.0 + (1.0 - fy) * 90.0) as u8;
+            rgb[i + 2] = (170.0 + fx * 60.0) as u8;
+        }
+    }
+    MockSource {
+        width: sw as usize,
+        height: sh as usize,
+        rgb,
+    }
+}
+
+/// Crop a drifting window out of the source and add a soft travelling highlight.
+fn mock_frame(src: &MockSource, width: u32, height: u32, tick: usize) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let span_x = src.width.saturating_sub(w) as f32;
+    let span_y = src.height.saturating_sub(h) as f32;
+    let phase = tick as f32 * 0.035;
+    let ox = (span_x * 0.5 + (phase.sin() * span_x * 0.45)).clamp(0.0, span_x) as usize;
+    let oy = (span_y * 0.5 + (phase.cos() * span_y * 0.45)).clamp(0.0, span_y) as usize;
+
+    let mut out = vec![0u8; w * h * 3];
+    for y in 0..h {
+        let sy = (oy + y).min(src.height - 1);
+        let src_row = sy * src.width * 3 + ox * 3;
+        let dst_row = y * w * 3;
+        let len = w * 3;
+        out[dst_row..dst_row + len]
+            .copy_from_slice(&src.rgb[src_row..src_row + len]);
+    }
+
+    // Soft band so motion stays visible even when the drift is near its extremes.
+    let band = (tick as f32 * 0.06).sin() * 0.5 + 0.5;
+    let center = band * h as f32;
+    let mut y = 0usize;
+    while y < h {
+        let d = (y as f32 - center).abs();
+        if d < 160.0 {
+            let gain = 1.0 + 0.06 * (1.0 - d / 160.0);
+            let row = y * w * 3;
+            for px in 0..w {
+                let i = row + px * 3;
+                for c in 0..3 {
+                    out[i + c] = ((out[i + c] as f32) * gain).min(255.0) as u8;
+                }
+            }
+        }
+        y += 2;
+    }
+    out
 }
 
 async fn handle_native_ws(
     ws: WebSocketUpgrade,
     State(st): State<Arc<NativeEngineState>>,
 ) -> Response {
-    ws.on_upgrade(move |socket| run_ws_session(socket, st))
+    // Reserve before the HTTP 101, not after the socket task is scheduled.
+    // Dropping the callback on a failed upgrade also releases the lease.
+    let Ok(lease) = st.video_lease.clone().try_lock_owned() else {
+        return (StatusCode::CONFLICT, "A call or portrait update is already active").into_response();
+    };
+    if st.phase.read().await.as_str() != "ready" {
+        return (StatusCode::CONFLICT, "Wait for the desktop to be ready").into_response();
+    }
+    ws.on_upgrade(move |socket| async move {
+        let _lease = lease;
+        run_ws_session(socket, st).await;
+    })
+}
+
+async fn send_event(tx: &mpsc::Sender<Message>, json: serde_json::Value) {
+    let _ = tx.send(Message::Text(json.to_string())).await;
+}
+
+fn render_duration(stereo_samples: usize) -> f64 {
+    let seconds = stereo_samples as f64 / (2.0 * TTS_SAMPLE_RATE as f64);
+    (((seconds + 0.20) * 2.0).ceil() / 2.0).clamp(1.0, 12.0)
+}
+
+fn prepare_driving_audio(pcm: &mut Vec<i16>) -> f64 {
+    let duration = render_duration(pcm.len());
+    // The native worker requires the file to cover the complete half-second
+    // grid. Preserve samples in the window and supply actual zero-valued PCM,
+    // rather than asking FFmpeg/the CUDA worker to invent a silent tail.
+    pcm.resize((duration * f64::from(TTS_SAMPLE_RATE)) as usize * 2, 0);
+    duration
+}
+
+/// Both post-ASR text and typed text use this path. Deliver the text independently
+/// of audio/video availability and only report a native render after the worker
+/// actually sends frames and finishes the request.
+async fn reply_turn(
+    st: &Arc<NativeEngineState>,
+    tx: &mpsc::Sender<Message>,
+    playing: &AtomicBool,
+    input: &str,
+    language: &str,
+    dialogue: Option<&DialogueConfig>,
+    session_voice: Option<&str>,
+) {
+    // Snapshot voice identity before any asynchronous response generation.
+    // Preview/other clients must not change a turn's voice behind the UI.
+    let voice = match session_voice {
+        Some(id) => id.to_owned(),
+        None => st.current_voice.read().await.clone(),
+    };
+    playing.store(true, Ordering::Relaxed);
+    send_event(tx, serde_json::json!({"type": "transcript", "text": input})).await;
+    let llm_start = Instant::now();
+    let reply = if let Some(config) = dialogue {
+        compose_reply(config, input, language)
+            .await
+            .ok()
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| {
+                if language == "zh" { "抱歉，暂时无法回复。".into() }
+                else { "Sorry, I couldn't reply just now.".into() }
+            })
+    } else {
+        local_dialogue::reply(input, language)
+    };
+    let llm_ms = llm_start.elapsed().as_millis();
+    send_event(tx, serde_json::json!({"type": "reply_text", "text": reply})).await;
+
+    if let Err(error) = render_reply(st.clone(), tx.clone(), reply, voice, llm_ms).await {
+        st.log(format!("Reply media unavailable: {error}")).await;
+        send_event(tx, serde_json::json!({"type": "turn_error", "message": error})).await;
+    }
+    playing.store(false, Ordering::Relaxed);
+    send_event(tx, serde_json::json!({"type": "idle"})).await;
+}
+
+async fn render_reply(
+    st: Arc<NativeEngineState>,
+    tx: mpsc::Sender<Message>,
+    reply: String,
+    voice: String,
+    llm_ms: u128,
+) -> Result<(), String> {
+    let media = st.clone();
+    let tx_frames = tx.clone();
+    let (source, total_frames, render_ms) = tokio::task::spawn_blocking(move || {
+        let tts_start = Instant::now();
+        let mut pcm = media.tts.blocking_lock().as_mut()
+            .ok_or("Voice output is not available; the text reply is still shown.")?
+            .synthesize(&reply, &voice)?;
+        if pcm.is_empty() || pcm.len() % 2 != 0 {
+            return Err("TTS returned no usable stereo audio.".to_string());
+        }
+        let tts_ms = tts_start.elapsed().as_millis();
+        let duration = prepare_driving_audio(&mut pcm);
+        let start = Instant::now();
+        let tx = tx_frames;
+        let speak = |first| {
+            let _ = tx.blocking_send(Message::Text(serde_json::json!({
+                "type": "speaking", "llm_ms": llm_ms, "tts_ms": tts_ms, "vidu_first_ms": first,
+                "voice": voice
+            }).to_string()));
+        };
+
+        let mut workers = media.worker.blocking_lock();
+        if let Some(worker) = workers.as_mut() {
+            let id = media.next_req_id.fetch_add(1, Ordering::Relaxed);
+            let wav = media.paths.work_dir.join(format!("turn-{id}.wav"));
+            std::fs::write(&wav, encode_wav_stereo_48k(&pcm)?)
+                .map_err(|e| format!("Could not write reply audio: {e}"))?;
+            let width = worker.width;
+            let height = worker.height;
+            let frame_rgb = width as usize * height as usize * 3;
+            let frame_pcm = TTS_SAMPLE_RATE as usize * 4 / FPS as usize;
+            let mut frames = 0;
+            let mut disconnected = false;
+            let result = worker.render_stream(id, duration, false, 42, Some(&wav.to_string_lossy()), |chunk| {
+                if chunk.count == 0 || chunk.rgb.len() != chunk.count * frame_rgb ||
+                    chunk.pcm.len() != chunk.count * frame_pcm {
+                    return Err("Native video returned an invalid media payload.".to_string());
+                }
+                if frames == 0 {
+                    speak(Some(start.elapsed().as_millis()));
+                }
+                for (rgb, pcm) in chunk.rgb.chunks_exact(frame_rgb).zip(chunk.pcm.chunks_exact(frame_pcm)) {
+                    if !disconnected {
+                        disconnected = tx.blocking_send(Message::Binary(pack_av_frame(width, height, rgb, pcm))).is_err();
+                    }
+                    frames += 1;
+                }
+                // Drain the worker even if this client disconnected so a later
+                // session never reads half of an earlier binary response.
+                Ok(())
+            });
+            let _ = std::fs::remove_file(wav);
+            match result {
+                Ok(false) if frames == (duration * FPS as f64) as usize => {
+                    return Ok(("native", frames, start.elapsed().as_millis()));
+                }
+                Ok(_) => return Err("Native video did not finish rendering the reply.".to_string()),
+                Err(error) => {
+                    // A failed worker may have left partial bytes in its pipe.
+                    workers.take();
+                    return Err(error);
+                }
+            }
+        }
+
+        // Only an explicitly unavailable worker uses the poster/audio path.
+        drop(workers);
+        let (width, height) = *media.output_dims.blocking_read();
+        let poster = std::fs::read(media.portrait_png.blocking_read().clone()).ok();
+        let base = mock_source(width, height, poster.as_deref());
+        let rgb = mock_frame(&base, width, height, 0);
+        let frame_samples = TTS_SAMPLE_RATE as usize * 2 / FPS as usize;
+        let frames = (duration * FPS as f64) as usize;
+        let mut sent = 0;
+        speak(None);
+        for frame in 0..frames {
+            let start = frame * frame_samples;
+            let mut audio = vec![0u8; frame_samples * 2];
+            for (dst, sample) in audio.chunks_exact_mut(2).zip(pcm.iter().skip(start).take(frame_samples)) {
+                dst.copy_from_slice(&sample.to_le_bytes());
+            }
+            if tx.blocking_send(Message::Binary(pack_av_frame(width, height, &rgb, &audio))).is_err() {
+                break;
+            }
+            sent += 1;
+        }
+        Ok(("poster", sent, start.elapsed().as_millis()))
+    }).await.map_err(|e| e.to_string())??;
+
+    send_event(&tx, serde_json::json!({
+        "type": "rendered", "source": source, "total_frames": total_frames, "render_ms": render_ms,
+    })).await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duration_uses_stereo_frames_and_native_half_second_windows() {
+        let sr = TTS_SAMPLE_RATE as usize * 2;
+        assert_eq!(render_duration(sr / 4), 1.0);
+        assert_eq!(render_duration(sr), 1.5);
+        assert_eq!(render_duration(sr + sr / 3), 2.0);
+        assert_eq!(render_duration(sr * 15), 12.0);
+    }
+
+    #[test]
+    fn pads_pcm_to_the_entire_worker_window() {
+        let sr = TTS_SAMPLE_RATE as usize * 2;
+        let mut pcm = vec![123; sr + 2];
+        assert_eq!(prepare_driving_audio(&mut pcm), 1.5);
+        assert_eq!(pcm.len(), sr * 3 / 2);
+        assert!(pcm[..sr + 2].iter().all(|&sample| sample == 123));
+        assert!(pcm[sr + 2..].iter().all(|&sample| sample == 0));
+    }
+
+    // Manual integration fixture. Uses the same TTS, ASR, CUDA worker and
+    // loopback WS routes as desktop; no seeded reply, mock server or microphone.
+    // Run with --ignored --nocapture and use a dedicated local test directory.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires local TTS, CUDA engine and model weights"]
+    async fn serve_real_desktop_backend() {
+        let path = |key| PathBuf::from(std::env::var_os(key).expect(key));
+        let model_root = path("LOCAVATAR_SMOKE_MODELS");
+        let paths = EnginePaths {
+            engine_path: path("LOCAVATAR_SMOKE_ENGINE"),
+            h3_engine_path: None,
+            h3_worker_script: None,
+            h3_model_root: model_root.join("h3"),
+            model_root,
+            image_path: path("LOCAVATAR_SMOKE_PORTRAIT"),
+            work_dir: path("LOCAVATAR_SMOKE_WORK"),
+            initial_video_engine: "vidu-s3".to_string(),
+        };
+        let port = std::env::var("LOCAVATAR_SMOKE_PORT").unwrap().parse().unwrap();
+        let state = NativeEngineState::new(paths);
+        state.initialize().await.unwrap();
+        assert!(state.worker.lock().await.is_some(), "native CUDA required");
+        assert!(state.tts.lock().await.is_some(), "real MOSS TTS required");
+        println!("accepted desktop models; websocket port {port}");
+        start_http_server(state, port).await.unwrap();
+    }
+
+    #[test]
+    fn mode_is_optional_and_can_select_text_without_audio() {
+        let legacy: WsControlMsg = serde_json::from_str(r#"{"type":"start"}"#).unwrap();
+        let text: WsControlMsg = serde_json::from_str(r#"{"type":"start","mode":"text"}"#).unwrap();
+        assert!(legacy.mode.is_none());
+        assert!(legacy.voice.is_none());
+        assert!(text.mode == Some(InputMode::Text));
+        let both: WsControlMsg = serde_json::from_str(
+            r#"{"type":"start","mode":"voice","voice":"Yuewen","llm":null}"#).unwrap();
+        assert!(both.mode == Some(InputMode::Voice));
+        assert_eq!(both.voice.as_deref(), Some("Yuewen"));
+    }
 }
 
 async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
-    st.active_session.store(true, Ordering::Relaxed);
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
 
@@ -591,9 +1450,12 @@ async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
         }
     });
 
-    let mut vad = SileroVad::load(&st.vad_path).ok();
+    let mut vad = None;
+    // No VAD, ASR, or microphone input before the client selects voice.
+    let mut mode: Option<InputMode> = None;
     let mut language = "zh".to_string();
     let mut llm_cfg: Option<DialogueConfig> = None;
+    let mut session_voice: Option<String> = None;
 
     let mut vad_buf: Vec<i16> = Vec::new();
     let mut speech_buf: Vec<i16> = Vec::new();
@@ -610,27 +1472,58 @@ async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
     let stop_idle = stop_flag.clone();
     let reply_flag = playing_reply.clone();
 
+    let portrait_bytes = {
+        let path = st_idle.portrait_png.read().await.clone();
+        std::fs::read(path).ok()
+    };
+
     let idle_task = tokio::spawn(async move {
         let mut idx = 0usize;
-        let mut interval = tokio::time::interval(std::time::Duration::from_micros(1_000_000 / FPS));
+        let mut cached: Option<(u32, u32, MockSource)> = None;
+        let mut interval = crate::idle_pacing::idle_clock(std::time::Duration::from_micros(1_000_000 / FPS));
         while !stop_idle.load(Ordering::Relaxed) {
             interval.tick().await;
             if reply_flag.load(Ordering::Relaxed) {
                 continue;
             }
+            let Some(slot) = crate::idle_pacing::try_idle_slot(&tx_idle) else {
+                if tx_idle.is_closed() {
+                    break;
+                }
+                continue;
+            };
             let guard = st_idle.idle_loop.read().await;
-            if let Some(clip) = guard.as_ref() {
-                if !clip.frames_rgb.is_empty() {
-                    let f = idx % clip.frames_rgb.len();
-                    let pkt = pack_av_frame(
-                        clip.width,
-                        clip.height,
-                        &clip.frames_rgb[f],
-                        &clip.frames_pcm[f],
-                    );
-                    if tx_idle.send(Message::Binary(pkt)).await.is_err() {
-                        break;
-                    }
+            if let Some(clip) = guard.as_ref().filter(|clip| !clip.frames_rgb.is_empty()) {
+                let f = idx % clip.frames_rgb.len();
+                let pkt = pack_av_frame(
+                    clip.width,
+                    clip.height,
+                    &clip.frames_rgb[f],
+                    &clip.frames_pcm[f],
+                );
+                if !reply_flag.load(Ordering::Relaxed) {
+                    slot.send(Message::Binary(pkt));
+                    idx += 1;
+                }
+                continue;
+            }
+            drop(guard);
+            // No engine: synthesise frames so the canvas path still runs.
+            let (mw, mh) = *st_idle.output_dims.read().await;
+            if mw > 0 && mh > 0 {
+                let needs_build = cached
+                    .as_ref()
+                    .map(|(w, h, _)| *w != mw || *h != mh)
+                    .unwrap_or(true);
+                if needs_build {
+                    cached = Some((mw, mh, mock_source(mw, mh, portrait_bytes.as_deref())));
+                }
+                let src = &cached.as_ref().expect("mock source").2;
+                let rgb = mock_frame(src, mw, mh, idx);
+                let pcm = vec![0u8; 8000];
+                let pkt = pack_av_frame(mw, mh, &rgb, &pcm);
+                if !reply_flag.load(Ordering::Relaxed) {
+                    slot.send(Message::Binary(pkt));
                     idx += 1;
                 }
             }
@@ -646,184 +1539,103 @@ async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
                             language = l;
                         }
                         llm_cfg = ctrl.llm;
-                        let _ = out_tx.send(Message::Text(r#"{"type":"ready"}"#.to_string())).await;
+                        session_voice = ctrl.voice.filter(|id| !id.trim().is_empty());
+                        vad_buf.clear();
+                        speech_buf.clear();
+                        in_speech = false;
+                        silence_samples = 0;
+                        last_partial = Instant::now();
+                        vad = None;
+                        let mut voice_unavailable = None;
+                        let mut requested = ctrl.mode.unwrap_or(InputMode::Voice);
+                        if requested == InputMode::Voice {
+                            if let Err(error) = st.ensure_voice_asr().await {
+                                st.log(format!("Voice recognition unavailable: {error}")).await;
+                                voice_unavailable = Some("Voice recognition is not available. You can still type.");
+                                requested = InputMode::Text;
+                            } else {
+                                let path = st.vad_path.clone();
+                                vad = tokio::task::spawn_blocking(move || SileroVad::load(&path).ok())
+                                    .await.ok().flatten();
+                            }
+                        }
+                        mode = Some(requested);
+                        send_event(&out_tx, serde_json::json!({
+                            "type": "ready", "mode": requested,
+                            "voice_unavailable": voice_unavailable,
+                        })).await;
+                    } else if ctrl.msg_type == "voice" && mode.is_some() {
+                        // Update this connection, never the global default or a
+                        // reply which has already committed to a voice.
+                        session_voice = ctrl.voice.filter(|id| !id.trim().is_empty());
+                    } else if ctrl.msg_type == "text" && mode.is_some() {
+                        let input = ctrl.text.as_deref().unwrap_or_default().trim();
+                        if input.chars().count() > 2000 {
+                            send_event(&out_tx, serde_json::json!({
+                                "type": "turn_error", "message": "Please enter at most 2000 characters.",
+                            })).await;
+                            send_event(&out_tx, serde_json::json!({"type": "idle"})).await;
+                        } else if !input.is_empty() {
+                            send_event(&out_tx, serde_json::json!({"type": "endpoint"})).await;
+                            let voice = ctrl.voice.as_deref().filter(|id| !id.trim().is_empty())
+                                .or(session_voice.as_deref());
+                            reply_turn(&st, &out_tx, &playing_reply, input, &language, llm_cfg.as_ref(), voice).await;
+                        }
                     } else if ctrl.msg_type == "stop" {
                         break;
                     }
                 }
             }
-            Message::Binary(pcm_bytes) => {
-                for chunk in pcm_bytes.chunks_exact(2) {
-                    let s = i16::from_le_bytes([chunk[0], chunk[1]]);
-                    vad_buf.push(s);
-                    if in_speech {
-                        speech_buf.push(s);
-                    }
-                }
-
+            Message::Binary(pcm_bytes) if mode == Some(InputMode::Voice) => {
+                vad_buf.extend(pcm_bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
                 while vad_buf.len() >= VAD_CHUNK {
                     let block: Vec<i16> = vad_buf.drain(..VAD_CHUNK).collect();
                     let is_speech = if let Some(v) = vad.as_mut() {
                         v.process_chunk(&block).unwrap_or(false)
                     } else {
                         let rms = (block.iter().map(|&x| (x as f32).powi(2)).sum::<f32>()
-                            / (VAD_CHUNK as f32))
-                            .sqrt();
+                            / (VAD_CHUNK as f32)).sqrt();
                         rms > 300.0
                     };
 
+                    if is_speech && !in_speech {
+                        in_speech = true;
+                        speech_buf.clear();
+                        send_event(&out_tx, serde_json::json!({"type": "listening"})).await;
+                    }
+                    if !in_speech {
+                        continue;
+                    }
+
+                    speech_buf.extend_from_slice(&block);
                     if is_speech {
-                        if !in_speech {
-                            in_speech = true;
-                            silence_samples = 0;
-                            speech_buf.clear();
-                            speech_buf.extend_from_slice(&block);
-                            let _ = out_tx
-                                .send(Message::Text(r#"{"type":"listening"}"#.to_string()))
-                                .await;
-                        }
                         silence_samples = 0;
-                    } else if in_speech {
+                    } else {
                         silence_samples += VAD_CHUNK;
                         if last_partial.elapsed().as_millis() > 350 && speech_buf.len() >= 4800 {
                             last_partial = Instant::now();
                             if let Some(asr) = st.asr.lock().await.as_mut() {
                                 if let Ok(txt) = asr.transcribe(&speech_buf, &language) {
                                     if !txt.is_empty() {
-                                        let ev = serde_json::json!({"type": "partial", "text": txt});
-                                        let _ = out_tx.send(Message::Text(ev.to_string())).await;
+                                        send_event(&out_tx, serde_json::json!({"type": "partial", "text": txt})).await;
                                     }
                                 }
                             }
                         }
+                    }
 
-                        if silence_samples >= 6400 || speech_buf.len() >= 16000 * 12 {
-                            in_speech = false;
-                            let utterance = std::mem::take(&mut speech_buf);
-                            let _ = out_tx
-                                .send(Message::Text(r#"{"type":"endpoint"}"#.to_string()))
-                                .await;
-
-                            let mut user_text = String::new();
-                            if let Some(asr) = st.asr.lock().await.as_mut() {
-                                if let Ok(txt) = asr.transcribe(&utterance, &language) {
-                                    user_text = txt;
-                                }
-                            }
-                            if user_text.is_empty() {
-                                let _ = out_tx
-                                    .send(Message::Text(r#"{"type":"idle"}"#.to_string()))
-                                    .await;
-                                continue;
-                            }
-
-                            let ev_user = serde_json::json!({"type": "transcript", "text": user_text});
-                            let _ = out_tx.send(Message::Text(ev_user.to_string())).await;
-
-                            let t_llm0 = Instant::now();
-                            let reply_text = if let Some(cfg) = llm_cfg.as_ref() {
-                                compose_reply(cfg, &user_text, &language)
-                                    .await
-                                    .unwrap_or_else(|_| {
-                                        if language == "zh" {
-                                            "我听到了，请继续说。".to_string()
-                                        } else {
-                                            "I heard you, please go on.".to_string()
-                                        }
-                                    })
-                            } else if language == "zh" {
-                                format!("你说的是：{}", user_text)
-                            } else {
-                                format!("You said: {}", user_text)
-                            };
-                            let llm_ms = t_llm0.elapsed().as_millis();
-
-                            let ev_reply = serde_json::json!({"type": "reply_text", "text": reply_text});
-                            let _ = out_tx.send(Message::Text(ev_reply.to_string())).await;
-
-                            let t_tts0 = Instant::now();
-                            let voice_id = st.current_voice.read().await.clone();
-                            let tts_pcm = {
-                                let mut g = st.tts.lock().await;
-                                match g.as_mut() {
-                                    Some(tts) => tts.synthesize(&reply_text, &voice_id).unwrap_or_default(),
-                                    None => Vec::new(),
-                                }
-                            };
-                            let tts_ms = t_tts0.elapsed().as_millis();
-
-                            if !tts_pcm.is_empty() {
-                                let wav_bytes = encode_wav_stereo_48k(&tts_pcm).unwrap_or_default();
-                                let wav_path = st.paths.work_dir.join("turn_audio.wav");
-                                let _ = std::fs::write(&wav_path, wav_bytes);
-                                let dur = (((tts_pcm.len() / 2) as f64 / (TTS_SAMPLE_RATE as f64) + 0.20) * 2.0)
-                                    .ceil()
-                                    / 2.0;
-                                let dur = dur.clamp(1.0, 12.0);
-
-                                playing_reply.store(true, Ordering::Relaxed);
-                                let t_vidu0 = Instant::now();
-                                let mut first_window_ms: Option<u128> = None;
-                                let mut total_frames = 0usize;
-
-                                if let Some(worker) = st.worker.lock().await.as_mut() {
-                                    let req_id = st.next_req_id.fetch_add(1, Ordering::Relaxed);
-                                    let ww = worker.width;
-                                    let wh = worker.height;
-                                    let frame_rgb = (ww * wh * 3) as usize;
-                                    let frame_pcm = 8000usize;
-                                    let wav_str = wav_path.to_string_lossy().to_string();
-
-                                    let _ = worker.render_stream(
-                                        req_id,
-                                        dur,
-                                        false,
-                                        42,
-                                        Some(&wav_str),
-                                        |chunk| {
-                                            if first_window_ms.is_none() {
-                                                let fw = t_vidu0.elapsed().as_millis();
-                                                first_window_ms = Some(fw);
-                                                let ev = serde_json::json!({
-                                                    "type": "speaking",
-                                                    "llm_ms": llm_ms,
-                                                    "tts_ms": tts_ms,
-                                                    "vidu_first_ms": fw
-                                                });
-                                                let _ = out_tx.try_send(Message::Text(ev.to_string()));
-                                            }
-                                            for f in 0..chunk.count {
-                                                let r0 = f * frame_rgb;
-                                                let r1 = r0 + frame_rgb;
-                                                let p0 = f * frame_pcm;
-                                                let p1 = p0 + frame_pcm;
-                                                if r1 <= chunk.rgb.len() {
-                                                    let pcm_slice = if p1 <= chunk.pcm.len() {
-                                                        &chunk.pcm[p0..p1]
-                                                    } else {
-                                                        &[]
-                                                    };
-                                                    let pkt = pack_av_frame(ww, wh, &chunk.rgb[r0..r1], pcm_slice);
-                                                    let _ = out_tx.try_send(Message::Binary(pkt));
-                                                    total_frames += 1;
-                                                }
-                                            }
-                                            Ok(())
-                                        },
-                                    );
-                                }
-
-                                let render_ms = t_vidu0.elapsed().as_millis();
-                                let ev_done = serde_json::json!({
-                                    "type": "rendered",
-                                    "render_ms": render_ms,
-                                    "total_frames": total_frames
-                                });
-                                let _ = out_tx.send(Message::Text(ev_done.to_string())).await;
-                                playing_reply.store(false, Ordering::Relaxed);
-                            }
-
-                            let _ = out_tx.send(Message::Text(r#"{"type":"idle"}"#.to_string())).await;
+                    if silence_samples >= 6400 || speech_buf.len() >= 16000 * 12 {
+                        in_speech = false;
+                        let utterance = std::mem::take(&mut speech_buf);
+                        send_event(&out_tx, serde_json::json!({"type": "endpoint"})).await;
+                        let input = st.asr.lock().await.as_mut()
+                            .and_then(|asr| asr.transcribe(&utterance, &language).ok())
+                            .unwrap_or_default();
+                        if input.trim().is_empty() {
+                            send_event(&out_tx, serde_json::json!({"type": "idle"})).await;
+                        } else {
+                            reply_turn(&st, &out_tx, &playing_reply, input.trim(), &language, llm_cfg.as_ref(),
+                                session_voice.as_deref()).await;
                         }
                     }
                 }
@@ -836,5 +1648,595 @@ async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
     stop_flag.store(true, Ordering::Relaxed);
     idle_task.abort();
     send_task.abort();
-    st.active_session.store(false, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod portrait_regressions {
+    use super::*;
+
+    fn paths(label: &str) -> EnginePaths {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("locavatar-{label}-{nonce}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("input.png");
+        std::fs::write(&image, include_bytes!("../resources/portrait.png")).unwrap();
+        let model_root = dir.join("models");
+        EnginePaths {
+            engine_path: dir.join("not-present"),
+            h3_engine_path: None,
+            h3_worker_script: None,
+            h3_model_root: model_root.join("h3"),
+            model_root,
+            image_path: image,
+            work_dir: dir,
+            initial_video_engine: "vidu-s3".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_without_upscale_reports_native_size() {
+        let paths = paths("no-upscale");
+        let dir = paths.work_dir.clone();
+        let st = NativeEngineState::new(paths);
+        let status = st.status_snapshot().await;
+        let result = (status.size, status.output_width, status.output_height, status.sizes);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((&*result.0, result.1, result.2), ("288", 288, 512));
+        assert!(result.3.iter().all(|x| !x.ends_with("x2")));
+    }
+
+    #[tokio::test]
+    async fn invalid_portrait_keeps_last_good_state_and_poster() {
+        let paths = paths("invalid-portrait");
+        let dir = paths.work_dir.clone();
+        let st = NativeEngineState::new(paths);
+        *st.phase.write().await = "ready".to_string();
+        let existing = dir.join("portrait_fitted.png");
+        let existing_bytes = include_bytes!("../resources/portrait.png");
+        std::fs::write(&existing, existing_bytes).unwrap();
+        let old = st.status_snapshot().await;
+        let app = Router::new().route("/portrait", post(handle_portrait)).with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let listener_task = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let body = "--portrait-test\r\nContent-Disposition: form-data; name=\"fit\"\r\n\r\ncrop\r\n--portrait-test\r\nContent-Disposition: form-data; name=\"portrait\"; filename=\"bad.png\"\r\nContent-Type: image/png\r\n\r\ninvalid image\r\n--portrait-test--\r\n";
+        let res = reqwest::Client::new()
+            .post(format!("http://{addr}/portrait"))
+            .header("content-type", "multipart/form-data; boundary=portrait-test")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        let now = st.status_snapshot().await;
+        let unchanged = std::fs::read(&existing).unwrap() == existing_bytes;
+        let saved_upload = dir.join("uploaded_source.bin").exists();
+        listener_task.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(now.phase, "ready", "invalid image must leave working engine ready");
+        assert_eq!(now.fit, old.fit);
+        assert_eq!(now.size, old.size);
+        assert!(unchanged);
+        assert!(!saved_upload, "never persist rejected bytes");
+    }
+
+    #[tokio::test]
+    async fn same_size_upload_updates_poster_and_later_fit_keeps_that_image() {
+        let paths = paths("apply-portrait");
+        let dir = paths.work_dir.clone();
+        let st = NativeEngineState::new(paths);
+        *st.phase.write().await = "ready".to_string();
+        let app = Router::new()
+            .route("/portrait", post(handle_portrait))
+            .route("/poster", get(handle_poster))
+            .with_state(st);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let mut pixels = Vec::new();
+        let mut portraits = Vec::new();
+        for (upload, fit) in [(Some([220u8, 10, 5]), "pad"), (Some([1, 30, 200]), "pad"), (None, "crop")] {
+            let mut body = format!("--portrait-test\r\nContent-Disposition: form-data; name=\"fit\"\r\n\r\n{fit}\r\n").into_bytes();
+            if let Some(color) = upload {
+                let img = image::RgbImage::from_pixel(64, 96, image::Rgb(color));
+                let mut bytes = std::io::Cursor::new(Vec::new());
+                img.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+                body.extend_from_slice(b"--portrait-test\r\nContent-Disposition: form-data; name=\"portrait\"; filename=\"valid.png\"\r\nContent-Type: image/png\r\n\r\n");
+                body.extend_from_slice(&bytes.into_inner());
+                body.extend_from_slice(b"\r\n");
+            }
+            body.extend_from_slice(b"--portrait-test--\r\n");
+            let res = client.post(format!("http://{addr}/portrait"))
+                .header("content-type", "multipart/form-data; boundary=portrait-test")
+                .body(body).send().await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let png = client.get(format!("http://{addr}/poster")).send().await.unwrap();
+            assert_eq!(png.headers()["cache-control"], "no-store");
+            let photo = image::load_from_memory(&png.bytes().await.unwrap()).unwrap().to_rgb8();
+            pixels.push(photo.get_pixel(photo.width() / 2, photo.height() / 2).0);
+            portraits.push(photo.dimensions());
+        }
+        task.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(portraits[0], portraits[1], "geometry alone cannot signal a new portrait");
+        assert_eq!(pixels, [[220, 10, 5], [1, 30, 200], [1, 30, 200]]);
+    }
+
+    #[tokio::test]
+    async fn installed_upscaler_is_opt_in() {
+        let paths = paths("nano-default");
+        let dir = paths.work_dir.clone();
+        let models = paths.model_root.join("upscale_models");
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(models.join("nanovsr_644k_x4.safetensors"), b"present").unwrap();
+        let state = NativeEngineState::new(paths);
+        let status = state.status_snapshot().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(status.size, "288");
+        assert_eq!((status.output_width, status.output_height), (288, 512));
+    }
+
+    async fn post_image(addr: std::net::SocketAddr, upload: Option<&[u8]>, size: &str, fit: &str) -> reqwest::Response {
+        let mut body = format!("--p\r\nContent-Disposition: form-data; name=\"size\"\r\n\r\n{size}\r\n--p\r\nContent-Disposition: form-data; name=\"fit\"\r\n\r\n{fit}\r\n").into_bytes();
+        if let Some(bytes) = upload {
+            body.extend_from_slice(b"--p\r\nContent-Disposition: form-data; name=\"portrait\"; filename=\"face.png\"\r\nContent-Type: image/png\r\n\r\n");
+            body.extend_from_slice(bytes);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(b"--p--\r\n");
+        reqwest::Client::new().post(format!("http://{addr}/portrait"))
+            .header("content-type", "multipart/form-data; boundary=p")
+            .body(body).send().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn same_portrait_and_profile_keep_revision_but_failed_state_and_changes_rebuild() {
+        let paths = paths("profile");
+        let dir = paths.work_dir.clone();
+        let st = NativeEngineState::new(paths);
+        *st.phase.write().await = "ready".to_string();
+        let app = Router::new().route("/portrait", post(handle_portrait)).with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(32, 48).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let bytes = bytes.into_inner();
+        assert_eq!(post_image(addr, Some(&bytes), "288", "pad").await.status(), StatusCode::OK);
+        let revision = st.next_req_id.load(Ordering::Relaxed);
+        let poster = st.portrait_png.read().await.clone();
+        for upload in [None, Some(bytes.as_slice())] {
+            let res = post_image(addr, upload, "288", "pad").await;
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(st.next_req_id.load(Ordering::Relaxed), revision, "no image fitting or idle requests");
+            assert_eq!(*st.portrait_png.read().await, poster);
+            assert_eq!(res.json::<serde_json::Value>().await.unwrap()["unchanged"], true);
+        }
+        *st.phase.write().await = "error".into();
+        assert_eq!(post_image(addr, None, "288", "pad").await.status(), StatusCode::OK);
+        assert_eq!(st.next_req_id.load(Ordering::Relaxed), revision + 1);
+        let path = st.portrait_png.read().await.clone();
+        std::fs::remove_file(path).unwrap();
+        for (i, (size, fit)) in [("288", "pad"), ("288", "crop"), ("384", "crop")].into_iter().enumerate() {
+            assert_eq!(post_image(addr, None, size, fit).await.status(), StatusCode::OK);
+            assert_eq!(st.next_req_id.load(Ordering::Relaxed), revision + 2 + i as u64);
+        }
+        assert_eq!(post_image(addr, None, "384x2", "crop").await.status(), StatusCode::BAD_REQUEST);
+        task.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_and_portrait_have_one_exclusive_admission_guard() {
+        let paths = paths("admission");
+        let dir = paths.work_dir.clone();
+        let st = NativeEngineState::new(paths);
+        let app = Router::new()
+            .route("/portrait", post(handle_portrait))
+            .route("/ws", get(handle_native_ws))
+            .with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let ws = || client.get(format!("http://{addr}/ws"))
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("Sec-WebSocket-Version", "13").send();
+        assert_eq!(ws().await.unwrap().status(), StatusCode::CONFLICT, "loading");
+        *st.phase.write().await = "ready".into();
+        let first = ws().await.unwrap();
+        assert_eq!(first.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let session = first.upgrade().await.unwrap();
+        assert_eq!(ws().await.unwrap().status(), StatusCode::CONFLICT, "second session");
+        assert!(st.status_snapshot().await.busy);
+        assert_eq!(post_image(addr, None, "288", "pad").await.status(), StatusCode::CONFLICT);
+        drop(session);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while st.status_snapshot().await.busy {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(post_image(addr, None, "288", "pad").await.status(), StatusCode::OK);
+        task.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires cached MOSS ONNX CPU assets; no video worker or microphone"]
+    async fn native_selected_moss_voice_matches_pcm_even_with_different_engine_default() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::{timeout, Duration};
+        let moss = std::env::var_os("LOCAVATAR_TEST_MOSS_DIR").expect("explicit CPU cache path");
+        let paths = paths("native-moss-voice");
+        let dir = paths.work_dir.clone();
+        let voices = dir.join("isolated-voices");
+        let tts = MossTts::load(std::path::Path::new(&moss), &voices).expect("open CPU voice model");
+        assert_eq!(tts.default_voice, "Junhao");
+        let available = tts.list_voices();
+        assert!(available.iter().any(|v| v.id == "Yuewen" && v.gender.as_deref() == Some("female")));
+        let st = NativeEngineState::new(paths);
+        *st.current_voice.write().await = tts.default_voice.clone();
+        *st.tts.lock().await = Some(tts);
+        *st.output_dims.write().await = (64, 64);
+        *st.phase.write().await = "ready".into();
+        let app = Router::new().route("/ws", get(handle_native_ws)).with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let response = reqwest::Client::builder().no_proxy().build().unwrap()
+            .get(format!("http://{addr}/ws"))
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("Sec-WebSocket-Version", "13").send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let mut session = response.upgrade().await.unwrap();
+
+        for (mode, requested, expected, change_during_reply) in [
+            ("text", Some(Some("Yuewen")), "Yuewen", true),
+            ("text", None, "Junhao", false), // change queued during preceding TTS takes effect now
+            ("voice", Some(Some("Yuewen")), "Yuewen", false),
+            ("text", Some(None), "Junhao", false), // old clients omit the voice
+            ("text", Some(Some("missing-test-voice")), "missing-test-voice", false),
+        ] {
+            async fn text_frame(session: &mut (impl tokio::io::AsyncWrite + Unpin), payload: String) {
+                let mask = [0x77, 0x98, 0x25, 0x64];
+                assert!(payload.len() < 126);
+                let mut bytes = vec![0x81, 0x80 | payload.len() as u8];
+                bytes.extend_from_slice(&mask);
+                bytes.extend(payload.bytes().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+                session.write_all(&bytes).await.unwrap();
+            }
+
+            if let Some(requested) = requested {
+                let config = serde_json::json!({
+                    "type":"start", "mode":mode, "language":"zh", "voice": requested, "llm": null,
+                }).to_string();
+                text_frame(&mut session, config).await;
+            }
+            text_frame(&mut session, serde_json::json!({"type":"text","text":"你好"}).to_string()).await;
+            let (voice, pcm_samples, error, reply) = timeout(Duration::from_secs(40), async {
+                let mut chosen = None;
+                let mut error = None;
+                let mut reply = None;
+                let mut nonzero = 0;
+                let mut done = false;
+                loop {
+                    let kind = session.read_u8().await.unwrap() & 0x0f;
+                    let tag = session.read_u8().await.unwrap() & 0x7f;
+                    let len = match tag {
+                        126 => session.read_u16().await.unwrap() as usize,
+                        127 => session.read_u64().await.unwrap() as usize,
+                        v => v as usize,
+                    };
+                    assert!(len <= 64 * 1024);
+                    let mut bytes = vec![0; len];
+                    session.read_exact(&mut bytes).await.unwrap();
+                    match kind {
+                        1 => {
+                            let event: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                            match event["type"].as_str() {
+                                Some("reply_text") => {
+                                    reply = event["text"].as_str().map(str::to_owned);
+                                    if change_during_reply {
+                                        // Delivered while the first turn already owns its voice.
+                                        text_frame(&mut session,
+                                            serde_json::json!({"type":"voice","voice":"Junhao"}).to_string()
+                                        ).await;
+                                    }
+                                }
+                                Some("speaking") => chosen = event["voice"].as_str().map(str::to_owned),
+                                Some("turn_error") => error = event["message"].as_str().map(str::to_owned),
+                                Some("rendered") => done = true,
+                                Some("idle") if done || error.is_some() => break,
+                                _ => (),
+                            }
+                        }
+                        2 if chosen.is_some() => {
+                            let rgb = u32::from_le_bytes(bytes[9..13].try_into().unwrap()) as usize;
+                            let pcm = u32::from_le_bytes(bytes[13..17].try_into().unwrap()) as usize;
+                            assert_eq!(bytes.len(), 17 + rgb + pcm);
+                            nonzero += bytes[(17 + rgb)..].chunks_exact(2)
+                                .filter(|pair| pair[0] != 0 || pair[1] != 0).count();
+                        }
+                        _ => (),
+                    }
+                }
+                (chosen, nonzero, error, reply)
+            }).await.expect("local CPU response");
+            assert_eq!(reply.as_deref(), Some(crate::local_dialogue::reply("你好", "zh").as_str()));
+            if expected.starts_with("missing") {
+                assert!(voice.is_none() && pcm_samples == 0);
+                assert!(error.unwrap().contains(expected));
+            } else {
+                println!("mode={mode}, session requested={requested:?}, synthesized={voice:?}, nonzero PCM={pcm_samples}");
+                assert!(pcm_samples > 100, "expected real synthesized samples");
+                assert_eq!(voice.as_deref(), Some(expected));
+                assert!(error.is_none());
+            }
+        }
+        assert_eq!(*st.current_voice.read().await, "Junhao",
+            "session and per-turn selections must not mutate the global voice");
+        drop(session);
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn corrupt_upscale_is_rejected_without_disturbing_native_worker() {
+        let paths = paths("nano-corrupt");
+        let dir = paths.work_dir.clone();
+        let models = paths.model_root.join("upscale_models");
+        std::fs::create_dir_all(&models).unwrap();
+        let file = models.join("nanovsr_644k_x4.safetensors");
+        let manifest: crate::models::Manifest = serde_json::from_str(include_str!("../resources/model-manifest.json")).unwrap();
+        let size = manifest.component("upscale").unwrap().files[0].size;
+        std::fs::File::create(&file).unwrap().set_len(size).unwrap();
+        let state = NativeEngineState::new(paths);
+        *state.phase.write().await = "ready".to_string();
+        let revision = state.next_req_id.load(Ordering::Relaxed);
+        let status = state.status_snapshot().await;
+        let app = Router::new().route("/portrait", post(handle_portrait)).with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let res = post_image(addr, None, "288x2", "pad").await;
+        task.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert!(status.sizes.iter().all(|size| !size.ends_with("x2")));
+        assert_eq!(state.next_req_id.load(Ordering::Relaxed), revision);
+        assert_eq!(*state.phase.read().await, "ready");
+    }
+
+    #[tokio::test]
+    async fn status_exposes_realita_h3_and_rejects_unavailable_switch() {
+        let paths = paths("h3-switch-check");
+        let dir = paths.work_dir.clone();
+        let state = NativeEngineState::new(paths);
+        *state.phase.write().await = "ready".to_string();
+        let snapshot = state.status_snapshot().await;
+        assert_eq!(snapshot.video_engine, "vidu-s3");
+        assert!(snapshot.video_engines.iter().any(|e| e.key == "vidu-s3"));
+        let h3 = snapshot.video_engines.iter().find(|e| e.key == "h3").expect("h3 catalog entry");
+        assert!(!h3.available);
+        assert!(!h3.models_ready);
+
+        let app = Router::new()
+            .route("/api/avatar-live/engine", post(handle_engine))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let res = client
+            .post(format!("http://{addr}/api/avatar-live/engine"))
+            .json(&serde_json::json!({ "engine": "h3" }))
+            .send()
+            .await
+            .unwrap();
+        let status = res.status();
+        let body = res.text().await.unwrap();
+        task.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("Realita H3"), "unexpected body: {body}");
+        assert_eq!(*state.phase.read().await, "ready");
+    }
+
+    #[tokio::test]
+    async fn tryon_and_swap_status_routes_report_single_model_and_vsr_flag() {
+        let paths = paths("tryon-swap-status");
+        let dir = paths.work_dir.clone();
+        let state = NativeEngineState::new(paths);
+        let app = Router::new()
+            .route("/api/tryon/status", get(handle_tryon_status))
+            .route("/api/tryon/run", post(handle_tryon_run))
+            .route("/api/swap/status", get(handle_swap_status))
+            .route("/api/swap/run", post(handle_swap_run))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+
+        let tryon: serde_json::Value = client
+            .get(format!("http://{addr}/api/tryon/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tryon["models"].as_array().unwrap().len(), 1);
+        assert_eq!(tryon["models"][0]["id"], "wearact-480p");
+        assert_eq!(tryon["vsr_available"], false);
+
+        let swap: serde_json::Value = client
+            .get(format!("http://{addr}/api/swap/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(swap["models"].as_array().unwrap().len(), 1);
+        assert_eq!(swap["models"][0]["id"], "loxi-edit-fp8");
+        assert_eq!(swap["default_resolution"], "480p_rt");
+
+        let tryon_run = client
+            .post(format!("http://{addr}/api/tryon/run"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tryon_run.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let swap_run = client
+            .post(format!("http://{addr}/api/swap/run"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(swap_run.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        task.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // A subprocess with a real stdin/stdout handshake, but no CUDA or model load.
+    #[cfg(windows)]
+    fn test_engine(paths: &mut EnginePaths, width: u32, height: u32, fps: u32) {
+        paths.engine_path = paths.work_dir.join("fixture.cmd");
+        let ready = serde_json::json!({"event":"ready","width":width,"height":height,"fps":fps});
+        std::fs::write(&paths.engine_path, format!(
+            "@echo off\r\nif exist \"%~dp0fail-once\" (\r\n del \"%~dp0fail-once\"\r\n echo {{\"event\":\"error\",\"message\":\"fixture failure\"}}\r\n exit /b 1\r\n)\r\necho {ready}\r\nset /p request=\r\n"
+        )).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn worker_rejects_missing_scale_or_invalid_handshake() {
+        let mut paths = paths("worker-ready");
+        let start = |p: &EnginePaths, scale| NativeWorker::spawn(
+            &p.engine_path, &p.model_root, &p.image_path, &p.work_dir, 288, 512, scale, &[]
+        );
+        test_engine(&mut paths, 288, 512, 24);
+        assert!(start(&paths, 1).is_ok());
+        assert!(start(&paths, 2).is_err(), "missing NanoVSR must not run 1x");
+        test_engine(&mut paths, 576, 1024, 24);
+        assert!(start(&paths, 1).is_err(), "mismatched output dimensions");
+        test_engine(&mut paths, 288, 512, 30);
+        assert!(start(&paths, 1).is_err(), "unsupported FPS");
+        std::fs::remove_dir_all(&paths.work_dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn failure_restores_prior_worker_poster_and_idle() {
+        let mut paths = paths("rollback");
+        test_engine(&mut paths, 288, 512, 24);
+        let dir = paths.work_dir.clone();
+        let old = NativeWorker::spawn(
+            &paths.engine_path, &paths.model_root, &paths.image_path, &dir, 288, 512, 1, &[]
+        ).unwrap();
+        let st = NativeEngineState::new(paths);
+        *st.worker.lock().await = Some(old);
+        *st.idle_loop.write().await = Some(RenderedClip {
+            width: 288, height: 512, frames_rgb: vec![vec![99]], frames_pcm: vec![vec![0]]
+        });
+        let poster = st.portrait_png.read().await.clone();
+        std::fs::write(&poster, b"last good").unwrap();
+        *st.phase.write().await = "ready".into();
+        let app = Router::new().route("/portrait", post(handle_portrait)).with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(32, 56).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        // First fail the replacement handshake, then fail promotion of a valid image.
+        std::fs::write(dir.join("fail-once"), b"1").unwrap();
+        for i in 0..2 {
+            if i == 1 { std::fs::create_dir(dir.join("applied_portrait.bin")).unwrap(); }
+            let res = post_image(addr, Some(bytes.get_ref()), "288", "pad").await;
+            assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(*st.phase.read().await, "ready", "old worker restored on failure {i}");
+            assert_eq!(*st.portrait_png.read().await, poster);
+            assert_eq!(std::fs::read(&poster).unwrap(), b"last good");
+            assert!(st.worker.lock().await.as_mut().unwrap().is_alive());
+            assert_eq!(st.idle_loop.read().await.as_ref().unwrap().frames_rgb[0], [99]);
+        }
+        *st.worker.lock().await = None;
+        task.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn idle_merge_keeps_frames_and_reuses_body_allocations() {
+        check_idle_merge(4, 8, 13);
+    }
+
+    #[test]
+    #[ignore = "manual 288x512 and 576x1024 CPU memory benchmark"]
+    fn benchmark_idle_stitch() {
+        for (w, h) in [(288, 512), (576, 1024)] {
+            check_idle_merge(w, h, 72);
+        }
+    }
+
+    fn check_idle_merge(width: u32, height: u32, count: usize) {
+        let bytes = (width * height * 3) as usize;
+        let mut clips = Vec::new();
+        let mut retained = Vec::new();
+        for clip in 0..3 {
+            let mut rgb = Vec::new();
+            let mut pcm = Vec::new();
+            for i in 0..count {
+                let tag = (clip * count + i) as u8;
+                let frame = vec![tag; bytes];
+                let sound = vec![tag; 8000];
+                if (CROSSFADE_FRAMES..count - CROSSFADE_FRAMES).contains(&i) {
+                    retained.push((frame.as_ptr(), sound.as_ptr()));
+                }
+                rgb.push(frame);
+                pcm.push(sound);
+            }
+            clips.push((rgb, pcm));
+        }
+        let start = Instant::now();
+        let merged = merge_idle_clips(clips, width, height);
+        let elapsed = start.elapsed();
+        let mut body = 0;
+        let mut moved = 0;
+        let mut hash = Sha256::new();
+        let span = count - CROSSFADE_FRAMES;
+        assert_eq!(merged.frames_rgb.len(), 3 * span);
+        assert_eq!(merged.frames_pcm.len(), 3 * span);
+        for j in 0..3 * span {
+            let (clip, f) = (j / span, j % span);
+            let rgb = &merged.frames_rgb[j];
+            let sound = &merged.frames_pcm[j];
+            hash.update(rgb);
+            hash.update(sound);
+            if f < span - CROSSFADE_FRAMES {
+                let tag = (clip * count + CROSSFADE_FRAMES + f) as u8;
+                assert!(rgb.iter().all(|&v| v == tag));
+                assert!(sound.iter().all(|&v| v == tag));
+                moved += usize::from(retained[body] == (rgb.as_ptr(), sound.as_ptr()));
+                body += 1;
+            } else {
+                let k = f - (span - CROSSFADE_FRAMES);
+                let alpha = (k + 1) as f32 / (CROSSFADE_FRAMES + 1) as f32;
+                let tail = (clip * count + span + k) as f32;
+                let head = (((clip + 1) % 3) * count + k) as f32;
+                let value = ((1.0 - alpha) * tail + alpha * head).round() as u8;
+                assert!(rgb.iter().all(|&v| v == value));
+                assert!(sound.iter().all(|&v| v == 0));
+            }
+        }
+        eprintln!("idle {width}x{height} merge={elapsed:?} reused={moved}/{body} saved={}B hash={:x}",
+            moved * (bytes + 8000), hash.finalize());
+        assert_eq!(moved, body, "unmodified frame data must be moved, not copied");
+    }
 }

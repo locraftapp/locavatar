@@ -1,5 +1,9 @@
 mod asr;
+mod desktop_paths;
+mod idle_pacing;
 mod llm;
+mod local_dialogue;
+mod models;
 mod portrait;
 mod sentencepiece;
 mod server;
@@ -12,9 +16,10 @@ use server::{start_http_server, EnginePaths, NativeEngineState};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::async_runtime::JoinHandle;
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 use tts::{
     decode_audio_to_stereo_48k, delete_custom_voice_file, encode_wav_stereo_48k, MossTts,
     VoiceInfo, TTS_SAMPLE_RATE,
@@ -62,14 +67,19 @@ pub struct PlatformInfo {
     pub arch: String,
     pub gpu_summary: String,
     pub recommended_backend: String,
+    /// Free / total space on the volume that holds user data.
+    pub disk_free_bytes: u64,
+    pub disk_total_bytes: u64,
 }
 
 #[derive(Serialize)]
 pub struct DefaultPaths {
     pub project_root: String,
     pub model_root: String,
+    pub h3_model_root: String,
     pub work_dir: String,
     pub engine_path: String,
+    pub h3_engine_path: String,
     pub image_path: String,
 }
 
@@ -87,6 +97,12 @@ pub struct StartNativeArgs {
     pub image_path: String,
     pub work_dir: String,
     pub port: Option<u16>,
+    #[serde(default)]
+    pub h3_engine_path: Option<String>,
+    #[serde(default)]
+    pub h3_model_root: Option<String>,
+    #[serde(default)]
+    pub video_engine: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -276,14 +292,7 @@ fn probe_gpu_summary() -> (String, String) {
                         let backend = if gpu.to_ascii_lowercase().contains("amd")
                             || gpu.to_ascii_lowercase().contains("radeon")
                         {
-                            if std::env::var("HIP_PATH").is_ok()
-                                || std::env::var("HIP_PATH_62").is_ok()
-                                || Path::new(r"C:\Program Files\AMD\ROCm\6.2\bin\amdhip64_6.dll").is_file()
-                            {
-                                "AMD ROCm HIP"
-                            } else {
-                                "AMD / DirectML / ONNX"
-                            }
+                            "AMD / DirectML / ONNX"
                         } else if gpu.to_ascii_lowercase().contains("intel") {
                             "Intel / DirectML / ONNX"
                         } else {
@@ -302,44 +311,425 @@ fn probe_gpu_summary() -> (String, String) {
 #[tauri::command]
 fn get_platform_info() -> PlatformInfo {
     let (gpu_summary, recommended_backend) = probe_gpu_summary();
+    let (disk_free_bytes, disk_total_bytes) = probe_disk();
     PlatformInfo {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         gpu_summary,
         recommended_backend,
+        disk_free_bytes,
+        disk_total_bytes,
+    }
+}
+
+/// Free / total bytes on the volume holding the user data directory.
+fn probe_disk() -> (u64, u64) {
+    #[cfg(target_os = "windows")]
+    {
+        let out = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "$d=Get-PSDrive C; '{0} {1}' -f $d.Free,$d.Used",
+            ])
+            .output();
+        if let Ok(out) = out {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut parts = text.split_whitespace();
+            if let (Some(free), Some(used)) = (parts.next(), parts.next()) {
+                if let (Ok(free), Ok(used)) = (free.parse::<u64>(), used.parse::<u64>()) {
+                    return (free, free.saturating_add(used));
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(out) = Command::new("df").args(["-k", "/"]).output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(line) = text.lines().nth(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 4 {
+                    let total = cols[1].parse::<u64>().unwrap_or(0) * 1024;
+                    let avail = cols[3].parse::<u64>().unwrap_or(0) * 1024;
+                    return (avail, total);
+                }
+            }
+        }
+    }
+    (0, 0)
+}
+
+/// Runtime-owned data directory (`%APPDATA%\LocAvatar` on Windows).
+fn isolated_data_root() -> Option<PathBuf> {
+    std::env::var_os("LOCAVATAR_DATA_ROOT").map(PathBuf::from)
+}
+
+/// App-owned storage; a process launcher may select a separate existing data tree.
+fn app_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let base = app.path().data_dir().map_err(|e| e.to_string())?;
+    let default = base.join(if is_nvidia_package(app) { "LocAvatar NVIDIA Beta" } else { "LocAvatar" });
+    desktop_paths::data_root(default, isolated_data_root().as_deref())
+}
+
+fn is_nvidia_package(app: &tauri::AppHandle) -> bool {
+    app.config().identifier == "app.locraft.locavatar.nvidia"
+}
+
+fn selected_model_root(
+    app: &tauri::AppHandle,
+    requested: Option<&str>,
+) -> Result<desktop_paths::ModelRoot, String> {
+    // Validate a supplied data scope even when the launcher sets both variables.
+    let data = app_data_dir(app)?;
+    let managed = match std::env::var_os("LOCAVATAR_MODEL_ROOT").filter(|p| !p.is_empty()) {
+        Some(path) => desktop_paths::data_root(data.join("models"), Some(Path::new(&path)))
+            .map_err(|_| "LOCAVATAR_MODEL_ROOT must be an existing absolute local directory")?,
+        None => data.join("models"),
+    };
+    desktop_paths::model_root(
+        managed,
+        requested.map(str::trim).filter(|p| !p.is_empty()).map(Path::new),
+        isolated_data_root().is_some(),
+    )
+}
+
+fn manifest_path_for(app: &tauri::AppHandle, filename: &str) -> Result<PathBuf, String> {
+    if let Ok(dir) = app.path().resource_dir() {
+        for candidate in [
+            dir.join("resources").join(filename),
+            dir.join(filename),
+        ] {
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("resources")
+        .join(filename);
+    if dev.is_file() {
+        return Ok(dev);
+    }
+    Err(format!("model manifest not found: {filename}"))
+}
+
+fn load_manifest(app: &tauri::AppHandle) -> Result<models::Manifest, String> {
+    models::Manifest::load(&manifest_path_for(app, models::MANIFEST_FILE)?)
+}
+
+fn load_h3_manifest(app: &tauri::AppHandle) -> Result<models::Manifest, String> {
+    models::Manifest::load(&manifest_path_for(app, models::H3_MANIFEST_FILE)?)
+}
+
+struct ModelsState {
+    cancel: Arc<AtomicBool>,
+    h3_cancel: Arc<AtomicBool>,
+}
+
+#[tauri::command]
+fn models_manifest(app: tauri::AppHandle) -> Result<models::Manifest, String> {
+    load_manifest(&app)
+}
+
+#[tauri::command]
+fn h3_models_manifest(app: tauri::AppHandle) -> Result<models::Manifest, String> {
+    load_h3_manifest(&app)
+}
+
+fn h3_engine_binary_path(app: &tauri::AppHandle, root: &Path) -> PathBuf {
+    let executable = if cfg!(target_os = "windows") {
+        "h3_stream_daemon.exe"
+    } else {
+        "h3_stream_daemon"
+    };
+    if let Ok(resources) = app.path().resource_dir() {
+        for candidate in [
+            resources.join("resources").join("win-nvidia").join(executable),
+            resources.join("engine").join(executable),
+        ] {
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    for candidate in [
+        root.join("build-win").join("bin").join(executable),
+        root.join("build-sm120-h3").join("bin").join(executable),
+        root.join("build-sm89-h3").join("bin").join(executable),
+        root.join("build").join("bin").join(executable),
+        root.join("build").join(executable),
+    ] {
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    root.join(if cfg!(target_os = "windows") { "build-win" } else { "build" })
+        .join("bin")
+        .join(executable)
+}
+
+fn h3_worker_script_path(root: &Path) -> Option<PathBuf> {
+    let candidate = root
+        .join("engines")
+        .join("nvidia")
+        .join("h3")
+        .join("scripts")
+        .join("h3_live_worker.py");
+    if candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn resolve_h3_model_root(
+    app: &tauri::AppHandle,
+    model_root: Option<&str>,
+    h3_model_root: Option<&str>,
+) -> Result<PathBuf, String> {
+    if let Some(explicit) = h3_model_root.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(explicit);
+        return Ok(if p.is_absolute() {
+            p
+        } else {
+            find_project_root().join(p)
+        });
+    }
+    if let Some(env_dir) = std::env::var_os("LOCAVATAR_H3_MODELS").filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(env_dir);
+        if p.is_absolute() {
+            return Ok(p);
+        }
+    }
+    let base = match model_root.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let p = PathBuf::from(raw);
+            if p.is_absolute() {
+                p
+            } else {
+                find_project_root().join(p)
+            }
+        }
+        None => selected_model_root(app, None)?.path,
+    };
+    let nested = base.join("h3");
+    if nested.is_dir() {
+        return Ok(nested);
+    }
+    let project_h3 = find_project_root().join("models").join("h3-realtime");
+    if project_h3.is_dir() {
+        return Ok(project_h3);
+    }
+    Ok(nested)
+}
+
+/// Use the same engine resolution for provisioning and for backend launch.
+fn engine_binary_path(app: &tauri::AppHandle, root: &Path) -> PathBuf {
+    if is_nvidia_package(app) {
+        return app
+            .path()
+            .resource_dir()
+            .unwrap_or_else(|_| root.join(".locavatar"))
+            .join("resources")
+            .join("win-nvidia")
+            .join("vidu_generate.exe");
+    }
+
+    let executable = if cfg!(target_os = "windows") { "vidu_generate.exe" } else { "vidu_generate" };
+    if let Ok(resources) = app.path().resource_dir() {
+        let bundled = resources.join("engine").join(executable);
+        if bundled.is_file() {
+            return bundled;
+        }
+    }
+
+    if cfg!(target_os = "windows") {
+        let native = root.join("build-win").join("bin");
+        if native.join(executable).is_file()
+            && native.join("vidu_worker.dll").is_file()
+            && native.join("vidu-tokenizer.exe").is_file()
+        {
+            return native.join(executable);
+        }
+        return root.join("build").join(executable);
+    }
+
+    let built = root.join("build").join(executable);
+    if built.is_file() {
+        built
+    } else {
+        root.join("build-sm75").join(executable)
     }
 }
 
 #[tauri::command]
-fn get_default_paths() -> DefaultPaths {
-    let root = find_project_root();
-    let model_root = root.join("models").join("avatar-mini-int4");
-    let work_dir = root.join(".locavatar-work");
-    let engine_path = if cfg!(target_os = "windows") {
-        let amd = root.join("build").join("windows-amd").join("bin").join("vidu_generate.exe");
-        if amd.is_file() {
-            amd
-        } else {
-            root.join("build").join("vidu_generate.exe")
-        }
-    } else {
-        root.join("build-sm75").join("vidu_generate")
+fn models_status(
+    app: tauri::AppHandle,
+    model_root: Option<String>,
+) -> Result<models::StatusReport, String> {
+    let manifest = load_manifest(&app)?;
+    let selection = selected_model_root(&app, model_root.as_deref())?;
+    let mut report = models::status(&manifest, &selection.path);
+    report.can_download = selection.can_download;
+    report.engine_available = engine_binary_path(&app, &find_project_root()).is_file();
+    Ok(report)
+}
+
+#[tauri::command]
+async fn models_download(
+    app: tauri::AppHandle,
+    state: State<'_, ModelsState>,
+    components: Vec<String>,
+    model_root: Option<String>,
+) -> Result<(), String> {
+    let selection = selected_model_root(&app, model_root.as_deref())?;
+    if !selection.can_download {
+        return Err("This model directory is read-only in the app. Add the missing files yourself, or switch to the app's default model directory to download.".into());
+    }
+    let root = selection.path;
+    let manifest = load_manifest(&app)?;
+    let client = models::http_client()?;
+    state.cancel.store(false, Ordering::Relaxed);
+    let cancel = state.cancel.clone();
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let result = models::download(&client, &manifest, &components, &root, cancel, |p| {
+            let _ = handle.emit("models:progress", &p);
+        })
+        .await;
+        let _ = handle.emit(
+            "models:finished",
+            serde_json::json!({ "ok": result.is_ok(), "error": result.err() }),
+        );
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn models_cancel(state: State<'_, ModelsState>) -> Result<(), String> {
+    state.cancel.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+#[tauri::command]
+fn h3_models_status(
+    app: tauri::AppHandle,
+    model_root: Option<String>,
+    h3_model_root: Option<String>,
+) -> Result<models::StatusReport, String> {
+    let manifest = load_h3_manifest(&app)?;
+    let root = resolve_h3_model_root(&app, model_root.as_deref(), h3_model_root.as_deref())?;
+    let mut report = models::status(&manifest, &root);
+    report.can_download = isolated_data_root().is_none();
+    let project_root = find_project_root();
+    report.engine_available = h3_engine_binary_path(&app, &project_root).is_file()
+        && h3_worker_script_path(&project_root).is_some();
+    Ok(report)
+}
+
+#[tauri::command]
+async fn h3_models_download(
+    app: tauri::AppHandle,
+    state: State<'_, ModelsState>,
+    components: Vec<String>,
+    model_root: Option<String>,
+    h3_model_root: Option<String>,
+) -> Result<(), String> {
+    if isolated_data_root().is_some() {
+        return Err("Downloads are disabled in isolated test mode.".into());
+    }
+    let root = resolve_h3_model_root(&app, model_root.as_deref(), h3_model_root.as_deref())?;
+    let manifest = load_h3_manifest(&app)?;
+    let client = models::http_client()?;
+    state.h3_cancel.store(false, Ordering::Relaxed);
+    let cancel = state.h3_cancel.clone();
+    let handle = app.clone();
+    let opts = models::DownloadOptions {
+        force_small_redownload: false,
+        ..models::DownloadOptions::default()
     };
+    tauri::async_runtime::spawn(async move {
+        let result = models::download_with(&client, &manifest, &components, &root, cancel, &opts, |p| {
+            let _ = handle.emit("h3-models:progress", &p);
+        })
+        .await;
+        let _ = handle.emit(
+            "h3-models:finished",
+            serde_json::json!({ "ok": result.is_ok(), "error": result.err() }),
+        );
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn h3_models_cancel(state: State<'_, ModelsState>) -> Result<(), String> {
+    state.h3_cancel.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+#[tauri::command]
+fn delete_model_component(
+    app: tauri::AppHandle,
+    manifest_kind: String,
+    component_id: String,
+    model_root: Option<String>,
+    h3_model_root: Option<String>,
+) -> Result<usize, String> {
+    if isolated_data_root().is_some() {
+        return Err("Model deletion is disabled in isolated test mode.".into());
+    }
+    if manifest_kind == "h3" {
+        let manifest = load_h3_manifest(&app)?;
+        let root = resolve_h3_model_root(&app, model_root.as_deref(), h3_model_root.as_deref())?;
+        return models::delete_component(&manifest, &component_id, &root);
+    }
+    let manifest = load_manifest(&app)?;
+    let selection = selected_model_root(&app, model_root.as_deref())?;
+    models::delete_component(&manifest, &component_id, &selection.path)
+}
+
+#[tauri::command]
+fn get_default_paths(app: tauri::AppHandle) -> Result<DefaultPaths, String> {
+    let root = find_project_root();
+    let data_dir = app_data_dir(&app)?;
+    let model_root = selected_model_root(&app, None)?.path;
+    let h3_model_root = resolve_h3_model_root(&app, Some(&model_root.to_string_lossy()), None)?;
+    let work_dir = data_dir.join("work");
+    let engine_path = engine_binary_path(&app, &root);
+    let h3_engine_path = h3_engine_binary_path(&app, &root);
     let image_path = {
         let p1 = root.join("assets").join("demo").join("avatar_example_image.png");
-        if p1.is_file() {
+        let p2 = root.join("assets").join("portrait.png");
+        // Installed builds ship the default portrait as a bundle resource; the
+        // repo-relative paths above only resolve in a source checkout.
+        let bundled = app
+            .path()
+            .resource_dir()
+            .ok()
+            .map(|d| d.join("resources").join("portrait.png"))
+            .filter(|p| p.is_file());
+        if is_nvidia_package(&app) {
+            bundled.unwrap_or_else(|| PathBuf::from("resources/portrait.png"))
+        } else if p1.is_file() {
             p1
+        } else if p2.is_file() {
+            p2
+        } else if let Some(p) = bundled {
+            p
         } else {
-            root.join("assets").join("portrait.png")
+            p2
         }
     };
-    DefaultPaths {
+    Ok(DefaultPaths {
         project_root: root.to_string_lossy().to_string(),
         model_root: model_root.to_string_lossy().to_string(),
+        h3_model_root: h3_model_root.to_string_lossy().to_string(),
         work_dir: work_dir.to_string_lossy().to_string(),
         engine_path: engine_path.to_string_lossy().to_string(),
+        h3_engine_path: h3_engine_path.to_string_lossy().to_string(),
         image_path: image_path.to_string_lossy().to_string(),
-    }
+    })
 }
 
 fn check_components(root: &Path, specs: &[(&str, &str, &str, &str)]) -> Vec<ModelComponentStatus> {
@@ -388,7 +778,11 @@ fn build_family(
 }
 
 #[tauri::command]
-fn inspect_models_grouped(model_root: String) -> Vec<ModelModuleStatus> {
+fn inspect_models_grouped(
+    app: tauri::AppHandle,
+    model_root: String,
+    h3_model_root: Option<String>,
+) -> Vec<ModelModuleStatus> {
     let root = {
         let p = PathBuf::from(model_root.trim());
         if p.is_absolute() {
@@ -397,14 +791,16 @@ fn inspect_models_grouped(model_root: String) -> Vec<ModelModuleStatus> {
             find_project_root().join(p)
         }
     };
+    let h3_root = resolve_h3_model_root(&app, Some(&model_root), h3_model_root.as_deref())
+        .unwrap_or_else(|_| root.join("h3"));
 
     vec![
         ModelModuleStatus {
             id: "video".to_string(),
             name_zh: "视频生成".to_string(),
             name_en: "Video Generation".to_string(),
-            subtitle_zh: "数字人视频驱动主干与编解码器（支持多代模型扩展）".to_string(),
-            subtitle_en: "Avatar video generation backbones and their VAE / encoder suites".to_string(),
+            subtitle_zh: "数字人视频驱动主干与编解码器（支持 Vidu-S3 / SenseNova-Realita H3 切换）".to_string(),
+            subtitle_en: "Avatar video generation backbones and their VAE / encoder suites (Vidu-S3 & SenseNova-Realita H3)".to_string(),
             families: vec![
                 build_family(
                     &root,
@@ -421,17 +817,43 @@ fn inspect_models_grouped(model_root: String) -> Vec<ModelModuleStatus> {
                     ],
                 ),
                 build_family(
-                    &root,
-                    "minimax-h3",
-                    "MiniMax-H3",
-                    "下一代交互视频生成架构（预留 H3 Backbone / VAE / 编码器模块）",
-                    "Next-gen interactive video generation suite (reserved for H3 Backbone / VAE / Encoders)",
-                    "planned",
+                    &h3_root,
+                    "realita-h3",
+                    "SenseNova-Realita V1.0 (H3)",
+                    "新一代 MiniMax-H3 实时交互数字人架构（NVFP4 DiT + Qwen3-VL-32B NVFP4 + FAST8 / Sol-24L VAE）",
+                    "SenseNova-Realita V1.0 (MiniMax-H3) real-time avatar suite (NVFP4 DiT + Qwen3-VL-32B NVFP4 + FAST8 / Sol-24L VAE)",
+                    "active",
                     &[
-                        ("h3-diffusion", "H3 Diffusion Backbone", "Backbone", "h3/diffusion_models"),
-                        ("h3-vae", "H3 Video VAE", "VAE", "h3/vae"),
-                        ("h3-text", "H3 Text Encoder", "Text Encoder", "h3/text_encoders"),
-                        ("h3-audio", "H3 Audio Encoder", "Audio Encoder", "h3/audio_encoders"),
+                        (
+                            "h3_dit_nvfp4",
+                            "Realita H3 DiT · NVFP4 (RTX 4090 / SM89)",
+                            "DiT (SM89)",
+                            "diffusion_models/minimax_h3_sensenova_realita_v1_pruned_nvfp4_convrot.safetensors",
+                        ),
+                        (
+                            "h3_dit_svdquant",
+                            "Realita H3 DiT · SVDQuant NVFP4 (RTX 5090 / SM120)",
+                            "DiT (SM120)",
+                            "diffusion_models/minimax_h3_sensenova_realita_v1_pruned_svdquant_nvfp4.safetensors",
+                        ),
+                        (
+                            "h3_text_encoder",
+                            "Qwen3-VL-32B (NVFP4) & Tokenizer",
+                            "Text Encoder",
+                            "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_convrot.safetensors",
+                        ),
+                        (
+                            "h3_vae_core",
+                            "H3 Video VAE (FP16) + FAST8 + Audio VAE",
+                            "VAE Core",
+                            "vae/minimax_h3_video_vae_fp16.safetensors",
+                        ),
+                        (
+                            "h3_vae_sol24",
+                            "Sol-H3 24L VAE (高画质可选)",
+                            "VAE 24L",
+                            "vae/fast_h3_vae_noncausal_24l_bf16.safetensors",
+                        ),
                     ],
                 ),
             ],
@@ -540,8 +962,8 @@ fn inspect_models_grouped(model_root: String) -> Vec<ModelModuleStatus> {
 }
 
 #[tauri::command]
-fn inspect_models(model_root: String) -> Vec<ModelComponentStatus> {
-    inspect_models_grouped(model_root)
+fn inspect_models(app: tauri::AppHandle, model_root: String) -> Vec<ModelComponentStatus> {
+    inspect_models_grouped(app, model_root, None)
         .into_iter()
         .flat_map(|m| m.families)
         .filter(|f| f.status == "active")
@@ -551,13 +973,24 @@ fn inspect_models(model_root: String) -> Vec<ModelComponentStatus> {
 
 // ---- Standalone MOSS TTS & Voice Cloning (Zero server required) ----
 
-async fn ensure_moss_loaded(
-    moss_state: &SharedMoss,
+fn standalone_voice_paths(
+    app: &tauri::AppHandle,
     model_root: &str,
     work_dir: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    if isolated_data_root().is_some() {
+        let model_root = selected_model_root(app, None)?.path;
+        let work = desktop_paths::work_root(PathBuf::new(), Some(&app_data_dir(app)?))?;
+        return Ok((resolve_moss_dir(&model_root.to_string_lossy()), work.join("voices")));
+    }
+    Ok((resolve_moss_dir(model_root), resolve_work_voices_dir(work_dir)))
+}
+
+async fn ensure_moss_loaded(
+    moss_state: &SharedMoss,
+    moss_dir: PathBuf,
+    voices_dir: PathBuf,
 ) -> Result<(), String> {
-    let moss_dir = resolve_moss_dir(model_root);
-    let voices_dir = resolve_work_voices_dir(work_dir);
 
     {
         let guard = moss_state.lock().await;
@@ -591,12 +1024,12 @@ async fn ensure_moss_loaded(
 
 #[tauri::command]
 async fn moss_list_voices(
+    app: tauri::AppHandle,
     moss_state: State<'_, SharedMoss>,
     model_root: String,
     work_dir: String,
 ) -> Result<MossVoiceCatalog, String> {
-    let moss_dir = resolve_moss_dir(&model_root);
-    let voices_dir = resolve_work_voices_dir(&work_dir);
+    let (moss_dir, voices_dir) = standalone_voice_paths(&app, &model_root, &work_dir)?;
     let model_exists = moss_weights_ready(&moss_dir);
 
     // If full engine is already loaded for the same paths, return its live voice list
@@ -648,13 +1081,15 @@ async fn moss_list_voices(
 
 #[tauri::command]
 async fn moss_clone_draft(
+    app: tauri::AppHandle,
     moss_state: State<'_, SharedMoss>,
     model_root: String,
     work_dir: String,
     audio_bytes: Vec<u8>,
 ) -> Result<CloneDraftResult, String> {
     let moss_arc = moss_state.inner().clone();
-    ensure_moss_loaded(&moss_arc, &model_root, &work_dir).await?;
+    let (moss_dir, voices_dir) = standalone_voice_paths(&app, &model_root, &work_dir)?;
+    ensure_moss_loaded(&moss_arc, moss_dir, voices_dir).await?;
 
     let stereo = tokio::task::spawn_blocking(move || decode_audio_to_stereo_48k(&audio_bytes))
         .await
@@ -686,6 +1121,7 @@ async fn moss_clone_draft(
 
 #[tauri::command]
 async fn moss_preview_clone(
+    app: tauri::AppHandle,
     moss_state: State<'_, SharedMoss>,
     model_root: String,
     work_dir: String,
@@ -693,7 +1129,8 @@ async fn moss_preview_clone(
     text: String,
 ) -> Result<Vec<u8>, String> {
     let moss_arc = moss_state.inner().clone();
-    ensure_moss_loaded(&moss_arc, &model_root, &work_dir).await?;
+    let (moss_dir, voices_dir) = standalone_voice_paths(&app, &model_root, &work_dir)?;
+    ensure_moss_loaded(&moss_arc, moss_dir, voices_dir).await?;
 
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
         let mut guard = moss_arc.blocking_lock();
@@ -715,6 +1152,7 @@ async fn moss_preview_clone(
 
 #[tauri::command]
 async fn moss_preview_voice(
+    app: tauri::AppHandle,
     moss_state: State<'_, SharedMoss>,
     model_root: String,
     work_dir: String,
@@ -722,7 +1160,8 @@ async fn moss_preview_voice(
     text: String,
 ) -> Result<Vec<u8>, String> {
     let moss_arc = moss_state.inner().clone();
-    ensure_moss_loaded(&moss_arc, &model_root, &work_dir).await?;
+    let (moss_dir, voices_dir) = standalone_voice_paths(&app, &model_root, &work_dir)?;
+    ensure_moss_loaded(&moss_arc, moss_dir, voices_dir).await?;
 
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
         let mut guard = moss_arc.blocking_lock();
@@ -739,6 +1178,7 @@ async fn moss_preview_voice(
 
 #[tauri::command]
 async fn moss_save_clone(
+    app: tauri::AppHandle,
     moss_state: State<'_, SharedMoss>,
     model_root: String,
     work_dir: String,
@@ -746,7 +1186,8 @@ async fn moss_save_clone(
     name: String,
 ) -> Result<SaveCloneResult, String> {
     let moss_arc = moss_state.inner().clone();
-    ensure_moss_loaded(&moss_arc, &model_root, &work_dir).await?;
+    let (moss_dir, voices_dir) = standalone_voice_paths(&app, &model_root, &work_dir)?;
+    ensure_moss_loaded(&moss_arc, moss_dir, voices_dir).await?;
 
     let mut guard = moss_arc.lock().await;
     let Some((codes, _)) = guard.drafts.remove(&clone_id) else {
@@ -779,13 +1220,13 @@ async fn moss_save_clone(
 
 #[tauri::command]
 async fn moss_delete_voice(
+    app: tauri::AppHandle,
     moss_state: State<'_, SharedMoss>,
     model_root: String,
     work_dir: String,
     voice_id: String,
 ) -> Result<Vec<VoiceInfo>, String> {
-    let moss_dir = resolve_moss_dir(&model_root);
-    let voices_dir = resolve_work_voices_dir(&work_dir);
+    let (moss_dir, voices_dir) = standalone_voice_paths(&app, &model_root, &work_dir)?;
     let mut guard = moss_state.lock().await;
     let same_dir = guard.loaded_voices_dir.as_deref() == Some(voices_dir.as_path());
     if same_dir {
@@ -827,9 +1268,16 @@ async fn get_backend_logs(state: State<'_, SharedHost>) -> Result<Vec<String>, S
 }
 
 #[tauri::command]
-async fn start_backend(state: State<'_, SharedHost>, args: StartNativeArgs) -> Result<BackendState, String> {
-    let port = args.port.unwrap_or(8894);
+async fn start_backend(app: tauri::AppHandle, state: State<'_, SharedHost>, args: StartNativeArgs) -> Result<BackendState, String> {
+    let port = args.port.unwrap_or(if is_nvidia_package(&app) { 18894 } else { 8894 });
     let endpoint = format!("http://127.0.0.1:{}", port);
+    let model_root = selected_model_root(&app, Some(&args.model_root))?.path;
+    let isolated_data = if isolated_data_root().is_some() {
+        Some(app_data_dir(&app)?)
+    } else {
+        None
+    };
+    let work_dir = desktop_paths::work_root(PathBuf::from(&args.work_dir), isolated_data.as_deref())?;
 
     {
         let mut guard = state.lock().map_err(|e| e.to_string())?;
@@ -842,11 +1290,39 @@ async fn start_backend(state: State<'_, SharedHost>, args: StartNativeArgs) -> R
         guard.logs.push(format!("[native] Starting LocAvatar native server on {}", endpoint));
     }
 
+    let project_root = find_project_root();
+    let h3_engine_path = args
+        .h3_engine_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let detected = h3_engine_binary_path(&app, &project_root);
+            detected.is_file().then_some(detected)
+        });
+    let h3_model_root = resolve_h3_model_root(
+        &app,
+        Some(&model_root.to_string_lossy()),
+        args.h3_model_root.as_deref(),
+    )?;
+    let initial_video_engine = args
+        .video_engine
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| *s == "h3" || *s == "vidu-s3")
+        .unwrap_or("vidu-s3")
+        .to_string();
+
     let paths = EnginePaths {
         engine_path: PathBuf::from(&args.engine_path),
-        model_root: PathBuf::from(&args.model_root),
+        h3_engine_path,
+        h3_worker_script: h3_worker_script_path(&project_root),
+        h3_model_root,
+        model_root,
         image_path: PathBuf::from(&args.image_path),
-        work_dir: PathBuf::from(&args.work_dir),
+        work_dir,
+        initial_video_engine,
     };
 
     let engine_state = NativeEngineState::new(paths);
@@ -933,12 +1409,25 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(host)
         .manage(moss)
+        .manage(ModelsState {
+            cancel: Arc::new(AtomicBool::new(false)),
+            h3_cancel: Arc::new(AtomicBool::new(false)),
+        })
         .invoke_handler(tauri::generate_handler![
             get_platform_info,
             get_default_paths,
             get_default_poster,
             inspect_models,
             inspect_models_grouped,
+            models_manifest,
+            models_status,
+            models_download,
+            models_cancel,
+            h3_models_manifest,
+            h3_models_status,
+            h3_models_download,
+            h3_models_cancel,
+            delete_model_component,
             moss_list_voices,
             moss_clone_draft,
             moss_preview_clone,

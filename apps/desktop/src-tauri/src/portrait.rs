@@ -4,10 +4,13 @@ use std::path::Path;
 pub const ALIGN: u32 = 32;
 pub const MAX_LATENT_TOKENS: u32 = 4096;
 pub const LATENT_STRIDE: u32 = 16;
-pub const DEFAULT_SIZE: &str = "480x2";
+pub const DEFAULT_SIZE: &str = "288";
 
 pub fn parse_size_preset(size: &str) -> Result<(u32, u32), String> {
     match size {
+        "288" => Ok((288, 1)),
+        "384" => Ok((384, 1)),
+        "480" => Ok((480, 1)),
         "288x2" => Ok((288, 2)),
         "384x2" => Ok((384, 2)),
         "480x2" => Ok((480, 2)),
@@ -18,8 +21,47 @@ pub fn parse_size_preset(size: &str) -> Result<(u32, u32), String> {
     }
 }
 
-pub fn available_sizes() -> Vec<&'static str> {
-    vec!["288x2", "384x2", "480x2", "512", "640", "768"]
+pub fn available_sizes(upscale: bool) -> Vec<&'static str> {
+    let mut sizes = vec!["288", "384", "480", "512", "640", "768"];
+    if upscale {
+        sizes.extend(["288x2", "384x2", "480x2"]);
+    }
+    sizes
+}
+
+/// Each engine has one immutable model root. Polling status must not re-read
+/// the weight each time; an explicit 2x apply always verifies before teardown.
+#[derive(Default)]
+pub struct UpscalerCheck(std::sync::Mutex<Option<(std::time::SystemTime, bool)>>);
+
+impl UpscalerCheck {
+    pub fn available(&self, root: &Path, recheck: bool) -> bool {
+        use sha2::{Digest, Sha256};
+        static ENTRY: std::sync::OnceLock<Option<crate::models::FileEntry>> = std::sync::OnceLock::new();
+        let Some(entry) = ENTRY.get_or_init(|| {
+            let manifest: crate::models::Manifest =
+                serde_json::from_str(include_str!("../resources/model-manifest.json")).ok()?;
+            manifest.component("upscale")?.files.iter()
+                .find(|file| file.path == "upscale_models/nanovsr_644k_x4.safetensors").cloned()
+        }) else { return false; };
+        let path = root.join(&entry.path);
+        let Ok(meta) = path.metadata() else { return false; };
+        if !meta.is_file() || meta.len() != entry.size {
+            return false;
+        }
+        let modified = meta.modified().ok();
+        let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !recheck {
+            if let (Some(stamp), Some((previous, available))) = (modified, *cache) {
+                if stamp == previous { return available; }
+            }
+        }
+        let verified = std::fs::read(&path).is_ok_and(|data| {
+            format!("{:x}", Sha256::digest(data)).eq_ignore_ascii_case(&entry.sha256)
+        });
+        *cache = modified.map(|stamp| (stamp, verified));
+        verified
+    }
 }
 
 fn align_down(v: f64) -> u32 {

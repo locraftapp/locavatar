@@ -62,6 +62,21 @@ Tensor h3_attend_with_kvcache_bf16(const Tensor& q_rot,
                                    const std::vector<const Tensor*>& v_segments,
                                    const Tensor& key_positions,
                                    const Tensor& inv_freq,
-                                   const std::vector<uint8_t>* k_is_roped = nullptr);
+                                   const std::vector<uint8_t>* k_is_roped = nullptr,
+                                   int block_index = -1,
+                                   uint64_t prefix_pos_hash = 0);
 void clear_h3_kv_workspace();
+
+// Native BF16/FP8 fused primitives for FastH3 8-layer Video VAE decoder (zero per-block allocation):
+void h3_rms_norm_to_bf16(const Tensor& x_fp32, const Tensor& weight_fp32, Tensor& out_bf16, float eps = 1e-5f);
+void h3_bf16_gemm_into(const Tensor& x_bf16, const Tensor& w_bf16, Tensor& out_bf16);
+bool h3_fp8_vae_gemm_available();
+void h3_quantize_bf16_to_fp8_weight(const Tensor& w_bf16, Tensor& w_fp8_out, float& scale_out);
+void h3_bf16_x_fp8_gemm_into(const Tensor& x_bf16, const Tensor& w_fp8, float w_scale, Tensor& out_bf16);
+void h3_vae_prepare_qkv_bf16(const Tensor& qkv_bf16, const Tensor& qkv_bias_fp32,
+                             const Tensor& inv_freq, const Tensor& positions,
+                             Tensor& q_bf16, Tensor& k_bf16, Tensor& v_bf16);
+void h3_swiglu_bias_bf16(const Tensor& x_bf16, const Tensor& bias_fp32, Tensor& out_bf16, bool value_first = true);
+void h3_scaled_residual_bias_bf16_inplace(Tensor& hidden_fp32, const Tensor& branch_bf16,
+                                          const Tensor& bias_fp32, const Tensor& scale_fp32);
 }

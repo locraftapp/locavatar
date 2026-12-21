@@ -1,16 +1,19 @@
 #include "api/vidu_native_media.h"
 
+#include "platform/platform.h"
+
 #include <array>
 #include <cerrno>
+#include <atomic>
+#include <chrono>
 #include <cmath>
-#include <fcntl.h>
-#include <fstream>
-#include <spawn.h>
-#include <system_error>
-#include <sys/wait.h>
-#include <unistd.h>
 
-extern char** environ;
+#include <fstream>
+
+#include <system_error>
+
+
+
 
 namespace vidu::media {
 namespace {
@@ -112,10 +115,21 @@ std::vector<uint8_t> resize(const std::string& pixels, int in_w, int in_h, int w
 }
 
 Scratch::Scratch(const std::filesystem::path& parent) {
-    if (!parent.empty()) std::filesystem::create_directories(parent);
-    auto name = (parent / ".vidu-XXXXXX").string();
-    if (!mkdtemp(name.data())) throw std::system_error(errno, std::generic_category(), "Cannot create Vidu work directory");
-    path = std::move(name);
+    std::error_code ec;
+    const auto base = parent.empty() ? std::filesystem::temp_directory_path(ec) : parent;
+    if (ec) throw std::system_error(ec, "Cannot resolve the Vidu temp directory");
+    std::filesystem::create_directories(base, ec);
+    static std::atomic<unsigned> counter{0};
+    for (int attempt = 0; attempt < 128; ++attempt) {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const auto candidate =
+            base / (".vidu-" + std::to_string(stamp) + "-" + std::to_string(counter.fetch_add(1)));
+        if (std::filesystem::create_directory(candidate, ec) && !ec) {
+            path = candidate;
+            return;
+        }
+    }
+    throw std::runtime_error("Cannot create Vidu work directory");
 }
 
 Scratch::~Scratch() {
@@ -136,27 +150,7 @@ void write(const std::filesystem::path& path, const std::string& contents) {
 }
 
 void run(std::vector<std::string> args, const std::filesystem::path& input, const std::filesystem::path& output) {
-    const auto check = [&](int code) {
-        if (code) throw std::system_error(code, std::generic_category(), args.front());
-    };
-    posix_spawn_file_actions_t actions;
-    check(posix_spawn_file_actions_init(&actions));
-    struct Cleanup {
-        posix_spawn_file_actions_t* value;
-        ~Cleanup() { posix_spawn_file_actions_destroy(value); }
-    } cleanup{&actions};
-    check(posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, input.empty() ? "/dev/null" : input.c_str(), O_RDONLY, 0));
-    if (!output.empty()) check(posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, output.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600));
-    std::vector<char*> argv;
-    for (auto& arg : args) argv.push_back(arg.data());
-    argv.push_back(nullptr);
-    pid_t child;
-    check(posix_spawnp(&child, argv[0], &actions, nullptr, argv.data(), environ));
-    int status = 0;
-    while (waitpid(child, &status, 0) < 0) {
-        if (errno != EINTR) check(errno);
-    }
-    if (!WIFEXITED(status) || WEXITSTATUS(status)) throw std::runtime_error(args.front() + " failed");
+    vidu::platform::run_process(args, input, output);
 }
 
 std::pair<int, int> image_size(const std::filesystem::path& path, const Scratch& scratch) {
@@ -208,7 +202,16 @@ json mux(const std::filesystem::path& path, const at::Tensor& frames, const at::
     auto pcm = at::cat({at::zeros({1, 2, rate / fps}), audio}, 2).slice(2, 0, samples);
     if (pcm.size(2) != samples) throw std::runtime_error("Audio does not cover the output timeline");
     write_tensor(pcm_raw, (pcm * 32768).floor().clamp(-32768, 32767).to(at::kShort).transpose(1, 2).contiguous());
-    const auto watermark = "drawtext=text='AI-generated':fontcolor=white@0.15:fontsize=" + std::to_string(std::max<int64_t>(18, width / 32)) +
+    std::string font;
+#ifdef _WIN32
+    // Windows FFmpeg builds may crash when drawtext uses a missing default
+    // fontconfig. Use a system font explicitly; escape the drive separator
+    // for the filter parser (CreateProcess itself does not use a shell).
+    auto path_arg = vidu::platform::watermark_font().generic_string();
+    if (auto colon = path_arg.find(':'); colon != std::string::npos) path_arg.insert(colon, "\\");
+    font = "fontfile='" + path_arg + "':";
+#endif
+    const auto watermark = "drawtext=" + font + "text='AI-generated':fontcolor=white@0.15:fontsize=" + std::to_string(std::max<int64_t>(18, width / 32)) +
         ":x=w-tw-10:y=h-th-10:shadowcolor=black@0.10:shadowx=1:shadowy=1";
     run({"ffmpeg", "-v", "error", "-n", "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size",
          std::to_string(width) + "x" + std::to_string(height), "-framerate", "24", "-i", rgb_raw.string(),

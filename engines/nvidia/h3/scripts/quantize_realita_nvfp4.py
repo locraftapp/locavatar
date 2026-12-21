@@ -8,12 +8,25 @@ weights and DWD pixel-head weights embedded.
 import argparse
 import json
 import struct
+import sys
 import time
 from pathlib import Path
 
 import numpy as np
 import torch
-from safetensors import safe_open
+
+try:
+    from safetensors import safe_open as _st_safe_open
+except ImportError:
+    _st_safe_open = None
+
+
+def safe_open(path: str, framework: str = "pt", device: str = "cpu"):
+    if _st_safe_open is not None:
+        return _st_safe_open(path, framework=framework, device=device)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from quantize_realita_svdquant_nvfp4 import MmapSafetensors
+    return MmapSafetensors(Path(path))
 
 
 def build_h256(device: torch.device) -> torch.Tensor:
@@ -185,9 +198,19 @@ def main():
                     base = base[len("diffusion_model.") :]
                 if base.startswith("transformer."):
                     base = base[len("transformer.") :]
+                if base.startswith("transformer_blocks."):
+                    base = "blocks." + base[len("transformer_blocks.") :]
+                swap_swiglu = False
+                if base.endswith(".attn.to_out.0"):
+                    base = base[: -len(".attn.to_out.0")] + ".attn.out_proj"
+                elif base.endswith(".ff.net.0.proj"):
+                    base = base[: -len(".ff.net.0.proj")] + ".mlp.fc1"
+                    swap_swiglu = True
+                elif base.endswith(".ff.net.2"):
+                    base = base[: -len(".ff.net.2")] + ".mlp.fc2"
                 up = mod + ".lora_B.weight"
                 alpha = mod + ".alpha" if (mod + ".alpha") in all_akeys else None
-                lora_map[base] = (k, up, alpha)
+                lora_map[base] = (k, up, alpha, swap_swiglu)
                 consumed.add(k)
                 consumed.add(up)
                 if alpha:
@@ -257,9 +280,12 @@ def main():
 
                 # 2. Fold LoRA delta into ConvRot-256 weight space: W_merged = W_rot + s * B @ (A @ H256)
                 if prefix in lora_map and adapter_ctx is not None:
-                    down_k, up_k, alpha_k = lora_map[prefix]
+                    down_k, up_k, alpha_k, swap_swiglu = lora_map[prefix]
                     A = adapter_ctx.get_tensor(down_k).to(device, torch.float32)  # [r, K]
                     B = adapter_ctx.get_tensor(up_k).to(device, torch.float32)    # [N, r]
+                    if swap_swiglu:
+                        half = B.shape[0] // 2
+                        B = torch.cat([B[half:], B[:half]], dim=0)
                     r, K = A.shape
                     alpha = float(adapter_ctx.get_tensor(alpha_k).float().item()) if alpha_k else float(r)
                     scale = args.strength * (alpha / r)

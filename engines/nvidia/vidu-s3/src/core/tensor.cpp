@@ -6,6 +6,7 @@
 #include <cmath>
 #include <limits>
 #include <algorithm>
+#include <string>
 #include <cstring>
 #include <cstddef>
 #include <mutex>
@@ -101,6 +102,27 @@ void CudaWeightSet::prefetch(int device) const {
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }
 
+void CudaWeightSet::pin_to_device(int device) const {
+    for (const auto& [pointer, bytes] : weights_) {
+        if (auto weight = pointer.lock()) {
+            (void)cudaMemAdvise(weight.get(), bytes, cudaMemAdviseSetPreferredLocation, device);
+            (void)cudaMemAdvise(weight.get(), bytes, cudaMemAdviseSetAccessedBy, device);
+            const auto status = cudaMemPrefetchAsync(weight.get(), bytes, device, nullptr);
+            if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+        }
+    }
+    const auto status = cudaStreamSynchronize(nullptr);
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+
+size_t CudaWeightSet::total_bytes() const {
+    size_t total = 0;
+    for (const auto& [pointer, bytes] : weights_) {
+        if (!pointer.expired()) total += bytes;
+    }
+    return total;
+}
+
 void configure_cuda_memory_pool(size_t release_threshold_bytes) {
     if (release_threshold_bytes == 0) return;
     int count = 0;
@@ -141,6 +163,14 @@ void release_cuda_tensor_cache() {
     }
     cuda_cache.clear();
     cuda_cache_bytes = 0;
+    // Actually return freed pool blocks to the CUDA driver so Unified Memory
+    // weight sets (Backbone/Refiner) in --batch-daemon / --live-worker never
+    // thrash over PCIe against hoarded default-pool pages.
+    cudaStreamSynchronize(nullptr);
+    cudaMemPool_t pool = nullptr;
+    if (cudaDeviceGetDefaultMemPool(&pool, prev) == cudaSuccess && pool) {
+        cudaMemPoolTrimTo(pool, 0);
+    }
 }
 
 float fp8_e4m3_to_float(uint8_t value) {

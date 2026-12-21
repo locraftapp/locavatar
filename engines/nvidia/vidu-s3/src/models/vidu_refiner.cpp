@@ -15,7 +15,7 @@
 #include <cuda_runtime.h>
 #include <fstream>
 #include <nlohmann/json.hpp>
-#include <openssl/sha.h>
+#include "platform/sha256.h"
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -142,9 +142,7 @@ void copy_rows(Tensor& output, int64_t output_offset, int64_t output_pitch,
 
 uint64_t frame_seed(int64_t seed, int64_t frame) {
     const auto key = "astra-windowed-refiner-v1:" + std::to_string(seed) + ":" + std::to_string(frame);
-    std::array<unsigned char, SHA256_DIGEST_LENGTH> digest;
-    if (!SHA256(reinterpret_cast<const unsigned char*>(key.data()), key.size(), digest.data()))
-        throw std::runtime_error("Cannot hash Vidu Refiner seed");
+    const vidu::Sha256Digest digest = vidu::sha256(key);
     uint64_t result = 0;
     for (size_t index = 0; index < sizeof(result); ++index) result |= uint64_t(digest[index]) << (8 * index);
     return result & INT64_MAX;

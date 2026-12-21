@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Minus, Moon, Settings, Square, Sun, X } from "lucide-react";
-import { SettingsModal } from "./components/SettingsModal";
+import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
 import { LogoMark } from "./design/LogoMark";
 import { fetchStatus, LlmModelConfig, ServerStatus, switchVoice, VoiceEntry } from "./lib/api";
-import { Locale } from "./lib/i18n";
+import { Locale, t } from "./lib/i18n";
 import {
   closeWindow,
   getDefaultPaths,
@@ -13,14 +13,21 @@ import {
   mossListVoices,
   MossVoiceCatalog,
   PlatformInfo,
+  startBackend,
   startDragWindow,
   toggleMaximizeWindow,
 } from "./lib/platform";
+import { StartupGate } from "./views/StartupGate";
 import { LiveWorkspace } from "./views/LiveWorkspace";
+import { TryOnWorkspace } from "./views/TryOnWorkspace";
+import { SwapWorkspace } from "./views/SwapWorkspace";
 import { LauncherConfig } from "./views/SettingsView";
+
+type WorkspaceTab = "avatar" | "tryon" | "swap";
 
 const DEFAULT_LAUNCHER: LauncherConfig = {
   enginePath: "build-sm75/vidu_generate",
+  h3EnginePath: "",
   workDir: ".locavatar-work",
   imagePath: "assets/portrait.png",
 };
@@ -28,7 +35,9 @@ const DEFAULT_LAUNCHER: LauncherConfig = {
 const LEGACY_LINUX_MODEL_ROOT = "/data3/tangyuan/locraft/models";
 
 export function App() {
+  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>("avatar");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("models");
   const [locale, setLocale] = useState<Locale>(() => {
     return (localStorage.getItem("locavatar.locale") as Locale) || "zh";
   });
@@ -38,11 +47,15 @@ export function App() {
   const [endpoint, setEndpoint] = useState<string>(() => {
     return (
       localStorage.getItem("locavatar.endpoint") ??
-      (isTauriEnv() ? "http://127.0.0.1:8894" : "")
+      (isTauriEnv() ? (import.meta.env.MODE === "nvidia" ? "http://127.0.0.1:18894" : "http://127.0.0.1:8894") : "")
     );
   });
   const [modelRoot, setModelRoot] = useState<string>(() => {
-    return localStorage.getItem("locavatar.modelRoot") || "";
+    const saved = localStorage.getItem("locavatar.modelRoot")?.trim();
+    return saved && saved !== LEGACY_LINUX_MODEL_ROOT ? saved : "";
+  });
+  const [h3ModelRoot, setH3ModelRoot] = useState<string>(() => {
+    return localStorage.getItem("locavatar.h3ModelRoot")?.trim() || "";
   });
   const [launcher, setLauncher] = useState<LauncherConfig>(() => {
     try {
@@ -69,9 +82,16 @@ export function App() {
     arch: "x86_64",
     gpu_summary: "Detecting...",
     recommended_backend: "Local",
+    disk_free_bytes: 0,
+    disk_total_bytes: 0,
   });
   const [status, setStatus] = useState<ServerStatus | null>(null);
   const [online, setOnline] = useState(false);
+  const [requiredModelsReady, setRequiredModelsReady] = useState(false);
+  const [videoAvailable, setVideoAvailable] = useState(true);
+  const [startingEngine, setStartingEngine] = useState(false);
+  const [engineStartError, setEngineStartError] = useState<string | null>(null);
+  const [retryAttempt, setRetryAttempt] = useState(0);
 
   const [mossCatalog, setMossCatalog] = useState<MossVoiceCatalog | null>(null);
   const [activeVoice, setActiveVoice] = useState<string>(() => {
@@ -92,10 +112,14 @@ export function App() {
   }, [endpoint]);
 
   useEffect(() => {
-    if (modelRoot) {
-      localStorage.setItem("locavatar.modelRoot", modelRoot);
-    }
+    if (modelRoot.trim()) localStorage.setItem("locavatar.modelRoot", modelRoot.trim());
+    else localStorage.removeItem("locavatar.modelRoot");
   }, [modelRoot]);
+
+  useEffect(() => {
+    if (h3ModelRoot.trim()) localStorage.setItem("locavatar.h3ModelRoot", h3ModelRoot.trim());
+    else localStorage.removeItem("locavatar.h3ModelRoot");
+  }, [h3ModelRoot]);
 
   useEffect(() => {
     localStorage.setItem("locavatar.launcher", JSON.stringify(launcher));
@@ -125,11 +149,13 @@ export function App() {
         }
         return cur;
       });
+      setH3ModelRoot((cur) => cur || defaults.h3_model_root);
       setLauncher((cur) => ({
         enginePath:
           !cur.enginePath || cur.enginePath === DEFAULT_LAUNCHER.enginePath
             ? defaults.engine_path
             : cur.enginePath,
+        h3EnginePath: cur.h3EnginePath?.trim() ? cur.h3EnginePath : defaults.h3_engine_path,
         workDir:
           !cur.workDir || cur.workDir === DEFAULT_LAUNCHER.workDir
             ? defaults.work_dir
@@ -162,26 +188,80 @@ export function App() {
     void refreshLocalVoices();
   }, [refreshLocalVoices]);
 
+  // A foreground refresh after applying a portrait supersedes an older poll.
+  const statusRequest = useRef(0);
   const refreshStatus = useCallback(async () => {
+    const ticket = ++statusRequest.current;
     try {
       const st = await fetchStatus(endpoint);
+      if (ticket !== statusRequest.current) return;
       setStatus(st);
       setOnline(true);
-      if (st.voice && !activeVoice) {
-        setActiveVoice(st.voice);
-      }
+      if (st.voice) setActiveVoice((current) => current || st.voice || "");
     } catch {
-      setOnline(false);
+      if (ticket === statusRequest.current) setOnline(false);
     }
-  }, [endpoint, activeVoice]);
+  }, [endpoint]);
 
   useEffect(() => {
-    void refreshStatus();
-    const timer = window.setInterval(() => {
-      void refreshStatus();
-    }, 3000);
-    return () => window.clearInterval(timer);
+    // Serialise periodic polls so a slow but healthy backend isn't starved.
+    let active = true;
+    let timer: number | undefined;
+    async function poll() {
+      await refreshStatus();
+      if (active) timer = window.setTimeout(poll, 3000);
+    }
+    void poll();
+    return () => {
+      active = false;
+      ++statusRequest.current;
+      window.clearTimeout(timer);
+    };
   }, [refreshStatus]);
+
+  // The backend lives on localhost and is owned by this app, so start it once
+  // the model root is known instead of making the user click through Settings.
+  const autoStarted = useRef(false);
+  const forceRetry = useRef(false);
+  useEffect(() => {
+    if (!isTauriEnv() || autoStarted.current || !requiredModelsReady || !modelRoot.trim()) return;
+    if (online && !forceRetry.current) return;
+    autoStarted.current = true;
+    forceRetry.current = false;
+    setStartingEngine(true);
+    setEngineStartError(null);
+    void getDefaultPaths()
+      .then((defaults) =>
+        startBackend({
+          // Prefer a user-selected worker, but upgrade the legacy auto-saved defaults.
+          engine_path: !launcher.enginePath || launcher.enginePath === DEFAULT_LAUNCHER.enginePath ||
+            /[\\/]build[\\/]vidu_generate\.exe$/i.test(launcher.enginePath)
+              ? defaults?.engine_path ?? launcher.enginePath
+              : launcher.enginePath,
+          h3_engine_path: launcher.h3EnginePath?.trim() || defaults?.h3_engine_path || undefined,
+          model_root: modelRoot.trim(),
+          h3_model_root: h3ModelRoot.trim() || defaults?.h3_model_root || undefined,
+          // Absolute paths: the raw defaults are relative to the repo root and
+          // do not resolve once the app runs from another working directory.
+          image_path: defaults?.image_path ?? launcher.imagePath,
+          work_dir: launcher.workDir.trim() && launcher.workDir !== DEFAULT_LAUNCHER.workDir
+            ? launcher.workDir
+            : defaults?.work_dir ?? launcher.workDir,
+        }),
+      )
+      .then((st) => setEndpoint(st.endpoint))
+      .catch((e: unknown) => {
+        setEngineStartError(e instanceof Error ? e.message : String(e));
+      })
+      .finally(() => setStartingEngine(false));
+  }, [online, modelRoot, launcher, requiredModelsReady, retryAttempt]);
+
+  function retryLocalEngine() {
+    if (!requiredModelsReady || startingEngine) return;
+    autoStarted.current = false;
+    forceRetry.current = true;
+    setRetryAttempt((attempt) => attempt + 1);
+  }
 
   const voices: VoiceEntry[] = useMemo(() => {
     const localList = mossCatalog?.voices ?? [];
@@ -214,24 +294,22 @@ export function App() {
   );
 
   const showWinControls = isTauriEnv() && platform.os !== "macos";
-  const chipState = !online
-    ? "idle"
-    : status?.phase === "error"
-      ? "error"
-      : status?.phase === "ready"
-        ? "live"
-        : "busy";
-  const chipText = !online
-    ? locale === "zh"
-      ? "本地待命"
-      : "Standby"
-    : status?.phase === "ready"
-      ? locale === "zh"
-        ? "等待开始对话"
-        : "Ready"
-      : status?.phase || (locale === "zh" ? "准备中" : "Busy");
+  const zh = locale === "zh";
+  const engineError = (online && status?.phase === "error") || (!online && Boolean(engineStartError));
+  const ready = online && status?.phase === "ready";
+  const preparing = startingEngine || (online && !ready) ||
+    (requiredModelsReady && autoStarted.current && !online);
+  const chipState = engineError ? "error" : ready ? "live" : preparing ? "busy" : "idle";
+  const chipText = engineError
+    ? (zh ? "引擎启动失败" : "Engine failed")
+    : ready
+      ? videoAvailable ? (zh ? "可以对话" : "Ready to chat") : (zh ? "语音可用 · 无视频引擎" : "Audio only · no video engine")
+      : preparing
+        ? (zh ? "正在准备引擎" : "Preparing engine")
+        : (zh ? "本地待命" : "Standby");
 
   return (
+    <StartupGate locale={locale} modelRoot={modelRoot} onRequiredModelsReady={setRequiredModelsReady} onVideoEngineAvailable={setVideoAvailable}>
     <div className="demo-shell">
       {/* Minimal Web-Demo-style Top Bar (doubles as Tauri frameless title bar) */}
       <header
@@ -255,7 +333,42 @@ export function App() {
           <b>LocAvatar</b>
         </span>
         <span className="divider" />
-        <span className="page">{locale === "zh" ? "实时语音数字人" : "Live Voice Avatar"}</span>
+        <nav
+          className="demo-segmented mode-switch"
+          role="tablist"
+          aria-label={zh ? "功能切换" : "Workspace mode"}
+        >
+          <button
+            type="button"
+            role="tab"
+            data-nav-tab="avatar"
+            aria-selected={workspaceTab === "avatar"}
+            aria-pressed={workspaceTab === "avatar"}
+            onClick={() => setWorkspaceTab("avatar")}
+          >
+            {t(locale, "navLive")}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            data-nav-tab="tryon"
+            aria-selected={workspaceTab === "tryon"}
+            aria-pressed={workspaceTab === "tryon"}
+            onClick={() => setWorkspaceTab("tryon")}
+          >
+            {t(locale, "navTryOn")}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            data-nav-tab="swap"
+            aria-selected={workspaceTab === "swap"}
+            aria-pressed={workspaceTab === "swap"}
+            onClick={() => setWorkspaceTab("swap")}
+          >
+            {t(locale, "navSwap")}
+          </button>
+        </nav>
 
         <span className="spacer" />
 
@@ -290,14 +403,38 @@ export function App() {
           className={`bar-icon-btn ${settingsOpen ? "active" : ""}`}
           title={locale === "zh" ? "设置（模型管理 / LLM / 音色库 / 引擎）" : "Settings"}
           aria-label={locale === "zh" ? "设置" : "Settings"}
-          onClick={() => setSettingsOpen(true)}
+          onClick={() => {
+            setSettingsTab("models");
+            setSettingsOpen(true);
+          }}
         >
           <Settings size={16} />
         </button>
 
-        <span className="bar-chip" data-state={chipState}>
-          {chipText}
-        </span>
+        {workspaceTab === "avatar" ? (
+          <span className="bar-chip" data-state={chipState}>
+            {chipText}
+          </span>
+        ) : workspaceTab === "tryon" ? (
+          <span className="bar-chip" data-state="live">
+            WearAct-480p
+          </span>
+        ) : (
+          <span className="bar-chip" data-state="live">
+            Loxi-Edit
+          </span>
+        )}
+        {workspaceTab === "avatar" && requiredModelsReady && !startingEngine && engineError && (
+          <button
+            type="button"
+            className="demo-btn demo-btn-quiet"
+            title={engineStartError || status?.error || undefined}
+            data-engine-retry
+            onClick={retryLocalEngine}
+          >
+            {locale === "zh" ? "重试本地引擎" : "Retry local engine"}
+          </button>
+        )}
 
         {showWinControls && (
           <div className="bar-win-controls">
@@ -329,36 +466,68 @@ export function App() {
         )}
       </header>
 
-      {/* Main Live Avatar Workspace */}
+      {/* Main Active Workspace */}
       <main className="demo-main">
-        <LiveWorkspace
-          endpoint={endpoint}
-          modelRoot={modelRoot}
-          workDir={launcher.workDir}
-          defaultImagePath={launcher.imagePath}
-          locale={locale}
-          status={status}
-          online={online}
-          voices={voices}
-          activeVoice={effectiveVoice}
-          mossReady={mossReady}
-          llmModels={llmModels}
-          selectedLlmId={selectedLlmId}
-          onSelectLlmId={setSelectedLlmId}
-          onSelectVoice={handleSelectVoice}
-          onRefreshVoices={() => void refreshLocalVoices()}
-          onRefreshStatus={() => void refreshStatus()}
-        />
+        {workspaceTab === "avatar" ? (
+          <LiveWorkspace
+            endpoint={endpoint}
+            modelRoot={modelRoot}
+            workDir={launcher.workDir}
+            defaultImagePath={launcher.imagePath}
+            locale={locale}
+            status={status}
+            online={online}
+            videoAvailable={videoAvailable}
+            voices={voices}
+            activeVoice={effectiveVoice}
+            mossReady={mossReady}
+            llmModels={llmModels}
+            selectedLlmId={selectedLlmId}
+            onSelectLlmId={setSelectedLlmId}
+            onSelectVoice={handleSelectVoice}
+            onRefreshVoices={() => void refreshLocalVoices()}
+            onRefreshStatus={refreshStatus}
+            onOpenSettings={(tab = "models") => {
+              setSettingsTab(tab);
+              setSettingsOpen(true);
+            }}
+          />
+        ) : workspaceTab === "tryon" ? (
+          <TryOnWorkspace
+            endpoint={endpoint}
+            locale={locale}
+            onOpenSettings={(tab = "models") => {
+              setSettingsTab(tab);
+              setSettingsOpen(true);
+            }}
+          />
+        ) : (
+          <SwapWorkspace
+            endpoint={endpoint}
+            locale={locale}
+            onOpenSettings={(tab = "models") => {
+              setSettingsTab(tab);
+              setSettingsOpen(true);
+            }}
+          />
+        )}
       </main>
 
       {/* Settings Modal: Models / LLM APIs / Voices / Engine */}
       {settingsOpen && (
         <SettingsModal
+          initialTab={settingsTab}
           locale={locale}
           endpoint={endpoint}
           onChangeEndpoint={setEndpoint}
           modelRoot={modelRoot}
           onChangeModelRoot={setModelRoot}
+          h3ModelRoot={h3ModelRoot}
+          onChangeH3ModelRoot={setH3ModelRoot}
+          onModelsChanged={() => {
+            void refreshStatus();
+            void refreshLocalVoices();
+          }}
           launcher={launcher}
           onChangeLauncher={setLauncher}
           llmModels={llmModels}
@@ -372,9 +541,17 @@ export function App() {
           onSelectVoice={handleSelectVoice}
           onRefreshVoices={() => void refreshLocalVoices()}
           platform={platform}
-          onClose={() => setSettingsOpen(false)}
+          onClose={() => {
+            setSettingsOpen(false);
+            if (!modelRoot.trim()) {
+              void getDefaultPaths().then((defaults) => {
+                if (defaults) setModelRoot((current) => current.trim() || defaults.model_root);
+              });
+            }
+          }}
         />
       )}
     </div>
+    </StartupGate>
   );
 }

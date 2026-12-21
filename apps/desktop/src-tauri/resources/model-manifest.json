@@ -1,0 +1,375 @@
+{
+    "schema":  1,
+    "repo":  "locraftapp/vidu-s3-avatar-mini-int4",
+    "revision":  "30d223fc2caafceb1785193a38465d8ca0ea8bad",
+    "generated_at":  "2026-12-13T15:07:46.1768350+08:00",
+    "variant":  "int4-int8",
+    "total_bytes":  42580233524,
+    "components":  [
+                       {
+                           "id":  "core_video",
+                           "label":  "Video core (int4/int8)",
+                           "required":  true,
+                           "size_bytes":  41572210273,
+                           "files":  [
+                                         {
+                                             "path":  "audio_encoders/vidu_s3_wav2vec2_base_960h/config.json",
+                                             "size":  1596,
+                                             "sha256":  "d3ec255c063d9f95057b553b19c20135b259875834a4fe9deb218a6be25b4cf3"
+                                         },
+                                         {
+                                             "path":  "audio_encoders/vidu_s3_wav2vec2_base_960h/model.safetensors.index.json",
+                                             "size":  21248,
+                                             "sha256":  "40431143709dc44993cd3413f589db3d951d2b008b1526a711fcdc01a9337700"
+                                         },
+                                         {
+                                             "path":  "audio_encoders/vidu_s3_wav2vec2_base_960h/preprocessor_config.json",
+                                             "size":  159,
+                                             "sha256":  "b225d617c025463b9e157e06afea8b90dc7078fc70b013c533328423e0486b4a"
+                                         },
+                                         {
+                                             "path":  "audio_encoders/vidu_s3_wav2vec2_base_960h/vidu_s3_wav2vec2_base_960h.safetensors",
+                                             "size":  377607901,
+                                             "sha256":  "8aa76ab2243c81747a1f832954586bc566090c83a0ac167df6f31f0fa917d74a"
+                                         },
+                                         {
+                                             "path":  "diffusion_models/vidu_s3_avatar_mini_backbone_int4.json",
+                                             "size":  344,
+                                             "sha256":  "62dd0112bcea6c269ac50f70ef91b3d712b17dcd0ae06edf4ddcf443832b20a4"
+                                         },
+                                         {
+                                             "path":  "diffusion_models/vidu_s3_avatar_mini_backbone_int4.manifest.json",
+                                             "size":  420,
+                                             "sha256":  "39eaa6887024d1d191d7f3022b03428342f2fb4e1a2c12d3051abb08e1a2ba17"
+                                         },
+                                         {
+                                             "path":  "diffusion_models/vidu_s3_avatar_mini_backbone_int4.safetensors",
+                                             "size":  17179023144,
+                                             "sha256":  "a521aa958ce51df32feb82db17aff6200ffcbbe077db232f0e4182965b4e5d63"
+                                         },
+                                         {
+                                             "path":  "diffusion_models/vidu_s3_avatar_refiner_int8.json",
+                                             "size":  295,
+                                             "sha256":  "e4af18b160f125f128ffb7c4253bc27fab3d24d5398b1b830994144288cc22d5"
+                                         },
+                                         {
+                                             "path":  "diffusion_models/vidu_s3_avatar_refiner_int8.manifest.json",
+                                             "size":  269,
+                                             "sha256":  "c01f33c2a204a960895fedf95e04773dcb04f8f1c33ca7e8646c84e20bb8e6e4"
+                                         },
+                                         {
+                                             "path":  "diffusion_models/vidu_s3_avatar_refiner_int8.safetensors",
+                                             "size":  16747319176,
+                                             "sha256":  "41400f471cbe489ff95996ab11967cc338573b693238076c421eea4b6f88e8f9"
+                                         },
+                                         {
+                                             "path":  "text_encoders/vidu_s3_t5gemma_9b_int4/chat_template.jinja",
+                                             "size":  577,
+                                             "sha256":  "05caca2f1a27fedef588223760024ecac491ef6fe08fcaea593e11eb07b9c9c6"
+                                         },
+                                         {
+                                             "path":  "text_encoders/vidu_s3_t5gemma_9b_int4/config.json",
+                                             "size":  4128,
+                                             "sha256":  "7da528ca9ff30cfee35008ce3e82768e9149a6959c15ab607534625f07bd0745"
+                                         },
+                                         {
+                                             "path":  "text_encoders/vidu_s3_t5gemma_9b_int4/encoder-int4.json",
+                                             "size":  176,
+                                             "sha256":  "89f474ed6413a2c500782fd7ce508fc8bb8722291b21a1f07b344cc6dc680aba"
+                                         },
+                                         {
+                                             "path":  "text_encoders/vidu_s3_t5gemma_9b_int4/model.safetensors.index.json",
+                                             "size":  62717,
+                                             "sha256":  "1feb77a52c7ee8358dafa6030d5b9ecc8126f5eaa09edeb1b3d50a1ed3f7f025"
+                                         },
+                                         {
+                                             "path":  "text_encoders/vidu_s3_t5gemma_9b_int4/special_tokens_map.json",
+                                             "size":  636,
+                                             "sha256":  "baec30ea10906f16adb8c18af7a34023002c1746542612b8b41c9f09e1351351"
+                                         },
+                                         {
+                                             "path":  "text_encoders/vidu_s3_t5gemma_9b_int4/tokenizer.json",
+                                             "size":  34362429,
+                                             "sha256":  "7794135caa3ea73918949c902a781cc61dab674a4b59c17d85931c77c1114cbd"
+                                         },
+                                         {
+                                             "path":  "text_encoders/vidu_s3_t5gemma_9b_int4/tokenizer.model",
+                                             "size":  4241003,
+                                             "sha256":  "61a7b147390c64585d6c3543dd6fc636906c9af3865a5548f27f31aee1d4c8e2"
+                                         },
+                                         {
+                                             "path":  "text_encoders/vidu_s3_t5gemma_9b_int4/tokenizer_config.json",
+                                             "size":  46437,
+                                             "sha256":  "9546baec0dfefec0e29873edea9488ecde153f846e18c06ea48cb44587bf408f"
+                                         },
+                                         {
+                                             "path":  "text_encoders/vidu_s3_t5gemma_9b_int4/vidu_s3_t5gemma_9b_int4.safetensors",
+                                             "size":  6128158608,
+                                             "sha256":  "1014ea2dea70a69ba11c3d7d53022615d673e13b6d357505b041ba5d4df336fb"
+                                         },
+                                         {
+                                             "path":  "vae/audio_vae.LICENSE",
+                                             "size":  1506,
+                                             "sha256":  "3131a7ec21539653da1025bab63fbe4a476a27bdd14190aab169d29476080344"
+                                         },
+                                         {
+                                             "path":  "vae/audio_vae.LICENSE.DAC-MIT",
+                                             "size":  1074,
+                                             "sha256":  "5d7a5f644313f30aad5ef032669ada67efdacefecb2c7d7b875683698bd70e87"
+                                         },
+                                         {
+                                             "path":  "vae/audio_vae.NOTICE",
+                                             "size":  1016,
+                                             "sha256":  "d8333cd3816f56568935e3b5a3c51be66f90f8b70b5ae49349b14d98f703297d"
+                                         },
+                                         {
+                                             "path":  "vae/lightvae.LICENSE.Wan-Apache-2.0",
+                                             "size":  11357,
+                                             "sha256":  "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+                                         },
+                                         {
+                                             "path":  "vae/lightvae.NOTICE",
+                                             "size":  579,
+                                             "sha256":  "bec22a15638100da470503d98090239073afebfac9bd69d6f12950e710a1302e"
+                                         },
+                                         {
+                                             "path":  "vae/vidu_s3_avatar_dac_fp32.json",
+                                             "size":  2160,
+                                             "sha256":  "246084a26886334d3644f50c947ec29665d29707edc9081098253ecf725d489a"
+                                         },
+                                         {
+                                             "path":  "vae/vidu_s3_avatar_dac_fp32.safetensors",
+                                             "size":  522284624,
+                                             "sha256":  "f65e789d3af60900cdba691495afaf7fd1d9cabe5048095e341c353220385cc7"
+                                         },
+                                         {
+                                             "path":  "vae/vidu_s3_lightvae_decoder_pruned.json",
+                                             "size":  174,
+                                             "sha256":  "4f355de14bb89449cf60045420666e580fb9ff9289605c62c0565ca705fd31b4"
+                                         },
+                                         {
+                                             "path":  "vae/vidu_s3_lightvae_decoder_pruned.safetensors",
+                                             "size":  279772064,
+                                             "sha256":  "83108f552805ea308633aab5c11d3c8a675452f35e3da1d6e410405ed04a88ec"
+                                         },
+                                         {
+                                             "path":  "vae/vidu_s3_wan22_encoder_bf16.safetensors",
+                                             "size":  299284456,
+                                             "sha256":  "444aa982cc2c2818ba806ccd561b08ad6506287cd99da7da8a4a3fa16505e026"
+                                         }
+                                     ]
+                       },
+                       {
+                           "id":  "audio",
+                           "label":  "Speech synthesis (MOSS TTS)",
+                           "required":  true,
+                           "size_bytes":  763205247,
+                           "files":  [
+                                         {
+                                             "path":  "tts/moss-tts-nano-onnx/model.yaml",
+                                             "size":  498,
+                                             "sha256":  "21e4798b82fa6a36f04f85d93d8443ecb97ed4454e8ba208c3c45ef6f8e6a249"
+                                         },
+                                         {
+                                             "path":  "tts/moss-tts-nano-onnx/MOSS-Audio-Tokenizer-Nano-ONNX/codec_browser_onnx_meta.json",
+                                             "size":  17036,
+                                             "sha256":  "3e291c883bb7d11ff2fe8e964e3e495519760358859f35c951254c7741592731"
+                                         },
+                                         {
+                                             "path":  "tts/moss-tts-nano-onnx/MOSS-Audio-Tokenizer-Nano-ONNX/moss_audio_tokenizer_decode_full.onnx",
+                                             "size":  681902,
+                                             "sha256":  "0fbbafe3fd4afa2a019af5c5ced204af6e2d1db044fa40f021525d2aee95b4ac"
+                                         },
+                                         {
+                                             "path":  "tts/moss-tts-nano-onnx/MOSS-Audio-Tokenizer-Nano-ONNX/moss_audio_tokenizer_decode_shared.data",
+                                             "size":  44198912,
+                                             "sha256":  "e69d52e0f4e84ca27850557ee54face46632d3a5a16c89bd246c7c408466dcad"
+                                         },
+                                         {
+                                             "path":  "tts/moss-tts-nano-onnx/MOSS-Audio-Tokenizer-Nano-ONNX/moss_audio_tokenizer_decode_step.onnx",
+                                             "size":  351400,
+                                             "sha256":  "9527c86a29e1837edec1f74db57d5eeaadb3a715af3382703566460afed25855"
+                                         },
+                                         {
+                                             "path":  "tts/moss-tts-nano-onnx/MOSS-Audio-Tokenizer-Nano-ONNX/moss_audio_tokenizer_encode.data",
+                                             "size":  44507136,
+                                             "sha256":  "aa751265b2bab2887eac224484546b194875aa7494b607115439b3dc6b228a2c"
+                                         },
+                                         {
+                                             "path":  "tts/moss-tts-nano-onnx/MOSS-Audio-Tokenizer-Nano-ONNX/moss_audio_tokenizer_encode.onnx",
+                                             "size":  815775,
+                                             "sha256":  "eadea4a645abdcf98714c7aead122ee2ce7da6e080f9f80b977cd1ca8e19473a"
+                                         },
+                                         {
+                                             "path":  "tts/moss-tts-nano-onnx/MOSS-Audio-Tokenizer-Nano-ONNX/README.md",
+                                             "size":  4892,
+                                             "sha256":  "3c7b9e9ef1c8c5e5c829a077a1d32c1f7aea1668f2bf17ead318ff04bf1e6fe4"
+                                         },
+                                         {
+                                             "path":  "tts/moss-tts-nano-onnx/MOSS-TTS-Nano-100M-ONNX/browser_poc_manifest.json",
+                                             "size":  503354,
+                                             "sha256":  "097d80e993dc29f0bae427590b4f77084a161cb578b50d82c29f455d5faa9eee"
+                                         },
+                                         {
+                                             "path":  "tts/moss-tts-nano-onnx/MOSS-TTS-Nano-100M-ONNX/moss_tts_decode_step.onnx",
+                                             "size":  291483,
+                                             "sha256":  "698cbc2fc1c2feca16e5895614ed52bbb32ded10f236c076f477b2e69abf32d8"
+                                         },
+                                         {
+                                             "path":  "tts/moss-tts-nano-onnx/MOSS-TTS-Nano-100M-ONNX/moss_tts_global_shared.data",
+                                             "size":  440813568,
+                                             "sha256":  "bce8312c3df6a44545302cae229b61054fe0672e0b252ba59cba47adeed831dc"
+                                         },
+                                         {
+                                             "path":  "tts/moss-tts-nano-onnx/MOSS-TTS-Nano-100M-ONNX/moss_tts_local_cached_step.onnx",
+                                             "size":  53685,
+                                             "sha256":  "aa9035fefc1c138a951a8bcfc0374fb03a25f1ece67f7f7f53bce349b84a1dd5"
+                                         },
+                                         {
+                                             "path":  "tts/moss-tts-nano-onnx/MOSS-TTS-Nano-100M-ONNX/moss_tts_local_decoder.onnx",
+                                             "size":  49231,
+                                             "sha256":  "51aa754301b38550a5f9adda0ad93bd3dc95819afb511e6dcabf4a90b345a454"
+                                         },
+                                         {
+                                             "path":  "tts/moss-tts-nano-onnx/MOSS-TTS-Nano-100M-ONNX/moss_tts_local_fixed_sampled_frame.onnx",
+                                             "size":  471262,
+                                             "sha256":  "40cdb00efc171c450cf91468e01429caa41b0252222cd308e978f58fe354afa8"
+                                         },
+                                         {
+                                             "path":  "tts/moss-tts-nano-onnx/MOSS-TTS-Nano-100M-ONNX/moss_tts_local_shared.data",
+                                             "size":  229678080,
+                                             "sha256":  "bae7782032c0fb12490ab42afe009f87ae6c75a0f0596fc7b5c08e4d5ee93916"
+                                         },
+                                         {
+                                             "path":  "tts/moss-tts-nano-onnx/MOSS-TTS-Nano-100M-ONNX/moss_tts_prefill.onnx",
+                                             "size":  283305,
+                                             "sha256":  "d56126dcd0574c2f15d98fc6b35eda68d0386b5bd9c5e38e28548d6f2ea8f3db"
+                                         },
+                                         {
+                                             "path":  "tts/moss-tts-nano-onnx/MOSS-TTS-Nano-100M-ONNX/README.md",
+                                             "size":  6095,
+                                             "sha256":  "5147043da4b756d8599ceed41d2f4b34b0151d81be72ceca3a3db1e06b0e15da"
+                                         },
+                                         {
+                                             "path":  "tts/moss-tts-nano-onnx/MOSS-TTS-Nano-100M-ONNX/tokenizer.model",
+                                             "size":  470897,
+                                             "sha256":  "c353ee1479b536bf414c1b247f5542b6607fb8ae91320e5af1781fee200fddff"
+                                         },
+                                         {
+                                             "path":  "tts/moss-tts-nano-onnx/MOSS-TTS-Nano-100M-ONNX/tts_browser_onnx_meta.json",
+                                             "size":  4487,
+                                             "sha256":  "3edf25232dcd0af3d061c837e9a968a39e2f8592e06777d740503c4f2244f95c"
+                                         },
+                                         {
+                                             "path":  "tts/moss-tts-nano-onnx/SHA256SUMS",
+                                             "size":  2249,
+                                             "sha256":  "c8c278755aa69380c8ed355c54566148274f76a3f28a7a38cbfad3dc852b7c1e"
+                                         }
+                                     ]
+                       },
+                       {
+                           "id":  "voice_input",
+                           "label":  "Voice input (SenseVoice ASR + Silero VAD)",
+                           "required":  false,
+                           "size_bytes":  241877596,
+                           "files":  [
+                                         {
+                                             "path":  "asr/sensevoice-small-int8/LICENSE",
+                                             "size":  71,
+                                             "sha256":  "221c6df10b0931a5629adad671ea48fb7747e034c414b6d2bfa275bc3dd4ea17"
+                                         },
+                                         {
+                                             "path":  "asr/sensevoice-small-int8/model.int8.onnx",
+                                             "size":  239233841,
+                                             "sha256":  "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51"
+                                         },
+                                         {
+                                             "path":  "asr/sensevoice-small-int8/model.yaml",
+                                             "size":  162,
+                                             "sha256":  "e1ac113fad741781d83ff728fb8f96040a83b38abbc5f52b446be20206fe5156"
+                                         },
+                                         {
+                                             "path":  "asr/sensevoice-small-int8/README.md",
+                                             "size":  104,
+                                             "sha256":  "763991a00edaea534ab36bf1b7cf89e61e911666dcfabbba71f91f9f7c593a63"
+                                         },
+                                         {
+                                             "path":  "asr/sensevoice-small-int8/tokens.txt",
+                                             "size":  315894,
+                                             "sha256":  "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc"
+                                         },
+                                         {
+                                             "path":  "vad/silero_vad.onnx",
+                                             "size":  2327524,
+                                             "sha256":  "2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5bdd788f"
+                                         }
+                                     ]
+                       },
+                       {
+                           "id":  "upscale",
+                           "label":  "Upscaler",
+                           "required":  false,
+                           "size_bytes":  2885940,
+                           "files":  [
+                                         {
+                                             "path":  "upscale_models/nanovsr_644k_x4.safetensors",
+                                             "size":  2885940,
+                                             "sha256":  "4403def498163803ab61e30d929a733da423678171f26793e0e162603f88b4ea"
+                                         }
+                                     ]
+                       },
+                       {
+                           "id":  "docs",
+                           "label":  "Index \u0026 licences",
+                           "required":  true,
+                           "size_bytes":  54468,
+                           "files":  [
+                                         {
+                                             "path":  "avatar-mini-int4.json",
+                                             "size":  536,
+                                             "sha256":  "08c205ed8232d5e7c02b3e8246c7e6428e07adff0e92bffaadf6a6c221a332fc"
+                                         },
+                                         {
+                                             "path":  "LICENSE",
+                                             "size":  20249,
+                                             "sha256":  "473efa7cd22fa952b69cb406ade1213e099677beeae6f3fe711bf39087d9895e"
+                                         },
+                                         {
+                                             "path":  "licenses/Apache-2.0.txt",
+                                             "size":  11358,
+                                             "sha256":  "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+                                         },
+                                         {
+                                             "path":  "licenses/Gemma-Terms-of-Use.txt",
+                                             "size":  8911,
+                                             "sha256":  "ef4ec2d291b390753de5dcb33918b8758e6e8024b2edbfb293a66e842efa1e8b"
+                                         },
+                                         {
+                                             "path":  "licenses/NanoVSR-MIT.txt",
+                                             "size":  1117,
+                                             "sha256":  "3e0b1b1461e6287914e97d9109c3d7c1b4657e0dce09ad62389ddf393eeea13b"
+                                         },
+                                         {
+                                             "path":  "NOTICE",
+                                             "size":  989,
+                                             "sha256":  "5c30fced2f05f24deb2b5eaf4505294c55da9572a68611451f10c4cf80e72b42"
+                                         },
+                                         {
+                                             "path":  "NOTICE.upstream",
+                                             "size":  1822,
+                                             "sha256":  "92a86b9723ec742a26a4c0d2b061524529269f28964a602382386fb54b033d1e"
+                                         },
+                                         {
+                                             "path":  "README.md",
+                                             "size":  7532,
+                                             "sha256":  "45171f7ed6a16be9fbcbae6fadce183747b7676d2bb363dc03fab9babae54f1b"
+                                         },
+                                         {
+                                             "path":  "THIRD_PARTY_NOTICES.md",
+                                             "size":  1954,
+                                             "sha256":  "29d84fbef6450b50e02d7737359ec80888b5832ec32b0e3227324d745f4582f2"
+                                         }
+                                     ]
+                       }
+                   ]
+}

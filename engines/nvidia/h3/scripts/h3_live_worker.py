@@ -41,22 +41,23 @@ PCM_BYTES_PER_FRAME = PCM_SAMPLES_PER_FRAME * 4
 MAX_WINDOW_FRAMES = 12  # vidu_live.py enforces 0 < count <= 13
 
 # Official SenseNova-Realita structured [reference generation + audio reuse] prompt template.
-# Avoids negative trigger words (e.g. "no subtitles") that activate subtitle priors at CFG=1.
+# Follows MiniMax-H3 Never-list: never name subtitles/captions/overlays (even to forbid them)
+# and never force eye contact/blinks that conflict with veiled/occluded reference portraits.
 OFFICIAL_REFA2V_GLOBAL_PROMPT = """subject_definitions:
-<Picture 1> serves as the visual and shot-planning reference for [Shot 1], establishing a vertical close-up portrait of <Subject 1> facing the camera; it is not a literal video frame.
-<Subject 1> is defined as the person in <Picture 1>, maintaining identical facial features, hair, clothing, and indoor background.
+<Picture 1> serves as the visual and shot-planning reference for [Shot 1], establishing a candid unedited camera portrait of <Subject 1> facing the camera; it is not a literal video frame.
+<Subject 1> is defined as the person in <Picture 1>, strictly preserving identical facial features, hair, clothing, headwear, veils, glasses, accessories, and background.
 <Audio 1> is the complete source audio reused 1:1 as the target video's complete final audio track; it is a real human speaking clearly.
 
 summary:
-[reference generation + audio reuse] A vertical close-up frames <Subject 1> in the fixed composition, with <Picture 1> directing visual staging and composition while maintaining the unchanged 1:1 playback of <Audio 1>.
+[reference generation + audio reuse] An unedited raw camera portrait frames <Subject 1> in the exact fixed composition of <Picture 1> with a completely clear, unobstructed lower frame, maintaining unchanged 1:1 playback of <Audio 1>.
 
 retention_analysis:
-<Picture 1> (shot-planning reference for [Shot 1]): fully_preserved - the framing, subject placement, background and lighting remain consistent; it is not a literal frame.
-<Subject 1> (appears in [Shot 1]): fully_preserved - facial identity, hair, outfit and accessories remain consistent.
+<Picture 1> (shot-planning reference for [Shot 1]): fully_preserved - the framing, subject placement, clean unobstructed foreground and lower frame, background, and lighting remain strictly consistent; it is not a literal frame.
+<Subject 1> (appears in [Shot 1]): fully_preserved - facial identity, hair, outfit, headwear, veils, glasses, and any covering or accessory remain strictly intact.
 <Audio 1>: fully_copy - the entire source signal, including its layers, order, and timing, is the complete unchanged final track, with no sound added, removed, replaced, or redesigned.
 
 detailed_description:
-[Shot 1] Static Shot. A clean vertical close-up portrait from eye level. <Subject 1> faces the camera with relaxed posture, natural eye contact, subtle breathing, and natural blinks. The composition, lighting, and background from <Picture 1> remain steady and clean.
+[Shot 1] Static Shot. Unedited raw live camera feed directly from the lens at eye level, with a completely clear, unobstructed lower frame showing only <Subject 1>'s clothing cleanly. <Subject 1> faces the camera with relaxed posture, subtle natural breathing, and accurate lip-sync matching <Audio 1>, while strictly keeping every garment, headwear, veil, accessory, and background element from <Picture 1> completely intact.
 
 overall_soundscape:
 The complete synchronized target soundtrack is kept unchanged as the final audio track, preserving the entire original signal with no added, removed, or redesigned sound.
@@ -65,8 +66,15 @@ non_diegetic_music:
 N/A"""
 
 OFFICIAL_REFA2V_MOTION_PROMPT = (
-    "[Shot 1] Static Shot. A clean vertical close-up frames <Subject 1> facing the camera. "
-    "<Subject 1> maintains natural eye contact, subtle breathing, natural blinks, and accurate lip-sync matching <Audio 1>."
+    "[Shot 1] Static Shot. Unedited raw camera feed with a completely clear, unobstructed lower frame. "
+    "<Subject 1> stays in the exact pose and framing of <Picture 1>, strictly keeping all clothing, headwear, veils, and accessories intact, "
+    "with subtle breathing and accurate lip-sync matching <Audio 1>."
+)
+
+OFFICIAL_IDLE_MOTION_PROMPT = (
+    "[Shot 1] Static Shot. Unedited raw camera feed with a completely clear, unobstructed lower frame in silence. "
+    "<Subject 1> stays calm and relaxed in the exact pose of <Picture 1>, strictly keeping all headwear, veils, and accessories intact, "
+    "with a gently closed mouth, natural breathing, and minimal head movement."
 )
 
 
@@ -133,6 +141,7 @@ class NanoVSRGpuUpscaler:
         self.torch = torch
         self.F = F
         self.device = torch.device(device)
+        torch.backends.cudnn.benchmark = True
         st = self._load_st(weights_path)
 
         def fold_bn(bn_prefix: str, kernel):
@@ -163,6 +172,21 @@ class NanoVSRGpuUpscaler:
                 st[f"{prefix}.bias"].to(self.device, torch.float16),
             )
 
+        def fold_rgb_downsample(weight):
+            # Exact match to vidu-s3/src/models/nanovsr.cpp:fold_rgb_downsample().
+            # Folds 2x2 average pooling + PixelShuffle(2) into conv_last so 2x runs at 2x resolution (4x fewer pixels).
+            out_c, in_c = weight.shape[0], weight.shape[1]
+            folded = torch.zeros((out_c, in_c, 4, 3, 3), dtype=weight.dtype)
+            for py in range(2):
+                for px in range(2):
+                    for ky in range(3):
+                        for kx in range(3):
+                            y = py + ky + 1
+                            x = px + kx + 1
+                            phase = (y % 2) * 2 + (x % 2)
+                            folded[:, :, phase, y // 2, x // 2] += 0.25 * weight[:, :, ky, kx]
+            return folded.flatten(1, 2)
+
         self.extract = fuse_rep("feat_extract")
         self.fwd = [fuse_rep(f"forward_net.{i}") for i in range(12)]
         self.bwd = [fuse_rep(f"backward_net.{i}") for i in range(12)]
@@ -170,8 +194,15 @@ class NanoVSRGpuUpscaler:
         self.up1 = conv_wb("upsample1.conv")
         self.up2 = conv_wb("upsample2.conv")
         self.last = conv_wb("conv_last")
+        w_last_2x = fold_rgb_downsample(st["conv_last.weight"])
+        self.last_2x = (
+            w_last_2x.to(self.device, torch.float16).contiguous(memory_format=torch.channels_last),
+            st["conv_last.bias"].to(self.device, torch.float16),
+        )
         self.p1 = st["upsample1.prelu.weight"].to(self.device, torch.float16)
         self.p2 = st["upsample2.prelu.weight"].to(self.device, torch.float16)
+        self.p2_per_phase = self.p2 if self.p2.numel() == 1 else self.p2.repeat_interleave(4)
+        self._pinned_out = None
 
     def _load_st(self, path: Path) -> dict:
         torch = self.torch
@@ -193,22 +224,29 @@ class NanoVSRGpuUpscaler:
 
     def upscale(self, rgb_bytes: bytes, count: int, src_w: int, src_h: int, scale: int) -> bytes:
         torch, F = self.torch, self.F
-        rgb_u8 = np.frombuffer(rgb_bytes, dtype=np.uint8).copy().reshape(count, src_h, src_w, 3)
-        out_u8 = np.empty((count, src_h * scale, src_w * scale, 3), dtype=np.uint8)
+        dst_h, dst_w = src_h * scale, src_w * scale
+        # Read-only zero-copy tensor from bytes (no extra CPU copy, no numpy warning)
+        src_cpu = torch.frombuffer(bytearray(rgb_bytes), dtype=torch.uint8).view(count, src_h, src_w, 3)
+        if self._pinned_out is None or tuple(self._pinned_out.shape) != (count, dst_h, dst_w, 3):
+            self._pinned_out = torch.empty((count, dst_h, dst_w, 3), dtype=torch.uint8, pin_memory=True)
 
         def conv2d(x, wb):
             w, b = wb
             p = w.shape[2] // 2
             return F.conv2d(x, w, b, padding=p)
 
+        # Process full 17-frame streaming chunks at <=384x704, or 9-frame sub-chunks at >=480x864
+        # so peak PyTorch VRAM stays under ~1.2 GiB alongside H3 DiT + MOSS-TTS.
+        chunk_len = 17 if (src_w * src_h <= 384 * 704) else 9
         with torch.inference_mode():
-            for start in range(0, count, 15):
-                end = min(count, start + 15)
-                chunk = torch.from_numpy(rgb_u8[start:end]).to(self.device, non_blocking=True)
+            for start in range(0, count, chunk_len):
+                end = min(count, start + chunk_len)
+                L = end - start
+                chunk = src_cpu[start:end].to(self.device, non_blocking=True)
                 x = (chunk.permute(0, 3, 1, 2).to(torch.float16) * (1.0 / 255.0)).contiguous(
                     memory_format=torch.channels_last
                 )
-                L = x.shape[0]
+                del chunk
                 feats = F.leaky_relu(conv2d(x, self.extract), 0.1, inplace=True)
 
                 ctx_f = [None] * L
@@ -227,26 +265,32 @@ class NanoVSRGpuUpscaler:
                         h = F.leaky_relu(conv2d(h, wb), 0.1, inplace=True)
                     ctx_b[i] = h
                     prev = h
+                del feats, prev
 
                 for i in range(L):
                     joined = torch.cat([ctx_f[i], ctx_b[i]], dim=1)
+                    ctx_f[i] = None
+                    ctx_b[i] = None
                     h = conv2d(joined, self.fusion)
+                    del joined
                     h = F.prelu(F.pixel_shuffle(conv2d(h, self.up1), 2), self.p1)
-                    h = F.prelu(F.pixel_shuffle(conv2d(h, self.up2), 2), self.p2)
-                    y4 = conv2d(h, self.last)
                     if scale == 2:
-                        y = F.avg_pool2d(y4, 2, 2) + F.interpolate(
+                        h = F.prelu(conv2d(h, self.up2), self.p2_per_phase)
+                        y = conv2d(h, self.last_2x) + F.interpolate(
                             x[i : i + 1], scale_factor=2, mode="bilinear", align_corners=False
                         )
                     else:
-                        y = y4 + F.interpolate(
+                        h = F.prelu(F.pixel_shuffle(conv2d(h, self.up2), 2), self.p2)
+                        y = conv2d(h, self.last) + F.interpolate(
                             x[i : i + 1], scale_factor=scale, mode="bilinear", align_corners=False
                         )
-                    out_u8[start + i] = (
-                        (y.clamp_(0.0, 1.0) * 255.0).round().to(torch.uint8)[0].permute(1, 2, 0).cpu().numpy()
-                    )
-            torch.cuda.synchronize(self.device)
-        return out_u8.tobytes()
+                    del h
+                    frame_u8 = (y.clamp_(0.0, 1.0) * 255.0).round().to(torch.uint8)[0].permute(1, 2, 0)
+                    del y
+                    self._pinned_out[start + i].copy_(frame_u8, non_blocking=False)
+                    del frame_u8
+                del x, ctx_f, ctx_b
+        return memoryview(self._pinned_out.numpy()).tobytes()
 
 
 def upscale_rgb_bilinear(rgb: bytes, count: int, src_w: int, src_h: int, dst_w: int, dst_h: int) -> bytes:
@@ -272,8 +316,9 @@ def main() -> None:
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--prompt", default="")
     ap.add_argument("--daemon-bin", type=Path, default=None)
-    # Default to native SenseNova-Realita 4-step Renoise + FAST8 VAE (best photorealistic quality, zero subtitles)
-    ap.add_argument("--h3-variant", default="nvfp4-base")
+    # Default to native SenseNova-Realita 4-step Renoise + FAST8 VAE (auto-uses calibrated SM120 SVDQuant-r32 NVFP4 when available)
+    ap.add_argument("--h3-variant", default="nvfp4-auto")
+    ap.add_argument("--h3-vae", choices=("fast8", "sol24", "full", "auto"), default="fast8")
     ap.add_argument("--h3-lora", default=None)
     ap.add_argument("--h3-steps", type=int, default=4)
     ap.add_argument("--h3-schedule", default="euler")
@@ -282,6 +327,9 @@ def main() -> None:
     ap.add_argument("--h3-math-mode", default="auto")
     ap.add_argument("--h3-attention", default="sage-int8")
     ap.add_argument("--force-vae", action="store_true", default=False)
+    ap.add_argument("--reuse-last-step-kv", action="store_true", default=False)
+    ap.add_argument("--no-reuse-last-step-kv", action="store_true", default=False)
+    ap.add_argument("--h3-sink-chunk-num", type=int, default=None)
     ap.add_argument("--nanovsr", type=Path, default=None)
     ap.add_argument("--weight-cache", type=Path, default=None)
     args, _unknown = ap.parse_known_args()
@@ -294,7 +342,7 @@ def main() -> None:
     scale = max(1, int(args.upscale))
     out_w, out_h = width * scale, height * scale
 
-    bundle = resolve_bundle(args.model_root, variant=args.h3_variant, lora=args.h3_lora, vae="fast8")
+    bundle = resolve_bundle(args.model_root, variant=args.h3_variant, lora=args.h3_lora, vae=args.h3_vae)
     math_mode = args.h3_math_mode
     if math_mode == "auto":
         math_mode = "nvfp4" if "nvfp4" in bundle.dit.name.lower() else "int8"
@@ -330,8 +378,10 @@ def main() -> None:
     if width > height:
         base_prompt = base_prompt.replace("vertical close-up", "horizontal close-up")
     motion_prompt = OFFICIAL_REFA2V_MOTION_PROMPT
+    idle_motion_prompt = OFFICIAL_IDLE_MOTION_PROMPT
     if width > height:
         motion_prompt = motion_prompt.replace("vertical close-up", "horizontal close-up")
+        idle_motion_prompt = idle_motion_prompt.replace("vertical close-up", "horizontal close-up")
 
     class RefArgs:
         pass
@@ -342,7 +392,8 @@ def main() -> None:
     ra.reference = [args.image.resolve()]
     ra.reference_video = []
     ra.reference_audio = []
-    ra.reference_max_pixels = 262144
+    # Keep reference portrait at full target resolution (avoid pre-blurring 480/512/544 inputs to 262k)
+    ra.reference_max_pixels = max(262144, min(width * height, 1032192))
     ra.reference_video_max_pixels = 65536
     ra.reference_audio_duration = 30.0
     ra.width = width
@@ -351,6 +402,33 @@ def main() -> None:
     ra.schedule = schedule
     ra.prompt = base_prompt
     ra.ic = False
+
+    # MiniMax H3 ViT Video VAE (both FP16 and FAST8) uses tile-normalized [-2pi, +2pi] RoPE
+    # trained on 16x16 latent tiles (256x256 px, matching the encoder). Larger tiles compress
+    # spatial RoPE frequency and cause 16x16 mosaic seams (~6-7.6 dB PSNR drop), whereas
+    # tile=16 with async dual-stream FAST8 FP8 overlaps cleanly with DiT at ~31.5 dB PSNR.
+    auto_vae_tile = 16
+
+    short_side = min(width, height)
+    auto_reuse_kv = (short_side >= 480)
+    use_reuse_kv = (not args.no_reuse_last_step_kv) and (args.reuse_last_step_kv or auto_reuse_kv)
+    sink_chunk_num = args.h3_sink_chunk_num if args.h3_sink_chunk_num is not None else (0 if short_side >= 480 else 1)
+
+    # Scale DiT GPU weight cache & VRAM reserve safely for 24 GiB (RTX 4090) vs 32 GiB (RTX 5090).
+    total_vram_mib = 32768
+    try:
+        vram_out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            text=True, timeout=5, stderr=subprocess.DEVNULL,
+        ).strip()
+        if vram_out:
+            total_vram_mib = int(float(vram_out.splitlines()[0].strip()))
+    except Exception:
+        pass
+    if total_vram_mib <= 25600:
+        dit_cache_mib, dit_reserve_mib = 10240, 6144
+    else:
+        dit_cache_mib, dit_reserve_mib = 12288, 5632
 
     base_request: dict = {
         "prompt": base_prompt,
@@ -367,9 +445,11 @@ def main() -> None:
         "math_mode": math_mode,
         "attention_backend": args.h3_attention,
         "qwen_weight_loading": "mmap",
-        "video_vae_tile_size": 32 if max(width // 16, height // 16) <= 32 else 16,
-        "dit_weight_cache_mib": 12288,
-        "dit_weight_cache_reserve_mib": 7680,
+        "video_vae_tile_size": auto_vae_tile,
+        "reuse_last_step_kv": bool(use_reuse_kv),
+        "sink_chunk_num": int(sink_chunk_num),
+        "dit_weight_cache_mib": dit_cache_mib,
+        "dit_weight_cache_reserve_mib": dit_reserve_mib,
         "mlp_chunk_rows": 1024,
         "force_vae": use_vae,
         "driving_audio": True,
@@ -462,7 +542,7 @@ def main() -> None:
             req_id = int(req.get("id", 0))
             duration = float(req.get("duration", 2.0))
             quiet = bool(req.get("quiet", False))
-            seed = int(req.get("seed", 42))
+            seed = int(req.get("seed", 43))
             audio_path = Path(req["audio"]) if req.get("audio") else None
 
             target_frames = max(1, int(round(duration * FPS)))
@@ -481,8 +561,9 @@ def main() -> None:
             turn_req["frames"] = h3_frames
             turn_req["seed"] = seed
             turn_req["source_audio_pcm"] = str(pcm_file)
-            turn_req["motion_prompt"] = motion_prompt
-            turn_req["motion_tokens"] = tok.encode(motion_prompt, add_special_tokens=False).ids
+            active_motion = idle_motion_prompt if quiet else motion_prompt
+            turn_req["motion_prompt"] = active_motion
+            turn_req["motion_tokens"] = tok.encode(active_motion, add_special_tokens=False).ids
 
             daemon.stdin.write((json.dumps({"cmd": "run_request", "request": turn_req}) + "\n").encode("utf-8"))
             daemon.stdin.flush()
@@ -500,14 +581,14 @@ def main() -> None:
                 if ev_type == "chunk":
                     rgb_bytes_len = int(ev["rgb_bytes"])
                     chunk_frames = int(ev["frames"])
-                    remaining = rgb_bytes_len
-                    buf = bytearray()
-                    while remaining > 0:
-                        part = daemon.stdout.read(remaining)
-                        if not part:
+                    buf = bytearray(rgb_bytes_len)
+                    mv = memoryview(buf)
+                    got = 0
+                    while got < rgb_bytes_len:
+                        n = daemon.stdout.readinto(mv[got:])
+                        if not n:
                             raise RuntimeError("Unexpected EOF reading chunk RGB from h3_stream_daemon")
-                        buf.extend(part)
-                        remaining -= len(part)
+                        got += n
                     chunk_rgb = bytes(buf)
 
                     with cancel_lock:
