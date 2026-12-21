@@ -81,3 +81,9 @@ target_link_libraries(vidu_generate PRIVATE vidu_amd_models)
 if(LOCAVATAR_BUILD_TOKENIZER)
     add_dependencies(vidu_generate vidu_tokenizer_cli)
 endif()
+
+add_executable(nanovsr_upscale
+    src/api/nanovsr_upscale.cpp
+)
+set_target_properties(nanovsr_upscale PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+target_link_libraries(nanovsr_upscale PRIVATE vidu_amd_models)
