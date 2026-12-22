@@ -378,6 +378,7 @@ export function SettingsModal({
               endpoint={endpoint}
               onChangeEndpoint={onChangeEndpoint}
               modelRoot={modelRoot}
+              onChangeModelRoot={onChangeModelRoot}
               h3ModelRoot={h3ModelRoot}
               onChangeH3ModelRoot={onChangeH3ModelRoot}
               wearactModelRoot={wearactModelRoot}

@@ -24,6 +24,7 @@ interface SettingsViewProps {
   endpoint: string;
   onChangeEndpoint: (ep: string) => void;
   modelRoot: string;
+  onChangeModelRoot?: (next: string) => void;
   h3ModelRoot: string;
   onChangeH3ModelRoot: (next: string) => void;
   wearactModelRoot?: string;
@@ -39,6 +40,7 @@ export function SettingsView({
   endpoint,
   onChangeEndpoint,
   modelRoot,
+  onChangeModelRoot,
   h3ModelRoot,
   onChangeH3ModelRoot,
   wearactModelRoot = "",
@@ -141,13 +143,23 @@ export function SettingsView({
             )}
           </div>
 
-          <div className="lc-field">
-            <label className="lc-label">{t(locale, "enginePath")}</label>
-            <input
-              className="lc-input"
-              value={launcher.enginePath}
-              onChange={(e) => onChangeLauncher({ ...launcher, enginePath: e.target.value })}
-            />
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+            <div className="lc-field">
+              <label className="lc-label">{t(locale, "enginePath")}</label>
+              <input
+                className="lc-input"
+                value={launcher.enginePath}
+                onChange={(e) => onChangeLauncher({ ...launcher, enginePath: e.target.value })}
+              />
+            </div>
+            <div className="lc-field">
+              <label className="lc-label">{t(locale, "modelRootLabel")}</label>
+              <input
+                className="lc-input"
+                value={modelRoot}
+                onChange={(e) => onChangeModelRoot?.(e.target.value)}
+              />
+            </div>
           </div>
 
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>

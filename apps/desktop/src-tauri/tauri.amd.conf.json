@@ -29,6 +29,7 @@
       "resources/loxi-model-manifest.json": "resources/loxi-model-manifest.json",
       "resources/portrait.png": "resources/portrait.png",
       "resources/win-amd/vidu_generate.exe": "resources/win-amd/vidu_generate.exe",
+      "resources/win-amd/vidu-tokenizer.exe": "resources/win-amd/vidu-tokenizer.exe",
       "resources/win-amd/h3_stream_daemon.exe": "resources/win-amd/h3_stream_daemon.exe",
       "resources/win-amd/wearact_native.exe": "resources/win-amd/wearact_native.exe",
       "resources/win-amd/loxi_native.exe": "resources/win-amd/loxi_native.exe",

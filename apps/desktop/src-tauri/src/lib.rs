@@ -830,6 +830,24 @@ fn h3_models_status(
     let manifest = load_h3_manifest(&app)?;
     let root = resolve_h3_model_root(&app, model_root.as_deref(), h3_model_root.as_deref())?;
     let mut report = models::status(&manifest, &root);
+    // Support local AMD/INT8 Qwen3-VL text encoder variant alongside NVFP4.
+    let int8_te = root.join("text_encoders").join("qwen3vl_32b_minimax_h3_int8_convrot.safetensors");
+    let tok_json = root.join("tokenizer").join("tokenizer.json");
+    if int8_te.is_file() && tok_json.is_file() {
+        if let Some(te) = report.components.iter_mut().find(|c| c.id == "h3_text_encoder") {
+            if !te.ready {
+                let sz = int8_te.metadata().map(|m| m.len()).unwrap_or(0)
+                    + tok_json.metadata().map(|m| m.len()).unwrap_or(0);
+                te.size_bytes = sz;
+                te.present_bytes = sz;
+                te.files_done = te.files_total;
+                te.ready = true;
+            }
+        }
+        report.ready = report.components.iter().filter(|c| c.required).all(|c| c.ready);
+        report.present_bytes = report.components.iter().map(|c| c.present_bytes).sum();
+        report.total_bytes = report.components.iter().map(|c| c.size_bytes).sum();
+    }
     report.can_download = isolated_data_root().is_none();
     let project_root = find_project_root();
     report.engine_available = h3_engine_binary_path(&app, &project_root).is_file()
@@ -1054,18 +1072,26 @@ fn get_default_paths(app: tauri::AppHandle) -> Result<DefaultPaths, String> {
             p2
         }
     };
+    let clean_path = |p: &Path| -> String {
+        let s = p.to_string_lossy().to_string();
+        #[cfg(target_os = "windows")]
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return stripped.to_string();
+        }
+        s
+    };
     Ok(DefaultPaths {
-        project_root: root.to_string_lossy().to_string(),
-        model_root: model_root.to_string_lossy().to_string(),
-        h3_model_root: h3_model_root.to_string_lossy().to_string(),
-        wearact_model_root: wearact_model_root.to_string_lossy().to_string(),
-        loxi_model_root: loxi_model_root.to_string_lossy().to_string(),
-        work_dir: work_dir.to_string_lossy().to_string(),
-        engine_path: engine_path.to_string_lossy().to_string(),
-        h3_engine_path: h3_engine_path.to_string_lossy().to_string(),
-        wearact_engine_path: wearact_engine_path.to_string_lossy().to_string(),
-        loxi_engine_path: loxi_engine_path.to_string_lossy().to_string(),
-        image_path: image_path.to_string_lossy().to_string(),
+        project_root: clean_path(&root),
+        model_root: clean_path(&model_root),
+        h3_model_root: clean_path(&h3_model_root),
+        wearact_model_root: clean_path(&wearact_model_root),
+        loxi_model_root: clean_path(&loxi_model_root),
+        work_dir: clean_path(&work_dir),
+        engine_path: clean_path(&engine_path),
+        h3_engine_path: clean_path(&h3_engine_path),
+        wearact_engine_path: clean_path(&wearact_engine_path),
+        loxi_engine_path: clean_path(&loxi_engine_path),
+        image_path: clean_path(&image_path),
     })
 }
 

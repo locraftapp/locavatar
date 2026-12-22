@@ -159,32 +159,40 @@ export function App() {
     void getPlatformInfo().then(setPlatform);
     void getDefaultPaths().then((defaults) => {
       if (!defaults) return;
+      const stripUnc = (v?: string) => (v ? v.replace(/^\\\\\?\\/, "") : "");
       setModelRoot((cur) => {
-        if (!cur || cur === LEGACY_LINUX_MODEL_ROOT) {
+        const clean = stripUnc(cur);
+        if (!clean || clean === LEGACY_LINUX_MODEL_ROOT) {
           return defaults.model_root;
         }
-        return cur;
+        return clean;
       });
-      setH3ModelRoot((cur) => cur || defaults.h3_model_root);
-      setWearactModelRoot((cur) => cur || defaults.wearact_model_root || "");
-      setLoxiModelRoot((cur) => cur || defaults.loxi_model_root || "");
-      setLauncher((cur) => ({
-        enginePath:
-          !cur.enginePath || cur.enginePath === DEFAULT_LAUNCHER.enginePath
-            ? defaults.engine_path
-            : cur.enginePath,
-        h3EnginePath: cur.h3EnginePath?.trim() ? cur.h3EnginePath : defaults.h3_engine_path,
-        wearactEnginePath: cur.wearactEnginePath?.trim() ? cur.wearactEnginePath : (defaults.wearact_engine_path || ""),
-        loxiEnginePath: cur.loxiEnginePath?.trim() ? cur.loxiEnginePath : (defaults.loxi_engine_path || ""),
-        workDir:
-          !cur.workDir || cur.workDir === DEFAULT_LAUNCHER.workDir
-            ? defaults.work_dir
-            : cur.workDir,
-        imagePath:
-          !cur.imagePath || cur.imagePath === DEFAULT_LAUNCHER.imagePath
-            ? defaults.image_path
-            : cur.imagePath,
-      }));
+      setH3ModelRoot((cur) => stripUnc(cur) || defaults.h3_model_root);
+      setWearactModelRoot((cur) => stripUnc(cur) || defaults.wearact_model_root || "");
+      setLoxiModelRoot((cur) => stripUnc(cur) || defaults.loxi_model_root || "");
+      setLauncher((cur) => {
+        const cleanEngine = stripUnc(cur.enginePath);
+        const cleanH3 = stripUnc(cur.h3EnginePath);
+        const cleanWa = stripUnc(cur.wearactEnginePath);
+        const cleanLx = stripUnc(cur.loxiEnginePath);
+        return {
+          enginePath:
+            !cleanEngine || cleanEngine === DEFAULT_LAUNCHER.enginePath
+              ? defaults.engine_path
+              : cleanEngine,
+          h3EnginePath: cleanH3.trim() ? cleanH3 : defaults.h3_engine_path,
+          wearactEnginePath: cleanWa.trim() ? cleanWa : (defaults.wearact_engine_path || ""),
+          loxiEnginePath: cleanLx.trim() ? cleanLx : (defaults.loxi_engine_path || ""),
+          workDir:
+            !cur.workDir || cur.workDir === DEFAULT_LAUNCHER.workDir
+              ? defaults.work_dir
+              : stripUnc(cur.workDir),
+          imagePath:
+            !cur.imagePath || cur.imagePath === DEFAULT_LAUNCHER.imagePath
+              ? defaults.image_path
+              : stripUnc(cur.imagePath),
+        };
+      });
     });
   }, []);
 
