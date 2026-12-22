@@ -28,6 +28,7 @@ if (-not $SkipEngineBuild) {
 
 $requiredBins = @(
     'vidu_generate.exe',
+    'vidu-tokenizer.exe',
     'h3_stream_daemon.exe',
     'wearact_native.exe',
     'loxi_native.exe',
