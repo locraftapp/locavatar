@@ -37,6 +37,7 @@ pub struct EnginePaths {
     pub loxi_engine_path: Option<PathBuf>,
     pub loxi_model_root: PathBuf,
     pub nanovsr_engine_path: Option<PathBuf>,
+    pub presets_dir: Option<PathBuf>,
     pub model_root: PathBuf,
     pub image_path: PathBuf,
     pub work_dir: PathBuf,
@@ -645,9 +646,11 @@ pub async fn start_http_server(state: Arc<NativeEngineState>, port: u16) -> Resu
         .route("/api/tryon/status", get(handle_tryon_status))
         .route("/api/tryon/run", post(handle_tryon_run))
         .route("/api/tryon/job/:job_id/:filename", get(handle_tryon_job_file))
+        .route("/api/tryon/asset/:preset_id/:filename", get(handle_tryon_preset_asset))
         .route("/api/swap/status", get(handle_swap_status))
         .route("/api/swap/run", post(handle_swap_run))
         .route("/api/swap/job/:job_id/:filename", get(handle_swap_job_file))
+        .route("/api/swap/asset/:preset_id/:filename", get(handle_swap_preset_asset))
         .layer(DefaultBodyLimit::max(256 * 1024 * 1024))
         .layer(CorsLayer::permissive())
         .with_state(state);
@@ -1246,6 +1249,143 @@ async fn serve_job_artifact(path: PathBuf) -> Response {
     }
 }
 
+fn is_valid_preset_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn preset_ref_file(dir: &Path) -> Option<PathBuf> {
+    let png = dir.join("reference.png");
+    if png.is_file() {
+        return Some(png);
+    }
+    let jpg = dir.join("reference.jpg");
+    if jpg.is_file() {
+        return Some(jpg);
+    }
+    None
+}
+
+fn list_tryon_presets(st: &NativeEngineState) -> Vec<serde_json::Value> {
+    let Some(base) = st.paths.presets_dir.as_ref().map(|d| d.join("tryon")) else {
+        return Vec::new();
+    };
+    let Ok(rd) = std::fs::read_dir(&base) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    dirs.sort();
+    let mut out = Vec::new();
+    for dir in dirs {
+        let Some(id) = dir.file_name().and_then(|s| s.to_str()).map(String::from) else {
+            continue;
+        };
+        if !is_valid_preset_id(&id) {
+            continue;
+        }
+        let in_mp4 = dir.join("input.mp4");
+        let Some(ref_img) = preset_ref_file(&dir) else {
+            continue;
+        };
+        if !in_mp4.is_file() {
+            continue;
+        }
+        let ref_name = ref_img.file_name().and_then(|s| s.to_str()).unwrap_or("reference.png");
+        let meta: serde_json::Value = std::fs::read_to_string(dir.join("meta.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
+        out.push(serde_json::json!({
+            "id": id,
+            "title_zh": meta.get("title_zh").and_then(|v| v.as_str()).unwrap_or(&id),
+            "title_en": meta.get("title_en").and_then(|v| v.as_str()).unwrap_or(&id),
+            "tag": meta.get("tag").and_then(|v| v.as_str()).unwrap_or("Built-in"),
+            "prompt_en": meta.get("prompt_en").and_then(|v| v.as_str()).unwrap_or(""),
+            "prompt_zh": meta.get("prompt_zh").and_then(|v| v.as_str()).unwrap_or(""),
+            "input_url": format!("/api/tryon/asset/{id}/input.mp4"),
+            "garment_url": format!("/api/tryon/asset/{id}/{ref_name}"),
+            "cached_output_url": null,
+            "cached_metrics": null,
+            "has_cond": dir.join("cond.safetensors").is_file()
+        }));
+    }
+    out
+}
+
+fn list_swap_presets(st: &NativeEngineState) -> Vec<serde_json::Value> {
+    let Some(base) = st.paths.presets_dir.as_ref().map(|d| d.join("swap")) else {
+        return Vec::new();
+    };
+    let Ok(rd) = std::fs::read_dir(&base) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    dirs.sort();
+    let mut out = Vec::new();
+    for dir in dirs {
+        let Some(id) = dir.file_name().and_then(|s| s.to_str()).map(String::from) else {
+            continue;
+        };
+        if !is_valid_preset_id(&id) {
+            continue;
+        }
+        let in_mp4 = dir.join("input.mp4");
+        let Some(ref_img) = preset_ref_file(&dir) else {
+            continue;
+        };
+        if !in_mp4.is_file() {
+            continue;
+        }
+        let ref_name = ref_img.file_name().and_then(|s| s.to_str()).unwrap_or("reference.png");
+        let meta: serde_json::Value = std::fs::read_to_string(dir.join("meta.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
+        out.push(serde_json::json!({
+            "id": id,
+            "title_zh": meta.get("title_zh").and_then(|v| v.as_str()).unwrap_or(&id),
+            "title_en": meta.get("title_en").and_then(|v| v.as_str()).unwrap_or(&id),
+            "tag": meta.get("tag").and_then(|v| v.as_str()).unwrap_or("Built-in"),
+            "input_url": format!("/api/swap/asset/{id}/input.mp4"),
+            "ref_url": format!("/api/swap/asset/{id}/{ref_name}"),
+            "cached_outputs": {},
+            "cached_metrics": {}
+        }));
+    }
+    out
+}
+
+async fn handle_tryon_preset_asset(
+    State(st): State<Arc<NativeEngineState>>,
+    AxumPath((preset_id, filename)): AxumPath<(String, String)>,
+) -> Response {
+    if !is_valid_preset_id(&preset_id)
+        || !matches!(filename.as_str(), "input.mp4" | "reference.png" | "reference.jpg")
+    {
+        return (StatusCode::NOT_FOUND, "Not found").into_response();
+    }
+    let Some(base) = st.paths.presets_dir.as_ref() else {
+        return (StatusCode::NOT_FOUND, "Not found").into_response();
+    };
+    serve_job_artifact(base.join("tryon").join(preset_id).join(filename)).await
+}
+
+async fn handle_swap_preset_asset(
+    State(st): State<Arc<NativeEngineState>>,
+    AxumPath((preset_id, filename)): AxumPath<(String, String)>,
+) -> Response {
+    if !is_valid_preset_id(&preset_id)
+        || !matches!(filename.as_str(), "input.mp4" | "reference.png" | "reference.jpg")
+    {
+        return (StatusCode::NOT_FOUND, "Not found").into_response();
+    }
+    let Some(base) = st.paths.presets_dir.as_ref() else {
+        return (StatusCode::NOT_FOUND, "Not found").into_response();
+    };
+    serve_job_artifact(base.join("swap").join(preset_id).join(filename)).await
+}
+
 async fn handle_tryon_job_file(
     State(st): State<Arc<NativeEngineState>>,
     AxumPath((job_id, filename)): AxumPath<(String, String)>,
@@ -1288,7 +1428,7 @@ async fn handle_tryon_status(State(st): State<Arc<NativeEngineState>>) -> Respon
         "vsr_available": vsr_available,
         "repo_url": "https://github.com/locraftapp/locavatar",
         "hf_model_url": "https://huggingface.co/locraftapp/wearact-480p-fp8",
-        "presets": [],
+        "presets": list_tryon_presets(&st),
         "last_metrics": last_metrics
     }))
     .into_response()
@@ -1330,6 +1470,37 @@ async fn handle_tryon_run(
             }
         } else if let Ok(v) = field.text().await {
             fields.insert(name, v.trim().to_string());
+        }
+    }
+
+    let preset_id = fields.get("preset_id").map(String::as_str).unwrap_or("").trim();
+    let garment_preset_id = fields
+        .get("garment_preset_id")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(preset_id)
+        .trim();
+
+    if video_bytes.is_none() && is_valid_preset_id(preset_id) {
+        if let Some(base) = st.paths.presets_dir.as_ref() {
+            let p = base.join("tryon").join(preset_id).join("input.mp4");
+            if let Ok(b) = std::fs::read(&p) {
+                if !b.is_empty() {
+                    video_bytes = Some(b);
+                }
+            }
+        }
+    }
+    if garment_bytes.is_none() && is_valid_preset_id(garment_preset_id) {
+        if let Some(base) = st.paths.presets_dir.as_ref() {
+            let dir = base.join("tryon").join(garment_preset_id);
+            if let Some(ref_p) = preset_ref_file(&dir) {
+                if let Ok(b) = std::fs::read(&ref_p) {
+                    if !b.is_empty() {
+                        garment_bytes = Some(b);
+                    }
+                }
+            }
         }
     }
 
@@ -1383,7 +1554,20 @@ async fn handle_tryon_run(
     let dit_p = root.join("wearact-480p-fp8-e4m3.safetensors");
     let enc_p = root.join("wan22_vae_encoder_bf16.safetensors");
     let dec_p = root.join("lightvae_wan22_64ch_decoder.safetensors");
-    let cond_p = root.join("default_cond.safetensors");
+    let preset_cond_p = st.paths.presets_dir.as_ref().and_then(|base| {
+        let id = if is_valid_preset_id(garment_preset_id) {
+            garment_preset_id
+        } else {
+            preset_id
+        };
+        if is_valid_preset_id(id) {
+            let cand = base.join("tryon").join(id).join("cond.safetensors");
+            cand.is_file().then_some(cand)
+        } else {
+            None
+        }
+    });
+    let cond_p = preset_cond_p.unwrap_or_else(|| root.join("default_cond.safetensors"));
 
     let mut cmd = tokio::process::Command::new(&wearact_bin);
     cmd.arg("--dit")
@@ -1489,7 +1673,7 @@ async fn handle_swap_status(State(st): State<Arc<NativeEngineState>>) -> Respons
         "vsr_available": vsr_available,
         "repo_url": "https://github.com/locraftapp/locavatar",
         "upstream_url": "https://github.com/Soul-AILab/Loxi-Edit",
-        "presets": [],
+        "presets": list_swap_presets(&st),
         "last_metrics": last_metrics
     }))
     .into_response()
@@ -1531,6 +1715,37 @@ async fn handle_swap_run(
             }
         } else if let Ok(v) = field.text().await {
             fields.insert(name, v.trim().to_string());
+        }
+    }
+
+    let preset_id = fields.get("preset_id").map(String::as_str).unwrap_or("").trim();
+    let ref_preset_id = fields
+        .get("ref_preset_id")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(preset_id)
+        .trim();
+
+    if video_bytes.is_none() && is_valid_preset_id(preset_id) {
+        if let Some(base) = st.paths.presets_dir.as_ref() {
+            let p = base.join("swap").join(preset_id).join("input.mp4");
+            if let Ok(b) = std::fs::read(&p) {
+                if !b.is_empty() {
+                    video_bytes = Some(b);
+                }
+            }
+        }
+    }
+    if ref_bytes.is_none() && is_valid_preset_id(ref_preset_id) {
+        if let Some(base) = st.paths.presets_dir.as_ref() {
+            let dir = base.join("swap").join(ref_preset_id);
+            if let Some(ref_p) = preset_ref_file(&dir) {
+                if let Ok(b) = std::fs::read(&ref_p) {
+                    if !b.is_empty() {
+                        ref_bytes = Some(b);
+                    }
+                }
+            }
         }
     }
 
@@ -2046,6 +2261,7 @@ mod tests {
             loxi_engine_path: None,
             loxi_model_root: model_root.join("Loxi-Edit-FP8"),
             nanovsr_engine_path: None,
+            presets_dir: None,
             model_root,
             image_path: path("LOCAVATAR_SMOKE_PORTRAIT"),
             work_dir: path("LOCAVATAR_SMOKE_WORK"),
@@ -2307,6 +2523,7 @@ mod portrait_regressions {
             loxi_engine_path: None,
             loxi_model_root: model_root.join("Loxi-Edit-FP8"),
             nanovsr_engine_path: None,
+            presets_dir: None,
             model_root,
             image_path: image,
             work_dir: dir,
@@ -2933,6 +3150,7 @@ mod portrait_regressions {
             loxi_engine_path: Some(exe("loxi_native")),
             loxi_model_root: root.join("models").join("Loxi-Edit-FP8"),
             nanovsr_engine_path: Some(exe("nanovsr_upscale")),
+            presets_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources").join("presets")),
             model_root: root.join("models").join("avatar-mini-int4"),
             image_path: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources").join("portrait.png"),
             work_dir,

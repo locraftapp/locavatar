@@ -47,7 +47,7 @@ New-Item -Path $stageDir -ItemType Directory -Force | Out-Null
 foreach ($name in $requiredBins) {
     Copy-Item -LiteralPath (Join-Path $engineDir $name) -Destination $stageDir -Force
 }
-foreach ($script in @('h3_live_worker.py', 'h3_bundle.py')) {
+foreach ($script in @('h3_live_worker.py', 'h3_bundle.py', 'h3_references.py', 'h3_run.py', 'h3_tokenizer.py')) {
     Copy-Item -LiteralPath (Join-Path $root "engines\amd\h3\scripts\$script") -Destination $stageDir -Force
 }
 

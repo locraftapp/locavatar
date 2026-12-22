@@ -103,18 +103,13 @@ impl NativeWorker {
         avatar_h: u32,
         scale: u32,
     ) -> Result<Self, String> {
-        let is_amd_h3 = worker_script
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .contains("engines\\amd\\h3")
-            || worker_script
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .contains("engines/amd/h3")
-            || daemon_bin
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .contains("windows-amd");
+        let ws_low = worker_script.to_string_lossy().to_ascii_lowercase();
+        let db_low = daemon_bin.to_string_lossy().to_ascii_lowercase();
+        let is_amd_h3 = ws_low.contains("engines\\amd\\h3")
+            || ws_low.contains("engines/amd/h3")
+            || ws_low.contains("win-amd")
+            || db_low.contains("windows-amd")
+            || db_low.contains("win-amd");
         let (h3_variant, h3_vae, h3_attn) = if is_amd_h3 {
             ("nvfp4-base", "fast8", "flash-bf16")
         } else {
@@ -122,6 +117,14 @@ impl NativeWorker {
         };
 
         let mut cmd = Command::new(python_bin);
+        #[cfg(target_os = "windows")]
+        if Path::new(r"C:\ffmpeg\bin\ffmpeg.exe").is_file() {
+            let cur_path = std::env::var("PATH").unwrap_or_default();
+            if !cur_path.to_ascii_lowercase().contains(r"c:\ffmpeg\bin") {
+                cmd.env("PATH", format!(r"C:\ffmpeg\bin;{cur_path}"));
+            }
+            cmd.env("FFMPEG_PATH", r"C:\ffmpeg\bin\ffmpeg.exe");
+        }
         cmd.arg("-u")
             .arg(worker_script)
             .arg("--live-worker")

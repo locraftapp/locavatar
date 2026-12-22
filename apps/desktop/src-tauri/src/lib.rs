@@ -1749,6 +1749,29 @@ async fn start_backend(app: tauri::AppHandle, state: State<'_, SharedHost>, args
         let detected = nanovsr_binary_path(&app, &project_root);
         detected.is_file().then_some(detected)
     };
+    let presets_dir = {
+        let mut found = None;
+        if let Ok(res_dir) = app.path().resource_dir() {
+            for cand in [res_dir.join("resources").join("presets"), res_dir.join("presets")] {
+                if cand.is_dir() {
+                    found = Some(cand);
+                    break;
+                }
+            }
+        }
+        if found.is_none() {
+            for cand in [
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources").join("presets"),
+                project_root.join("apps").join("desktop").join("src-tauri").join("resources").join("presets"),
+            ] {
+                if cand.is_dir() {
+                    found = Some(cand);
+                    break;
+                }
+            }
+        }
+        found
+    };
     let initial_video_engine = args
         .video_engine
         .as_deref()
@@ -1767,6 +1790,7 @@ async fn start_backend(app: tauri::AppHandle, state: State<'_, SharedHost>, args
         loxi_engine_path,
         loxi_model_root,
         nanovsr_engine_path,
+        presets_dir,
         model_root,
         image_path: PathBuf::from(&args.image_path),
         work_dir,

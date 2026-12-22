@@ -28,6 +28,13 @@
       "resources/wearact-model-manifest.json": "resources/wearact-model-manifest.json",
       "resources/loxi-model-manifest.json": "resources/loxi-model-manifest.json",
       "resources/portrait.png": "resources/portrait.png",
+      "resources/presets/tryon/dance_01/input.mp4": "resources/presets/tryon/dance_01/input.mp4",
+      "resources/presets/tryon/dance_01/reference.png": "resources/presets/tryon/dance_01/reference.png",
+      "resources/presets/tryon/dance_01/cond.safetensors": "resources/presets/tryon/dance_01/cond.safetensors",
+      "resources/presets/tryon/dance_01/meta.json": "resources/presets/tryon/dance_01/meta.json",
+      "resources/presets/swap/05_fashion_walk/input.mp4": "resources/presets/swap/05_fashion_walk/input.mp4",
+      "resources/presets/swap/05_fashion_walk/reference.png": "resources/presets/swap/05_fashion_walk/reference.png",
+      "resources/presets/swap/05_fashion_walk/meta.json": "resources/presets/swap/05_fashion_walk/meta.json",
       "resources/win-amd/vidu_generate.exe": "resources/win-amd/vidu_generate.exe",
       "resources/win-amd/vidu-tokenizer.exe": "resources/win-amd/vidu-tokenizer.exe",
       "resources/win-amd/h3_stream_daemon.exe": "resources/win-amd/h3_stream_daemon.exe",
@@ -35,7 +42,10 @@
       "resources/win-amd/loxi_native.exe": "resources/win-amd/loxi_native.exe",
       "resources/win-amd/nanovsr_upscale.exe": "resources/win-amd/nanovsr_upscale.exe",
       "resources/win-amd/h3_live_worker.py": "resources/win-amd/h3_live_worker.py",
-      "resources/win-amd/h3_bundle.py": "resources/win-amd/h3_bundle.py"
+      "resources/win-amd/h3_bundle.py": "resources/win-amd/h3_bundle.py",
+      "resources/win-amd/h3_references.py": "resources/win-amd/h3_references.py",
+      "resources/win-amd/h3_run.py": "resources/win-amd/h3_run.py",
+      "resources/win-amd/h3_tokenizer.py": "resources/win-amd/h3_tokenizer.py"
     },
     "windows": {
       "nsis": {
