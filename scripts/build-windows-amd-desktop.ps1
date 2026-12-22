@@ -83,13 +83,8 @@ try {
             }
         }
     } else {
-        Push-Location $tauriDir
-        try {
-            & cargo build --release
-            if ($LASTEXITCODE -ne 0) { throw "Cargo release build failed ($LASTEXITCODE)." }
-        } finally {
-            Pop-Location
-        }
+        & npm.cmd run tauri build -- --config src-tauri/tauri.amd.conf.json --no-bundle --ci
+        if ($LASTEXITCODE -ne 0) { throw "Tauri release build failed ($LASTEXITCODE)." }
         $exe = Join-Path $tauriDir 'target\release\locavatar-desktop.exe'
         if (!(Test-Path -LiteralPath $exe -PathType Leaf)) {
             throw "Expected release binary not found: $exe"
