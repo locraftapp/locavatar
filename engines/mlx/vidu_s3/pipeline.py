@@ -512,13 +512,14 @@ def run_vidu_s3_live_worker(
         reference = hr_reference
         start = 0
 
-        # Prepare 48 kHz stereo s16le PCM buffer (2000 stereo samples = 8000 bytes per 24 fps frame)
-        # Pad 1 lead frame (2000 samples) at front to match native S3 framing
-        n_total_frames = 1 + round(duration * 24)
-        pcm_padded = np.zeros((2, n_total_frames * 2000), dtype=np.float32)
-        copy_n = min(pcm.shape[-1], pcm_padded.shape[-1] - 2000)
+        # Prepare 48 kHz stereo s16le PCM buffer (2000 stereo samples = 8000 bytes per 24 fps frame).
+        # Drop the 1-frame static lead on window 0 so emitted frames match exact `round(duration * 24)`
+        # expected by `apps/desktop/src-tauri/src/server.rs`.
+        n_target_frames = int(round(duration * 24))
+        pcm_padded = np.zeros((2, n_target_frames * 2000), dtype=np.float32)
+        copy_n = min(pcm.shape[-1], pcm_padded.shape[-1])
         if copy_n > 0:
-            pcm_padded[:, 2000 : 2000 + copy_n] = pcm[:, :copy_n]
+            pcm_padded[:, :copy_n] = pcm[:, :copy_n]
         pcm_s16 = np.clip(np.round(pcm_padded.T * 32767.0), -32768, 32767).astype("<i2")
 
         emitted = 0
@@ -534,6 +535,13 @@ def run_vidu_s3_live_worker(
                 mx.eval(u8)
                 win_rgb_parts.append(np.asarray(u8))
             win_rgb = np.concatenate(win_rgb_parts, axis=0)
+            if w_idx == 0 and win_rgb.shape[0] > 1:
+                win_rgb = win_rgb[1:]
+            rem = n_target_frames - emitted
+            if rem <= 0:
+                break
+            if win_rgb.shape[0] > rem:
+                win_rgb = win_rgb[:rem]
             if vsr is not None and upscale > 1:
                 win_rgb = vsr.upscale_rgb24(win_rgb, scale=upscale, window_size=15)
             count = int(win_rgb.shape[0])

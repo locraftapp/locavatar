@@ -13,6 +13,8 @@ import {
 export interface LauncherConfig {
   enginePath: string;
   h3EnginePath?: string;
+  wearactEnginePath?: string;
+  loxiEnginePath?: string;
   workDir: string;
   imagePath: string;
 }
@@ -22,8 +24,13 @@ interface SettingsViewProps {
   endpoint: string;
   onChangeEndpoint: (ep: string) => void;
   modelRoot: string;
+  onChangeModelRoot?: (next: string) => void;
   h3ModelRoot: string;
   onChangeH3ModelRoot: (next: string) => void;
+  wearactModelRoot?: string;
+  onChangeWearactModelRoot?: (next: string) => void;
+  loxiModelRoot?: string;
+  onChangeLoxiModelRoot?: (next: string) => void;
   launcher: LauncherConfig;
   onChangeLauncher: (cfg: LauncherConfig) => void;
 }
@@ -33,8 +40,13 @@ export function SettingsView({
   endpoint,
   onChangeEndpoint,
   modelRoot,
+  onChangeModelRoot,
   h3ModelRoot,
   onChangeH3ModelRoot,
+  wearactModelRoot = "",
+  onChangeWearactModelRoot,
+  loxiModelRoot = "",
+  onChangeLoxiModelRoot,
   launcher,
   onChangeLauncher,
 }: SettingsViewProps) {
@@ -64,8 +76,12 @@ export function SettingsView({
       const st = await startBackend({
         engine_path: launcher.enginePath,
         h3_engine_path: launcher.h3EnginePath || undefined,
+        wearact_engine_path: launcher.wearactEnginePath || undefined,
+        loxi_engine_path: launcher.loxiEnginePath || undefined,
         model_root: modelRoot,
         h3_model_root: h3ModelRoot || undefined,
+        wearact_model_root: wearactModelRoot || undefined,
+        loxi_model_root: loxiModelRoot || undefined,
         image_path: launcher.imagePath,
         work_dir: launcher.workDir,
       });
@@ -127,13 +143,23 @@ export function SettingsView({
             )}
           </div>
 
-          <div className="lc-field">
-            <label className="lc-label">{t(locale, "enginePath")}</label>
-            <input
-              className="lc-input"
-              value={launcher.enginePath}
-              onChange={(e) => onChangeLauncher({ ...launcher, enginePath: e.target.value })}
-            />
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+            <div className="lc-field">
+              <label className="lc-label">{t(locale, "enginePath")}</label>
+              <input
+                className="lc-input"
+                value={launcher.enginePath}
+                onChange={(e) => onChangeLauncher({ ...launcher, enginePath: e.target.value })}
+              />
+            </div>
+            <div className="lc-field">
+              <label className="lc-label">{t(locale, "modelRootLabel")}</label>
+              <input
+                className="lc-input"
+                value={modelRoot}
+                onChange={(e) => onChangeModelRoot?.(e.target.value)}
+              />
+            </div>
           </div>
 
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
@@ -141,7 +167,7 @@ export function SettingsView({
               <label className="lc-label">{t(locale, "h3EnginePath")}</label>
               <input
                 className="lc-input"
-                placeholder="build-win/bin/h3_stream_daemon.exe"
+                placeholder="build-mlx/bin/h3_live_worker"
                 value={launcher.h3EnginePath ?? ""}
                 onChange={(e) => onChangeLauncher({ ...launcher, h3EnginePath: e.target.value })}
               />
@@ -152,6 +178,46 @@ export function SettingsView({
                 className="lc-input"
                 value={h3ModelRoot}
                 onChange={(e) => onChangeH3ModelRoot(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+            <div className="lc-field">
+              <label className="lc-label">{t(locale, "wearactEnginePath")}</label>
+              <input
+                className="lc-input"
+                placeholder="build-mlx/bin/wearact_native"
+                value={launcher.wearactEnginePath ?? ""}
+                onChange={(e) => onChangeLauncher({ ...launcher, wearactEnginePath: e.target.value })}
+              />
+            </div>
+            <div className="lc-field">
+              <label className="lc-label">{t(locale, "wearactModelRootLabel")}</label>
+              <input
+                className="lc-input"
+                value={wearactModelRoot}
+                onChange={(e) => onChangeWearactModelRoot?.(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+            <div className="lc-field">
+              <label className="lc-label">{t(locale, "loxiEnginePath")}</label>
+              <input
+                className="lc-input"
+                placeholder="build-mlx/bin/loxi_native"
+                value={launcher.loxiEnginePath ?? ""}
+                onChange={(e) => onChangeLauncher({ ...launcher, loxiEnginePath: e.target.value })}
+              />
+            </div>
+            <div className="lc-field">
+              <label className="lc-label">{t(locale, "loxiModelRootLabel")}</label>
+              <input
+                className="lc-input"
+                value={loxiModelRoot}
+                onChange={(e) => onChangeLoxiModelRoot?.(e.target.value)}
               />
             </div>
           </div>

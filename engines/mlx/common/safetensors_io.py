@@ -22,6 +22,7 @@ _DTYPE_INFO = {
     "F32": (np.float32, mx.float32, 4),
     "F16": (np.float16, mx.float16, 2),
     "BF16": (np.uint16, mx.bfloat16, 2),
+    "F8_E4M3": (np.uint8, mx.uint8, 1),
     "I8": (np.int8, mx.int8, 1),
     "U8": (np.uint8, mx.uint8, 1),
     "I16": (np.int16, mx.int16, 2),

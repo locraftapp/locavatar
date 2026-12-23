@@ -29,6 +29,11 @@ locavatar_mlx_wrapper(h3_generate "engines.mlx.h3.h3_generate_mlx")
 locavatar_mlx_wrapper(h3_live_worker "engines.mlx.h3.h3_live_worker_mlx")
 locavatar_mlx_wrapper(vidu_convert_mlx "engines.mlx.vidu_s3.convert_weights")
 locavatar_mlx_wrapper(h3_convert_mlx "engines.mlx.h3.convert_realita_mlx")
+locavatar_mlx_wrapper(wearact_native "engines.mlx.wearact.wearact_generate_mlx")
+locavatar_mlx_wrapper(wearact_convert_mlx "engines.mlx.wearact.convert_wearact_mlx")
+locavatar_mlx_wrapper(loxi_native "engines.mlx.loxi_edit.loxi_generate_mlx")
+locavatar_mlx_wrapper(loxi_convert_mlx "engines.mlx.loxi_edit.convert_loxi_mlx")
+locavatar_mlx_wrapper(nanovsr_upscale "engines.mlx.common.nanovsr_cli")
 
 add_custom_target(locavatar_mlx ALL
     COMMAND ${CMAKE_COMMAND} -E echo "LocAvatar macOS MLX wrappers ready in ${LOCAVATAR_BIN_DIR}"

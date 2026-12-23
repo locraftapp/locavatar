@@ -16,6 +16,8 @@ use tokio::io::AsyncWriteExt;
 
 pub const MANIFEST_FILE: &str = "model-manifest.json";
 pub const H3_MANIFEST_FILE: &str = "h3-model-manifest.json";
+pub const WEARACT_MANIFEST_FILE: &str = "wearact-model-manifest.json";
+pub const LOXI_MANIFEST_FILE: &str = "loxi-model-manifest.json";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Manifest {
@@ -56,11 +58,17 @@ impl Manifest {
         self.components.iter().find(|c| c.id == id)
     }
 
-    /// Resolve one file to its download URL (HF `/resolve/<rev>/<path>`).
+    /// Resolve one file to its download URL (HF `/resolve/<rev>/<path>`),
+    /// respecting `HF_ENDPOINT` mirror override when configured (matching `locraft-app`).
     pub fn file_url(&self, file: &FileEntry) -> String {
+        let endpoint = std::env::var("HF_ENDPOINT")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "https://huggingface.co".to_string());
         format!(
-            "https://huggingface.co/{}/resolve/{}/{}",
-            self.repo, self.revision, file.path
+            "{}/{}/resolve/{}/{}",
+            endpoint, self.repo, self.revision, file.path
         )
     }
 
@@ -601,10 +609,12 @@ pub fn delete_component(manifest: &Manifest, component_id: &str, root: &Path) ->
 }
 
 /// Returns true when `h3_root` holds the minimum Realita H3 weights required by
-/// `h3_bundle.py` / `h3_stream_daemon` (any supported DiT variant, Qwen3-VL text
-/// encoder, tokenizer, and condition/video VAE).
+/// `h3_bundle.py` / `h3_stream_daemon` / `h3_live_worker` (any supported DiT variant,
+/// Qwen3-VL text encoder, tokenizer, and condition/video VAE).
 pub fn h3_core_ready(h3_root: &Path) -> bool {
     let has_dit = [
+        "diffusion_models/minimax_h3_sensenova_realita_v1_mlx_int4.safetensors",
+        "diffusion_models/minimax_h3_sensenova_realita_v1_mlx_int8.safetensors",
         "diffusion_models/minimax_h3_sensenova_realita_v1_pruned_nvfp4_convrot.safetensors",
         "diffusion_models/minimax_h3_sensenova_realita_v1_pruned_svdquant_nvfp4.safetensors",
         "diffusion_models/minimax_h3_sensenova_realita_v1_pruned_int8_convrot.safetensors",
@@ -612,6 +622,8 @@ pub fn h3_core_ready(h3_root: &Path) -> bool {
     .iter()
     .any(|rel| h3_root.join(rel).is_file());
     let has_te = [
+        "text_encoders/qwen3vl_32b_minimax_h3_mlx_int4.safetensors",
+        "text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors",
         "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_convrot.safetensors",
         "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
     ]
@@ -620,6 +632,79 @@ pub fn h3_core_ready(h3_root: &Path) -> bool {
     let has_tok = h3_root.join("tokenizer/tokenizer.json").is_file();
     let has_cond_vae = h3_root.join("vae/minimax_h3_video_vae_fp16.safetensors").is_file();
     has_dit && has_te && has_tok && has_cond_vae
+}
+
+/// Returns true when `s3_root` holds a complete macOS MLX Vidu-S3 weight suite
+/// (folded Q4/Q8 backbone + refiner + T5Gemma Q4 + Wan2.2 encoder + LightVAE + Audio VAE + Wav2Vec2).
+pub fn vidu_s3_mlx_core_ready(s3_root: &Path) -> bool {
+    let has_bb = [
+        "avatar-mini/backbone/mlx_int4_g64_folded/model.safetensors",
+        "avatar-mini/backbone/mlx_int8_g64_folded/model.safetensors",
+        "avatar-mini/backbone/mlx_int8_g64/model.safetensors.index.json",
+    ]
+    .iter()
+    .any(|rel| s3_root.join(rel).is_file());
+    let has_rf = [
+        "refiner/avatar/mlx_int4_g64_folded/model.safetensors",
+        "refiner/avatar/mlx_int8_g64_folded/model.safetensors",
+        "refiner/avatar/quantized/config.json",
+    ]
+    .iter()
+    .any(|rel| s3_root.join(rel).is_file());
+    let has_te = [
+        "local/t5gemma-9b-9b-prefixlm-it-encoder-mlx-int4-g64/config.json",
+        "text_encoders/t5gemma-9b-9b-prefixlm-it-encoder-mlx-int4-g64/config.json",
+    ]
+    .iter()
+    .any(|rel| s3_root.join(rel).is_file());
+    let has_enc = [
+        "local/video_vae/vidu_s3_wan22_encoder_bf16.safetensors",
+        "vae/vidu_s3_wan22_encoder_bf16.safetensors",
+    ]
+    .iter()
+    .any(|rel| s3_root.join(rel).is_file());
+    let has_dec = s3_root.join("lightvae/decoder.safetensors").is_file()
+        || s3_root.join("vae/vidu_s3_lightvae_decoder_pruned.safetensors").is_file();
+    let has_dac = s3_root.join("audio_vae/model.safetensors").is_file()
+        || s3_root.join("vae/vidu_s3_avatar_dac_fp32.safetensors").is_file();
+    let has_w2v = s3_root.join("local/wav2vec/model.safetensors").is_file()
+        || s3_root.join("audio_encoders/vidu_s3_wav2vec2_base_960h/vidu_s3_wav2vec2_base_960h.safetensors").is_file();
+    has_bb && has_rf && has_te && has_enc && has_dec && has_dac && has_w2v
+}
+
+/// Returns true when `wearact_root` holds the 3 required WearAct-480p (MLX Q4/Q8 or FP8) + Wan2.2 VAE files.
+pub fn wearact_core_ready(wearact_root: &Path) -> bool {
+    let has_dit = [
+        "wearact-480p-mlx-int4-g64.safetensors",
+        "wearact-480p-mlx-int8-g64.safetensors",
+        "wearact-480p-fp8-e4m3.safetensors",
+    ]
+    .iter()
+    .any(|rel| wearact_root.join(rel).is_file());
+    has_dit
+        && wearact_root.join("wan22_vae_encoder_bf16.safetensors").is_file()
+        && wearact_root.join("lightvae_wan22_64ch_decoder.safetensors").is_file()
+}
+
+/// Returns true when `loxi_root` holds the required Loxi-Edit (MLX Q8/Q4 or FP8) DiTs + Wan2.1 VAE files.
+pub fn loxi_core_ready(loxi_root: &Path) -> bool {
+    let has_high = [
+        "loxi_high_mlx_int8_g64.safetensors",
+        "loxi_high_mlx_int4_g64.safetensors",
+        "loxi_high_fp8_e4m3.safetensors",
+    ]
+    .iter()
+    .any(|rel| loxi_root.join(rel).is_file());
+    let has_low = [
+        "loxi_low_mlx_int8_g64.safetensors",
+        "loxi_low_mlx_int4_g64.safetensors",
+        "loxi_low_fp8_e4m3.safetensors",
+    ]
+    .iter()
+    .any(|rel| loxi_root.join(rel).is_file());
+    let has_vae = loxi_root.join("wan21_vae_bf16.safetensors").is_file()
+        || loxi_root.join("lightvaew2_1_bf16.safetensors").is_file();
+    has_high && has_low && has_vae
 }
 
 pub fn http_client() -> Result<reqwest::Client, String> {
@@ -667,6 +752,30 @@ mod tests {
                 assert_eq!(f.sha256.len(), 64, "invalid sha256 for {}", f.path);
                 assert!(f.sha256.chars().all(|ch| ch.is_ascii_hexdigit()));
                 assert!(f.size > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn wearact_and_loxi_manifests_are_valid() {
+        for (file, expected_repo) in [
+            (WEARACT_MANIFEST_FILE, "locraftapp/wearact-480p-fp8"),
+            (LOXI_MANIFEST_FILE, "locraftapp/loxi-edit-fp8"),
+        ] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("resources")
+                .join(file);
+            let m = Manifest::load(&path).expect(file);
+            assert_eq!(m.schema, 1);
+            assert_eq!(m.repo, expected_repo);
+            assert!(!m.components.is_empty());
+            for c in &m.components {
+                assert!(!c.files.is_empty());
+                for f in &c.files {
+                    assert_eq!(f.sha256.len(), 64, "invalid sha256 for {}", f.path);
+                    assert!(f.sha256.chars().all(|ch| ch.is_ascii_hexdigit()));
+                    assert!(f.size > 0);
+                }
             }
         }
     }

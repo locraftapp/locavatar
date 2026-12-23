@@ -29,11 +29,19 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "resources": ["resources/model-manifest.json", "resources/h3-model-manifest.json", "resources/portrait.png"],
+    "resources": [
+      "resources/model-manifest.json",
+      "resources/h3-model-manifest.json",
+      "resources/wearact-model-manifest.json",
+      "resources/loxi-model-manifest.json",
+      "resources/portrait.png",
+      "resources/presets/**/*"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
+      "icons/icon.icns",
       "icons/icon.ico"
     ]
   }

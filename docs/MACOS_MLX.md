@@ -1,6 +1,6 @@
 # macOS Apple Silicon (MLX) Guide
 
-LocAvatar runs natively on Apple Silicon via **pure MLX** (no PyTorch or CUDA required at inference time), supporting both **Vidu-S3 Avatar Mini** and **H3 SenseNova-Realita-V1.0** (with **FAST8** 8-layer ViT Video VAE + **NanoVSR** 2×/4× super-resolution).
+LocAvatar runs natively on Apple Silicon via **pure MLX** (no PyTorch or CUDA required at inference time), supporting all **4 core models** — **Vidu-S3 Avatar Mini**, **H3 SenseNova-Realita-V1.0** (with **FAST8** 8-layer ViT Video VAE), **WearAct-480p** (Live Virtual Try-On), and **Loxi-Edit** (Live Character Swap) — plus **NanoVSR** 2×/4× super-resolution and the native macOS Desktop App (**LocAvatar.app**).
 
 ## Supported Engines
 
@@ -8,6 +8,9 @@ LocAvatar runs natively on Apple Silicon via **pure MLX** (no PyTorch or CUDA re
 | --- | --- | --- | --- |
 | **Vidu-S3 Avatar Mini** | `build-mlx/bin/vidu_generate` | T5Gemma 9B Q4 + DAC/Wav2Vec2 + Wan2.2 Enc + 24L Backbone + 24L Refiner + LightVAE + NanoVSR | Load-time / offline AdaLN folding (drops 11.6 GB `modulate_proj` weights), MLX affine Q8/Q4 (`g64`), GPU BF16 sink/window KV cache |
 | **H3 SenseNova-Realita-V1.0** | `build-mlx/bin/h3_generate`, `build-mlx/bin/h3_live_worker` | Qwen3-VL 32B Q4 + H3 FP16 Cond Enc + 50L Single-Stream DiT + FAST8 8L ViT VAE + 32 kHz Audio VAE + NanoVSR | ConvRot-256 inverse Hadamard de-rotation to MLX Q4 (`g64`), on-demand `token_refiner` offload (-1.6 GB), INT8/INT4 quantized GPU KV cache (`--kv-bits`), persistent condition cache, `tile_size=16` FAST8 VAE |
+| **WearAct-480p** (Live Try-On) | `build-mlx/bin/wearact_native`, `build-mlx/bin/wearact_convert_mlx` | Wan2.2 5B 30L Causal DiT + Streaming Wan2.2 VAE Encoder + LightVAE 64-ch Decoder | FP8 E4M3 → MLX affine INT4 (`g64`, `3.50 GiB`), sliding KV cache with sink pinning, streaming chunked VAE |
+| **Loxi-Edit** (Live Character Swap) | `build-mlx/bin/loxi_native`, `build-mlx/bin/loxi_convert_mlx` | Dual-Expert 1.3B (High/Low) 30L Causal DiT + Wan2.1 VAE / LightVAE 24-ch + Bicubic + FidelityFX CAS | FP8 E4M3 → MLX affine INT8 (`g64`, `1.36 GiB` × 2), Visual-ID 3D RoPE, lossless compressed Cross-Attention, stage-local shared KV cache |
+| **NanoVSR 644K** | `build-mlx/bin/nanovsr_upscale` | RepVGG-fused 12-block bidirectional recurrent VSR | Compiled 12-block recurrent chains, folded 2× RGB PixelShuffle |
 
 ## Prerequisites & Build
 
@@ -26,8 +29,22 @@ Built wrappers in `build-mlx/bin/`:
 - `vidu_generate` — Vidu-S3 CLI, `--benchmark`, and `--live-worker`
 - `vidu_convert_mlx` — Offline Wan2.2 encoder extractor & AdaLN-folded Q8/Q4 compactor
 - `h3_generate` — H3 SenseNova-Realita-V1.0 RefA2V / RefA2VA CLI
-- `h3_live_worker` — H3 SenseNova-Realita-V1.0 `--live-worker` adapter for the Web Demo
+- `h3_live_worker` — H3 SenseNova-Realita-V1.0 `--live-worker` adapter for Desktop & Web Demo
 - `h3_convert_mlx` — ConvRot-256 INT8 → MLX affine Q4/Q8 DiT converter
+- `wearact_native` — WearAct-480p Live Try-On MLX CLI
+- `wearact_convert_mlx` — WearAct-480p FP8 E4M3 → MLX affine Q4/Q8 converter
+- `loxi_native` — Loxi-Edit Live Character Swap MLX CLI
+- `loxi_convert_mlx` — Loxi-Edit High/Low FP8 E4M3 → MLX affine Q8/Q4 converter
+- `nanovsr_upscale` — Standalone NanoVSR 2×/4× MLX video upscaler
+
+### macOS Desktop App (`LocAvatar.app`)
+
+Build the full native Tauri 2 + React + Rust macOS Desktop App (integrating Live Avatar for Vidu-S3 & Realita H3, MOSS-TTS Nano, SenseVoice ASR, Silero VAD, Live Try-On for WearAct-480p, Live Character Swap for Loxi-Edit, NanoVSR 2×, and Model Management):
+
+```bash
+./scripts/build-macos-mlx-desktop.sh
+open apps/desktop/src-tauri/target/release/bundle/macos/LocAvatar.app
+```
 
 ## Model Preparation & Offline Conversion
 
@@ -63,6 +80,33 @@ Convert the pruned INT8 ConvRot-256 diffusion checkpoint (`Comfy-Org/SenseNova-R
   --src /path/to/minimax_h3_sensenova_realita_v1_pruned_int8_convrot.safetensors \
   --out /path/to/MiniMax-H3/diffusion_models/minimax_h3_sensenova_realita_v1_mlx_int4.safetensors \
   --bits 4 --group-size 64
+```
+
+### 3. WearAct-480p (Live Try-On)
+
+Convert `locraftapp/wearact-480p-fp8` (`wearact-480p-fp8-e4m3.safetensors`, `5.66 GB`) to native MLX affine INT4 (`3.50 GiB`, converts in `~12 s`):
+
+```bash
+./build-mlx/bin/wearact_convert_mlx \
+  --src /Volumes/BANQ/Workspace/locraft/models/WearAct-480p/wearact-480p-fp8-e4m3.safetensors \
+  --out /Volumes/BANQ/Workspace/locraft/models/WearAct-480p/wearact-480p-mlx-int4-g64.safetensors \
+  --bits 4 --group-size 64
+```
+
+### 4. Loxi-Edit (Live Character Swap)
+
+Convert `locraftapp/loxi-edit-fp8` (`loxi_high_fp8_e4m3.safetensors` & `loxi_low_fp8_e4m3.safetensors`) to native MLX affine INT8 (`1.36 GiB` each):
+
+```bash
+./build-mlx/bin/loxi_convert_mlx \
+  --src /Volumes/BANQ/Workspace/locraft/models/Loxi-Edit/loxi_high_fp8_e4m3.safetensors \
+  --out /Volumes/BANQ/Workspace/locraft/models/Loxi-Edit/loxi_high_mlx_int8_g64.safetensors \
+  --bits 8 --group-size 64
+
+./build-mlx/bin/loxi_convert_mlx \
+  --src /Volumes/BANQ/Workspace/locraft/models/Loxi-Edit/loxi_low_fp8_e4m3.safetensors \
+  --out /Volumes/BANQ/Workspace/locraft/models/Loxi-Edit/loxi_low_mlx_int8_g64.safetensors \
+  --bits 8 --group-size 64
 ```
 
 ## Usage
@@ -140,7 +184,18 @@ Optimizations included: split video/audio AdaLN without `[Lq, 6, 5376]` material
 | Pre-opt (Full 4+1 KV) | `384×640` → `768×1280` | INT8 | 229.95 s | 0.54 fps | 6.91 s | 162.76 s | 25.95 s | 6.84 s | 27.48 s | 44.25 s | 14.18 GiB |
 | Pre-opt (Full 4+1 KV) | `480×800` → `960×1600` | INT4 | 339.48 s | 0.37 fps | 6.90 s | 238.72 s | 41.88 s | 13.18 s | 38.81 s | 70.73 s | 13.44 GiB |
 
-### 3. Reference Comparison — `locraft-app` C++/Metal H3 FL2VA Q8 + pi-H3 2-Step LoRA + FAST8 (124 Frames, `video.i2va`, 1× Base)
+### 3. WearAct-480p (Live Try-On, MLX INT4 `g64`, `3.50 GiB`) & Loxi-Edit (Live Character Swap, MLX INT8 `g64`, `1.36 GiB` × 2)
+
+Measured on the same Apple M5 Pro (24 GB Unified Memory) with built-in presets (`dance_01` and `05_fashion_walk`):
+
+| Model | Precision | Resolution | Frames | Load Time | E2E Time | Steady FPS | Peak Memory |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **WearAct-480p** | MLX INT4 (`g64`) | `480×832` | 21 | 0.15 s | 16.08 s | **1.92 fps** | **12.45 GiB** |
+| **WearAct-480p** | MLX INT4 (`g64`) | `384×672` | 17 | 0.15 s | 9.18 s | **2.40 fps** | **9.54 GiB** |
+| **WearAct-480p + NanoVSR 2×** | MLX INT4 + FP16 | `384×672 → 768×1344` | 13 | 0.15 s | 6.50 s | **3.25 fps** | **9.35 GiB** |
+| **Loxi-Edit (`480p_rt`)** | MLX INT8 (`g64`) | `384×672 → 480×832` (`cas=0.38`) | 21 | 1.36 s | 21.24 s | **1.36 fps** | **13.90 GiB** |
+
+### 4. Reference Comparison — `locraft-app` C++/Metal H3 FL2VA Q8 + pi-H3 2-Step LoRA + FAST8 (124 Frames, `video.i2va`, 1× Base)
 
 For architectural comparison on the same M5 Pro 24 GB machine (`locraft-h3-dev`, full-clip non-streaming I2VA with 2 Euler forwards, Sol-Attn ~25–28% exact blocks, M5 NAX `attn_steel_nax`, layer-streamed 33 GB Q8, no NanoVSR 2×):
 

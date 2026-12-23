@@ -21,16 +21,16 @@ export const DEFAULT_VIDEO_EDIT_MODELS: Record<VideoEditMode, DefaultModelSpec[]
     {
       id: "wearact-480p",
       name: "WearAct-480p (FP8 + LightVAE)",
-      subtitle_zh: "纯 C++/CUDA FP8 实时视频换衣引擎",
-      subtitle_en: "Pure C++/CUDA FP8 real-time virtual try-on engine",
+      subtitle_zh: "实时视频虚拟换衣引擎（支持 MLX / CUDA / ROCm）",
+      subtitle_en: "Real-time video virtual try-on engine (MLX / CUDA / ROCm)",
     },
   ],
   swap: [
     {
       id: "loxi-edit-fp8",
       name: "Loxi-Edit (FP8 + SageAttn INT8)",
-      subtitle_zh: "零提示词纯 C++/CUDA 实时视频换人引擎",
-      subtitle_en: "Zero-prompt pure C++/CUDA real-time character swap engine",
+      subtitle_zh: "零提示词实时视频换人引擎（支持 MLX / CUDA / ROCm）",
+      subtitle_en: "Zero-prompt real-time video character swap engine (MLX / CUDA / ROCm)",
     },
   ],
 };
