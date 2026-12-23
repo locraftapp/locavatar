@@ -414,20 +414,31 @@ fn manifest_path_for(app: &tauri::AppHandle, filename: &str) -> Result<PathBuf, 
     Err(format!("model manifest not found: {filename}"))
 }
 
+fn load_manifest_prefer_macos_mlx(app: &tauri::AppHandle, macos_file: &str, fallback_file: &str) -> Result<models::Manifest, String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(path) = manifest_path_for(app, macos_file) {
+            return models::Manifest::load(&path);
+        }
+    }
+    let _ = macos_file;
+    models::Manifest::load(&manifest_path_for(app, fallback_file)?)
+}
+
 fn load_manifest(app: &tauri::AppHandle) -> Result<models::Manifest, String> {
-    models::Manifest::load(&manifest_path_for(app, models::MANIFEST_FILE)?)
+    load_manifest_prefer_macos_mlx(app, models::MACOS_MLX_MANIFEST_FILE, models::MANIFEST_FILE)
 }
 
 fn load_h3_manifest(app: &tauri::AppHandle) -> Result<models::Manifest, String> {
-    models::Manifest::load(&manifest_path_for(app, models::H3_MANIFEST_FILE)?)
+    load_manifest_prefer_macos_mlx(app, models::MACOS_MLX_H3_MANIFEST_FILE, models::H3_MANIFEST_FILE)
 }
 
 fn load_wearact_manifest(app: &tauri::AppHandle) -> Result<models::Manifest, String> {
-    models::Manifest::load(&manifest_path_for(app, models::WEARACT_MANIFEST_FILE)?)
+    load_manifest_prefer_macos_mlx(app, models::MACOS_MLX_WEARACT_MANIFEST_FILE, models::WEARACT_MANIFEST_FILE)
 }
 
 fn load_loxi_manifest(app: &tauri::AppHandle) -> Result<models::Manifest, String> {
-    models::Manifest::load(&manifest_path_for(app, models::LOXI_MANIFEST_FILE)?)
+    load_manifest_prefer_macos_mlx(app, models::MACOS_MLX_LOXI_MANIFEST_FILE, models::LOXI_MANIFEST_FILE)
 }
 
 struct ModelsState {

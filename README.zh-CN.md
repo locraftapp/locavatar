@@ -7,7 +7,7 @@
 [![Product](https://img.shields.io/badge/官网-locraft.app%2Fzh--cn%2Flocavatar-087db7.svg)](https://locraft.app/zh-cn/locavatar/)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%26%20Windows%20(CUDA)%20%26%20macOS%20(MLX)-blue.svg)](#windows-桌面应用)
 [![Windows](https://img.shields.io/badge/Windows-Supported-0078d4.svg)](#windows-桌面应用)
-[![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20(Swift%20MLX)-blue.svg)](#macos-apple-silicon-桌面应用纯原生-swift-mlx--零-python)
+[![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20(Swift%20MLX)-blue.svg)](#macos-apple-silicon-桌面应用)
 [![Vidu S3](https://img.shields.io/badge/HF-vidu--s3--avatar--mini--int4-yellow.svg)](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)
 [![H3 Realtime](https://img.shields.io/badge/HF-h3--realtime-purple.svg)](https://huggingface.co/locraftapp/h3-realtime)
 [![WearAct-480p](https://img.shields.io/badge/HF-wearact--480p--fp8-10b981.svg)](https://huggingface.co/locraftapp/wearact-480p-fp8)
@@ -220,15 +220,29 @@ npm run tauri dev
 
 </details>
 
-### macOS Apple Silicon 桌面应用（纯原生 Swift MLX · 零 Python）
+## macOS Apple Silicon 桌面应用
 
-在 **macOS 14+（Apple Silicon M 系列芯片）** 上，**LocAvatar（`LocAvatar.app`，约 93 MiB）** 通过**纯原生 Swift + `mlx-swift` Metal** 跑通全部 4 个核心视频模型，应用包内**零 Python 运行时、零 PyTorch、零 CUDA 依赖**：
+在 **macOS 14+（Apple Silicon M 系列芯片）** 上，**LocAvatar（`LocAvatar_1.0.0_aarch64.dmg`，`87 MiB`）** 通过**纯原生 Swift + `mlx-swift` Metal** 跑通全部 4 个核心视频模型，安装包与运行期**零 Python、零 PyTorch、零 CUDA、零 Homebrew 依赖**：
 
-- **单原生 arm64 引擎（`locavatar-mlx` + `mlx.metallib`）**：应用内仅打包一个 35 MB 原生 Swift MLX 二进制与 2.8 MB Metal Shader 库，统一承载 **Vidu S3 Avatar Mini**（`vidu_generate`）、**SenseNova-Realita V1.0 H3**（`h3_generate` / `h3_live_worker`）、**WearAct-480p**（`wearact_native`）、**Loxi-Edit**（`loxi_native`）与 **NanoVSR 2×/4×**（`nanovsr_upscale`）；语音链路则由 Rust 原生 ONNX 内置运行 **MOSS-TTS Nano 100M**、**SenseVoice-Small INT8 ASR** 与 **Silero VAD**。
-- **开箱内置全部默认示例**：自带默认数字人肖像（支持 **Vidu S3** / **Realita H3** 实时切换）、**WearAct-480p（`dance_01` · 舞蹈室上装换衣）** 与 **Loxi-Edit（Higgsfield `05_fashion_walk` · 都市时尚走秀）** 预设案例，下载模型后即可一键实测所有界面功能。
+- **零 Homebrew 自包含安装包**：应用包内置单一 35 MB 纯原生 Swift MLX 二进制（`locavatar-mlx`）+ 2.8 MB Metal Shader 库（`mlx.metallib`）+ 静态编译 arm64 `ffmpeg`/`ffprobe`，统一承载 **Vidu S3 Avatar Mini**、**SenseNova-Realita V1.0 H3**、**WearAct-480p**、**Loxi-Edit** 与 **NanoVSR 2×/4×**；语音链路则由 Rust 原生 ONNX 内置运行 **MOSS-TTS Nano 100M**、**SenseVoice-Small INT8 ASR** 与 **Silero VAD**。
+- **开箱内置全部默认示例**：自带默认数字人肖像（支持 **Vidu S3** / **Realita H3** 实时切换）、**WearAct-480p（`dance_01` · 舞蹈室上装换衣）** 与 **Loxi-Edit（Higgsfield `05_fashion_walk` · 都市时尚走秀）** 预设案例，就绪后即可一键实测所有界面功能。
 - **24 GB 统一内存友好**：采用 MLX 仿射 INT4/INT8（`g64`）量化、AdaLN 权重折叠（Vidu-S3）、按需释放 `token_refiner` + INT8/INT4 GPU KV Cache（Realita H3），并在数字人、换衣、换人模式间自动接力释放显存。
 
-#### macOS Apple Silicon 桌面应用实测截图（中文界面）
+### 下载与安装（`v1.0.0`）
+
+| 安装包 | 架构与系统要求 | 体积 | 下载地址 |
+| --- | --- | ---: | --- |
+| **LocAvatar macOS 安装镜像（`.dmg`）** | Apple Silicon（`arm64`）· macOS 14+ · 零 Python / 零 Homebrew | `87 MiB` | [LocAvatar_1.0.0_aarch64.dmg](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar_1.0.0_aarch64.dmg) · [SHA-256](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar_1.0.0_aarch64.dmg.sha256) |
+
+1. 前往 Release [`v1.0.0`](https://github.com/locraftapp/locavatar/releases/tag/v1.0.0) 下载 [`LocAvatar_1.0.0_aarch64.dmg`](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar_1.0.0_aarch64.dmg)，双击挂载镜像并将 **`LocAvatar.app`** 拖入 **`Applications`（应用程序）** 文件夹。
+2. 因当前直出安装包尚未经过 Apple 公证，如首次打开出现 Gatekeeper 拦截提示，请在终端执行一次清理隔离属性后启动：
+   ```bash
+   xattr -cr /Applications/LocAvatar.app
+   open /Applications/LocAvatar.app
+   ```
+3. 启动后在 **`设置 → 模型管理`** 中下载模型或指定已有本地 MLX 模型目录即可开始体验（推荐 **24 GB+ 统一内存**；16 GB 机型可流畅运行 Vidu-S3 Q4 `288×480` 与 WearAct-480p INT4）。
+
+### macOS Apple Silicon 桌面应用实测截图（中文界面）
 
 | 实时数字人（`Vidu S3 / Realita H3` · Swift MLX） | 实时换衣（`WearAct-480p` · Apple M5 Pro 实测生成） |
 | :---: | :---: |
@@ -247,9 +261,9 @@ npm run tauri dev
 
 </details>
 
-#### Apple M5 Pro（24 GB 统一内存）纯原生 Swift MLX 应用内实测汇总
+### Apple M5 Pro（24 GB 统一内存）纯原生 Swift MLX 应用内实测汇总
 
-全部 4 个核心模型已在 `LocAvatar.app` 内完成端到端真机验证（零 Python，`otool -L locavatar-mlx` 仅链接 macOS 系统框架）：
+全部 4 个核心模型已在 `LocAvatar.app` 内完成端到端真机验证（零 Python、零 Homebrew，`locavatar-desktop` / `locavatar-mlx` / `ffmpeg` / `ffprobe` 的 `otool -L` 仅链接 macOS 系统框架）：
 
 | 功能 / 模型 | 量化与推理栈 | 输出分辨率 | 实测速度 | 峰值统一内存 |
 | --- | --- | --- | ---: | ---: |
@@ -259,10 +273,11 @@ npm run tauri dev
 | **实时换人 · Loxi-Edit** | Swift MLX INT8（`g64`）+ LightVAE 24-ch + CAS `0.38` | `384×672 → 480×832`（`05_fashion_walk`） | **1.33 fps** 稳态（`0.97 fps` 端到端） | **14.15 GiB** |
 
 <details>
-<summary><strong>快速上手 — 构建并启动 macOS 桌面应用（纯 Swift MLX）</strong></summary>
+<summary><strong>源码编译与 DMG 打包（纯 Swift MLX · 零 Homebrew）</strong></summary>
 
 ```bash
-# 环境要求：Apple Silicon Mac（macOS 14+，建议 24 GB+ 统一内存）、Swift 6+、Rust、Node.js 20+、ffmpeg
+# 编译环境要求：Apple Silicon Mac（macOS 14+）、Swift 6+、Rust、Node.js 20+
+# 自动获取静态 arm64 ffmpeg/ffprobe、校验零 Homebrew 动态库依赖并打包 .app 与 .dmg（含 .sha256）：
 ./scripts/build-macos-mlx-desktop.sh
 open apps/desktop/src-tauri/target/release/bundle/macos/LocAvatar.app
 ```

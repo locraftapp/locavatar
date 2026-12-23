@@ -10,6 +10,11 @@ public enum MediaIO {
        !env.isEmpty, FileManager.default.isExecutableFile(atPath: env) {
       return env
     }
+    let sibling = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+      .deletingLastPathComponent().appendingPathComponent("ffmpeg").path
+    if FileManager.default.isExecutableFile(atPath: sibling) {
+      return sibling
+    }
     for cand in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"] {
       if FileManager.default.isExecutableFile(atPath: cand) { return cand }
     }
@@ -21,6 +26,11 @@ public enum MediaIO {
     if ff.hasSuffix("/ffmpeg") {
       let cand = String(ff.dropLast(6)) + "ffprobe"
       if FileManager.default.isExecutableFile(atPath: cand) { return cand }
+    }
+    let sibling = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+      .deletingLastPathComponent().appendingPathComponent("ffprobe").path
+    if FileManager.default.isExecutableFile(atPath: sibling) {
+      return sibling
     }
     for cand in ["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe", "/usr/bin/ffprobe"] {
       if FileManager.default.isExecutableFile(atPath: cand) { return cand }

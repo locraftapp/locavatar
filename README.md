@@ -7,7 +7,7 @@
 [![Product](https://img.shields.io/badge/Website-locraft.app%2Flocavatar-087db7.svg)](https://locraft.app/locavatar/)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%26%20Windows%20(CUDA)%20%26%20macOS%20(MLX)-blue.svg)](#windows-desktop-app)
 [![Windows](https://img.shields.io/badge/Windows-Supported-0078d4.svg)](#windows-desktop-app)
-[![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20(Swift%20MLX)-blue.svg)](#macos-apple-silicon-desktop-app-pure-swift-mlx--zero-python)
+[![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20(Swift%20MLX)-blue.svg)](#macos-apple-silicon-desktop-app)
 [![Vidu S3](https://img.shields.io/badge/HF-vidu--s3--avatar--mini--int4-yellow.svg)](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)
 [![H3 Realtime](https://img.shields.io/badge/HF-h3--realtime-purple.svg)](https://huggingface.co/locraftapp/h3-realtime)
 [![WearAct-480p](https://img.shields.io/badge/HF-wearact--480p--fp8-10b981.svg)](https://huggingface.co/locraftapp/wearact-480p-fp8)
@@ -220,15 +220,29 @@ For building the Windows NSIS installer and runtime bundle, see [docs/windows-nv
 
 </details>
 
-### macOS Apple Silicon Desktop App (Pure Swift MLX · Zero Python)
+## macOS Apple Silicon Desktop App
 
-On **macOS 14+ (Apple Silicon M-series)**, **LocAvatar (`LocAvatar.app`, ~93 MiB)** runs all 4 core video models **100% natively in Swift + `mlx-swift` Metal** — with **zero Python runtime, zero PyTorch, and zero CUDA** inside the app bundle:
+On **macOS 14+ (Apple Silicon M-series)**, **LocAvatar (`LocAvatar_1.0.0_aarch64.dmg`, `87 MiB`)** runs all 4 core video models **100% natively in Swift + `mlx-swift` Metal** — with **zero Python, zero PyTorch, zero CUDA, and zero Homebrew dependencies** inside the app bundle:
 
-- **Single Native arm64 Engine (`locavatar-mlx` + `mlx.metallib`)**: Bundles a single 35 MB pure Swift MLX binary + 2.8 MB Metal shader library covering **Vidu S3 Avatar Mini** (`vidu_generate`), **SenseNova-Realita V1.0 H3** (`h3_generate` / `h3_live_worker`), **WearAct-480p** (`wearact_native`), **Loxi-Edit** (`loxi_native`), and **NanoVSR 2×/4×** (`nanovsr_upscale`), paired with in-process Rust ONNX **MOSS-TTS Nano 100M**, **SenseVoice-Small INT8 ASR**, and **Silero VAD**.
+- **Self-Contained Zero-Homebrew Bundle**: Ships a single 35 MB pure Swift MLX binary (`locavatar-mlx`) + 2.8 MB Metal shader library (`mlx.metallib`) + bundled static arm64 `ffmpeg`/`ffprobe` covering **Vidu S3 Avatar Mini**, **SenseNova-Realita V1.0 H3**, **WearAct-480p**, **Loxi-Edit**, and **NanoVSR 2×/4×**, paired with in-process Rust ONNX **MOSS-TTS Nano 100M**, **SenseVoice-Small INT8 ASR**, and **Silero VAD**.
 - **Built-in Default Examples Ready Out of the Box**: Includes the default talking avatar portrait (**Vidu S3** & **Realita H3** live switcher), **WearAct-480p (`dance_01` · Studio Dance Top)**, and **Loxi-Edit (Higgsfield `05_fashion_walk` · Urban Style Walk)** presets so every workspace can be verified immediately.
 - **24 GB Unified Memory Friendly**: Uses MLX affine INT4/INT8 (`g64`) weights, AdaLN folding (Vidu-S3), on-demand `token_refiner` offload + INT8/INT4 quantized GPU KV cache (Realita H3), and automatic GPU worker handoff between Live Avatar, Try-On, and Swap.
 
-#### macOS Apple Silicon App Live Screenshots (English)
+### Download & Install (`v1.0.0`)
+
+| Package | Architecture & OS | Size | Download |
+| --- | --- | ---: | --- |
+| **LocAvatar macOS Installer (`.dmg`)** | Apple Silicon (`arm64`) · macOS 14+ · Zero Python & Zero Homebrew | `87 MiB` | [LocAvatar_1.0.0_aarch64.dmg](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar_1.0.0_aarch64.dmg) · [SHA-256](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar_1.0.0_aarch64.dmg.sha256) |
+
+1. Download [`LocAvatar_1.0.0_aarch64.dmg`](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar_1.0.0_aarch64.dmg) from Release [`v1.0.0`](https://github.com/locraftapp/locavatar/releases/tag/v1.0.0), open the disk image, and drag **`LocAvatar.app`** into **`Applications`**.
+2. Because this direct GitHub release build is not Apple-notarized yet, if macOS Gatekeeper warns on first launch, clear the quarantine flag once:
+   ```bash
+   xattr -cr /Applications/LocAvatar.app
+   open /Applications/LocAvatar.app
+   ```
+3. Open **Settings → Models** inside `LocAvatar.app` to download or point to your local MLX model directory (recommended: **24 GB+ Unified Memory**; 16 GB works with Vidu-S3 Q4 at `288×480` and WearAct-480p INT4).
+
+### macOS Apple Silicon App Live Screenshots (English)
 
 | Live Avatar (`Vidu S3 / Realita H3` · Swift MLX) | Live Try-On (`WearAct-480p` · Real M5 Pro Output) |
 | :---: | :---: |
@@ -247,9 +261,9 @@ On **macOS 14+ (Apple Silicon M-series)**, **LocAvatar (`LocAvatar.app`, ~93 MiB
 
 </details>
 
-#### Apple M5 Pro (24 GB Unified Memory) Pure Swift MLX Live Verification
+### Apple M5 Pro (24 GB Unified Memory) Pure Swift MLX Live Verification
 
-All 4 core models verified end-to-end inside `LocAvatar.app` with **zero Python** (`otool -L locavatar-mlx` links only macOS system frameworks):
+All 4 core models verified end-to-end inside `LocAvatar.app` with **zero Python and zero Homebrew** (`otool -L` on `locavatar-desktop`, `locavatar-mlx`, `ffmpeg`, and `ffprobe` links only macOS system frameworks):
 
 | Feature / Model | Quantization & Stack | Output Resolution | Measured Speed | Peak Unified Memory |
 | --- | --- | --- | ---: | ---: |
@@ -259,10 +273,12 @@ All 4 core models verified end-to-end inside `LocAvatar.app` with **zero Python*
 | **Live Swap · Loxi-Edit** | Swift MLX INT8 (`g64`) + LightVAE 24-ch + CAS `0.38` | `384×672 → 480×832` (`05_fashion_walk`) | **1.33 fps** steady (`0.97 fps` e2e) | **14.15 GiB** |
 
 <details>
-<summary><strong>Quick Start — Build & Launch macOS Desktop App (Pure Swift MLX)</strong></summary>
+<summary><strong>Quick Start — Build macOS App & DMG from Source (Pure Swift MLX)</strong></summary>
 
 ```bash
-# Requires: Apple Silicon Mac (macOS 14+, 24 GB+ recommended), Swift 6+, Rust, Node.js 20+, ffmpeg
+# Dev build requires: Apple Silicon Mac (macOS 14+), Swift 6+, Rust, Node.js 20+
+# Automatically fetches static arm64 ffmpeg/ffprobe, verifies zero Homebrew linkage,
+# and packages LocAvatar.app + LocAvatar_1.0.0_aarch64.dmg (+ .sha256):
 ./scripts/build-macos-mlx-desktop.sh
 open apps/desktop/src-tauri/target/release/bundle/macos/LocAvatar.app
 ```

@@ -1,6 +1,6 @@
-# macOS Apple Silicon (Pure Swift MLX · Zero Python) Guide
+# macOS Apple Silicon (Pure Swift MLX · Zero Python · Zero Homebrew) Guide
 
-LocAvatar runs natively on Apple Silicon via **pure Swift + `mlx-swift` Metal** (**zero Python, zero PyTorch, and zero CUDA at runtime**), supporting all **4 core models** — **Vidu-S3 Avatar Mini**, **H3 SenseNova-Realita-V1.0** (with **FAST8** 8-layer ViT Video VAE), **WearAct-480p** (Live Virtual Try-On), and **Loxi-Edit** (Live Character Swap) — plus **NanoVSR** 2×/4× super-resolution bundled into the native macOS Desktop App (**`LocAvatar.app`**, ~93 MiB).
+LocAvatar runs natively on Apple Silicon via **pure Swift + `mlx-swift` Metal** (**zero Python, zero PyTorch, zero CUDA, and zero Homebrew at runtime**), supporting all **4 core models** — **Vidu-S3 Avatar Mini**, **H3 SenseNova-Realita-V1.0** (with **FAST8** 8-layer ViT Video VAE), **WearAct-480p** (Live Virtual Try-On), and **Loxi-Edit** (Live Character Swap) — plus **NanoVSR** 2×/4× super-resolution and static arm64 `ffmpeg`/`ffprobe` bundled into **`LocAvatar.app`** (`221 MiB`) / **`LocAvatar_1.0.0_aarch64.dmg`** (`87 MiB`).
 
 ## Supported Native Swift MLX Engines (`engines/swift-mlx`)
 
@@ -16,13 +16,13 @@ All engines compile into a single arm64 Mach-O binary (`locavatar-mlx` + `mlx.me
 
 ## Prerequisites & Build
 
-1. Apple Silicon Mac (macOS 14+, 24 GB+ unified memory recommended; 16 GB works with S3 Q4 at `288×480`).
-2. Swift 6+ (`swift build`), Rust/Cargo, Node.js 20+, and `ffmpeg` (`brew install ffmpeg`). **No Python environment is required at runtime.**
-3. Build the pure Swift MLX engine + macOS Desktop App (`LocAvatar.app`):
+1. Apple Silicon Mac (macOS 14+, 24 GB+ unified memory recommended; 16 GB works with S3 Q4 at `288×480` and WearAct-480p INT4).
+2. **Prebuilt DMG (`v1.0.0`)**: Download [`LocAvatar_1.0.0_aarch64.dmg`](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar_1.0.0_aarch64.dmg) (`87 MiB`) — requires **zero Python and zero Homebrew** (bundles `locavatar-mlx`, `mlx.metallib`, and static arm64 `ffmpeg`/`ffprobe`). If Gatekeeper warns on first launch, run `xattr -cr /Applications/LocAvatar.app`.
+3. **Build from source**: Requires Swift 6+ (`swift build`), Rust/Cargo, and Node.js 20+ (no Python and no Homebrew `ffmpeg` required — the build script fetches static arm64 `ffmpeg`/`ffprobe` and checks `otool -L` for zero `/opt/homebrew` linkage):
 
 ```bash
-# Builds engines/swift-mlx (locavatar-mlx + mlx.metallib), populates build-swift-mlx/bin/,
-# stages ONLY locavatar-mlx + mlx.metallib into LocAvatar.app, and builds the Tauri 2 bundle:
+# Builds engines/swift-mlx (locavatar-mlx + mlx.metallib), stages static arm64 ffmpeg/ffprobe,
+# verifies zero Homebrew dylib linkage, and packages LocAvatar.app + LocAvatar_1.0.0_aarch64.dmg:
 ./scripts/build-macos-mlx-desktop.sh
 open apps/desktop/src-tauri/target/release/bundle/macos/LocAvatar.app
 ```

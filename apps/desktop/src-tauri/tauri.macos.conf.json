@@ -32,10 +32,7 @@
       "icons/icon.icns"
     ],
     "resources": [
-      "resources/model-manifest.json",
-      "resources/h3-model-manifest.json",
-      "resources/wearact-model-manifest.json",
-      "resources/loxi-model-manifest.json",
+      "resources/*manifest*.json",
       "resources/portrait.png",
       "resources/presets/**/*",
       "resources/macos-mlx/*"

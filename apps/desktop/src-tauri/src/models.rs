@@ -18,6 +18,10 @@ pub const MANIFEST_FILE: &str = "model-manifest.json";
 pub const H3_MANIFEST_FILE: &str = "h3-model-manifest.json";
 pub const WEARACT_MANIFEST_FILE: &str = "wearact-model-manifest.json";
 pub const LOXI_MANIFEST_FILE: &str = "loxi-model-manifest.json";
+pub const MACOS_MLX_MANIFEST_FILE: &str = "model-manifest-macos-mlx.json";
+pub const MACOS_MLX_H3_MANIFEST_FILE: &str = "h3-model-manifest-macos-mlx.json";
+pub const MACOS_MLX_WEARACT_MANIFEST_FILE: &str = "wearact-model-manifest-macos-mlx.json";
+pub const MACOS_MLX_LOXI_MANIFEST_FILE: &str = "loxi-model-manifest-macos-mlx.json";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Manifest {
