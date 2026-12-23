@@ -221,7 +221,7 @@ For building the Windows NSIS installer and runtime bundle, see [docs/windows-nv
 
 ### AMD ROCm Windows Desktop App (`v1.0.0` · Zero-Python All-in-One Installer)
 
-On **Windows 10/11 (x64) with AMD RDNA 3 / 3.5 GPUs**, **LocAvatar AMD (`v1.0.0`)** ships as a **single self-contained NSIS installer (`LocAvatar AMD_1.0.0_x64-setup.exe`, ~168 MB)** that runs all 4 core models **100% locally with zero Python, zero ROCm SDK, and zero FFmpeg setup** on target machines:
+On **Windows 10/11 (x64) with AMD RDNA 3 / 3.5 GPUs**, **LocAvatar AMD (`v1.0.0`)** ships as a **single self-contained NSIS installer ([`LocAvatar AMD_1.0.0_x64-setup.exe`](https://github.com/locraftapp/locavatar/releases/tag/v1.0.0), ~168 MB)** that runs all 4 core models **100% locally with zero Python, zero ROCm SDK, and zero FFmpeg setup** on target machines:
 
 - **All 4 Models Native on AMD HIP/ROCm**: **Vidu S3** (`vidu_generate.exe`), **SenseNova-Realita H3** (pure-Rust `h3_native` + `h3_stream_daemon.exe`, **zero Python**), **WearAct-480p** (`wearact_native.exe`), **Loxi-Edit** (`loxi_native.exe`), plus **NanoVSR 2×/4×** super-resolution.
 - **Multi-Architecture RDNA 3 / 3.5 Fat Binary (`gfx1100;gfx1101;gfx1102;gfx1151`)**: Covers desktop & workstation **RX 7600–7900 XTX**, **Radeon PRO W7500–W7900**, and **Ryzen AI Max (Radeon 8050S / 8060S)**, with minimal ROCm 6.2 DLLs, RDNA 3/3.5 Tensile kernels, static FFmpeg/FFprobe, and VC++ runtimes bundled inside the installer.
@@ -260,7 +260,7 @@ On **Windows 10/11 (x64) with AMD RDNA 3 / 3.5 GPUs**, **LocAvatar AMD (`v1.0.0`
 #### How to Install & Use (AMD Windows `v1.0.0`)
 
 1. **Install the Driver**: Ensure Windows 10/11 (x64) has an up-to-date **AMD Software: Adrenalin Edition** driver installed. No ROCm SDK, Python, or FFmpeg installation is required.
-2. **Run the Installer**: Double-click `LocAvatar AMD_1.0.0_x64-setup.exe` (unsigned direct build — if Windows SmartScreen prompts, click **More info → Run anyway** after verifying SHA-256). Install finishes in `%LOCALAPPDATA%\LocAvatar AMD` without modifying system `PATH`.
+2. **Run the Installer**: Download and double-click [`LocAvatar AMD_1.0.0_x64-setup.exe`](https://github.com/locraftapp/locavatar/releases/tag/v1.0.0) (unsigned direct build — if Windows SmartScreen prompts, click **More info → Run anyway** after verifying SHA-256). Install finishes in `%LOCALAPPDATA%\LocAvatar AMD` without modifying system `PATH`.
 3. **Download or Link Models**: Launch **LocAvatar AMD** from the Start Menu.
    - First-time users can download required core weights directly from the startup screen or **Settings → Models** (resumable SHA-256 verified downloads).
    - If you already downloaded weights locally, click **Later** and point **Settings → Models** to your existing `avatar-mini-int4`, `SenseNova-Realita-V1.0-Comfyui`, `wearact-480p-fp8`, and `Loxi-Edit-FP8` folders.

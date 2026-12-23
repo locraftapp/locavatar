@@ -221,7 +221,7 @@ npm run tauri dev
 
 ### AMD ROCm Windows 桌面应用（`v1.0.0` · 零 Python 一体化安装包）
 
-面向 **AMD RDNA 3 / 3.5 显卡的 Windows 10/11（x64）电脑**，**LocAvatar AMD（`v1.0.0`）** 现提供**单文件自包含 NSIS 安装程序（`LocAvatar AMD_1.0.0_x64-setup.exe`，约 168 MB）**，无需在目标机编译代码、无需安装 ROCm SDK、Python 或 FFmpeg，即可全本地跑通 4 大核心模型：
+面向 **AMD RDNA 3 / 3.5 显卡的 Windows 10/11（x64）电脑**，**LocAvatar AMD（`v1.0.0`）** 现提供**单文件自包含 NSIS 安装程序（[`LocAvatar AMD_1.0.0_x64-setup.exe`](https://github.com/locraftapp/locavatar/releases/tag/v1.0.0)，约 168 MB）**，无需在目标机编译代码、无需安装 ROCm SDK、Python 或 FFmpeg，即可全本地跑通 4 大核心模型：
 
 - **4 大模型全原生零 Python 运行**：**Vidu S3**（`vidu_generate.exe`）、**SenseNova-Realita H3**（纯 Rust 原生 `h3_native` + `h3_stream_daemon.exe`，**彻底告别 Python**）、**WearAct-480p**（`wearact_native.exe`）、**Loxi-Edit**（`loxi_native.exe`）与 **NanoVSR 2×/4×** 实时超分。
 - **多架构 RDNA 3 / 3.5 Fat Binary（`gfx1100;gfx1101;gfx1102;gfx1151`）**：单包同时覆盖 **RX 7600–7900 XTX**、**Radeon PRO W7500–W7900** 以及 **Ryzen AI Max（Radeon 8050S / 8060S）**，并内置 ROCm 6.2 最小运行库、RDNA 3/3.5 Tensile 内核、静态版 `ffmpeg`/`ffprobe` 与 VC++ 运行库。
@@ -260,7 +260,7 @@ npm run tauri dev
 #### 安装与使用说明（AMD Windows `v1.0.0`）
 
 1. **安装显卡驱动**：确认 Windows 10/11（x64）已安装最新 **AMD Software: Adrenalin Edition** 官方驱动。无需安装 ROCm SDK、Python 或 FFmpeg。
-2. **一键安装应用**：双击运行 `LocAvatar AMD_1.0.0_x64-setup.exe`（未签名直发包，若弹出 Windows SmartScreen 提示，核对 SHA-256 后点击「更多信息 → 仍要运行」即可）。默认安装至 `%LOCALAPPDATA%\LocAvatar AMD`，不修改系统 `PATH`。
+2. **一键安装应用**：前往 [GitHub Release `v1.0.0`](https://github.com/locraftapp/locavatar/releases/tag/v1.0.0) 下载并双击运行 `LocAvatar AMD_1.0.0_x64-setup.exe`（未签名直发包，若弹出 Windows SmartScreen 提示，核对 SHA-256 后点击「更多信息 → 仍要运行」即可）。默认安装至 `%LOCALAPPDATA%\LocAvatar AMD`，不修改系统 `PATH`。
 3. **下载或指定模型权重**：从「开始」菜单启动 **LocAvatar AMD**。
    - 首次使用可在首启引导或「设置 → 模型管理」中在线下载所需权重（支持断点续传与 SHA-256 校验）。
    - 若本地已有模型目录，点「稍后」进入应用并在「设置 → 模型管理」分别指定 `avatar-mini-int4`、`SenseNova-Realita-V1.0-Comfyui`、`wearact-480p-fp8` 与 `Loxi-Edit-FP8` 目录即可秒扫复用。
