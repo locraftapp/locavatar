@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Minus, Moon, Settings, Square, Sun, X } from "lucide-react";
+import { AlertTriangle, Minus, Moon, Settings, Square, Sun, X } from "lucide-react";
 import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
 import { LogoMark } from "./design/LogoMark";
 import { fetchStatus, LlmModelConfig, ServerStatus, switchVoice, VoiceEntry } from "./lib/api";
@@ -98,6 +98,7 @@ export function App() {
   const [startingEngine, setStartingEngine] = useState(false);
   const [engineStartError, setEngineStartError] = useState<string | null>(null);
   const [retryAttempt, setRetryAttempt] = useState(0);
+  const [hwBannerDismissed, setHwBannerDismissed] = useState(false);
 
   const [mossCatalog, setMossCatalog] = useState<MossVoiceCatalog | null>(null);
   const [activeVoice, setActiveVoice] = useState<string>(() => {
@@ -497,6 +498,32 @@ export function App() {
           </div>
         )}
       </header>
+
+      {/* Startup AMD Hardware / VRAM Compatibility Warning Banner */}
+      {!hwBannerDismissed &&
+        (platform.hardware_status === "unsupported" ||
+          platform.hardware_status === "limited_vram") &&
+        (locale === "zh" ? platform.hardware_warning_zh : platform.hardware_warning_en) && (
+          <div
+            className={`hw-compat-banner ${
+              platform.hardware_status === "unsupported" ? "is-danger" : "is-warn"
+            }`}
+            role="alert"
+          >
+            <AlertTriangle size={15} className="hw-compat-icon" />
+            <span className="hw-compat-text">
+              {locale === "zh" ? platform.hardware_warning_zh : platform.hardware_warning_en}
+            </span>
+            <button
+              type="button"
+              className="hw-compat-close"
+              aria-label={locale === "zh" ? "关闭提示" : "Dismiss warning"}
+              onClick={() => setHwBannerDismissed(true)}
+            >
+              <X size={13} />
+            </button>
+          </div>
+        )}
 
       {/* Main Active Workspace */}
       <main className="demo-main">

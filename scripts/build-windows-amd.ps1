@@ -1,5 +1,5 @@
 param(
-    [string]$Arch = 'gfx1151',
+    [string]$Arch = 'gfx1100;gfx1101;gfx1102;gfx1151',
     [switch]$Fresh,
     [switch]$SkipTokenizer
 )

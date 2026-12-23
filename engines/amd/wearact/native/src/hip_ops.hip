@@ -56,7 +56,7 @@ __global__ __launch_bounds__(256) void wmma_fp8_swiz_pf64_kernel(
     const bf16_t* __restrict__ bias,
     bf16_t* __restrict__ c,
     int M, int N, int K) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int BM = 128, BN = 128, WM = 64, WN = 32, BK = 64, PAD = 8;
     constexpr int waves_n = BN / WN, TH = 256, fm = 4, fn = 2;
 
@@ -169,7 +169,7 @@ __global__ __launch_bounds__(128) void wmma_fp8_bk32_kernel(
     const bf16_t* __restrict__ bias,
     bf16_t* __restrict__ c,
     int M, int N, int K) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int BM = 64, BN = 64, WM = 32, WN = 32, BK = 32, PAD = 8;
     constexpr int TH = 128, fm = 2, fn = 2;
 
@@ -257,7 +257,7 @@ __global__ __launch_bounds__(256) void wmma_bf16_swiz_pf64_kernel(
     const bf16_t* __restrict__ bias,
     void* __restrict__ c,
     int M, int N, int K) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int BM = 128, BN = 128, WM = 64, WN = 32, BK = 64, PAD = 8;
     constexpr int waves_n = BN / WN, TH = 256, fm = 4, fn = 2;
 
@@ -372,7 +372,7 @@ __global__ __launch_bounds__(128) void wmma_bf16_bk32_kernel(
     const bf16_t* __restrict__ bias,
     void* __restrict__ c,
     int M, int N, int K) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int BM = 64, BN = 64, WM = 32, WN = 32, BK = 32, PAD = 8;
     constexpr int TH = 128, fm = 2, fn = 2;
 
@@ -467,7 +467,7 @@ __global__ __launch_bounds__(WAVES * 32) void flash_attn_bf16_shd_wmma_kernel(
     const bf16_t* __restrict__ v_ptr,
     bf16_t* __restrict__ out_ptr,
     int H, int Q_len, int K_len) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int TILES = D / 16;
     constexpr int KEY_TILES = KC / 16;
     constexpr int TH = WAVES * 32;

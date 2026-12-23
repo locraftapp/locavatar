@@ -87,3 +87,10 @@ add_executable(nanovsr_upscale
 )
 set_target_properties(nanovsr_upscale PROPERTIES CXX_SCAN_FOR_MODULES OFF)
 target_link_libraries(nanovsr_upscale PRIVATE vidu_amd_models)
+
+add_executable(amd_gpu_probe
+    src/api/amd_gpu_probe.cpp
+)
+set_target_properties(amd_gpu_probe PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+target_compile_definitions(amd_gpu_probe PRIVATE __HIP_PLATFORM_AMD__)
+target_link_libraries(amd_gpu_probe PRIVATE hip::host)

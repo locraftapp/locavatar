@@ -155,7 +155,7 @@ __global__ __launch_bounds__((BM / WM) * (BN / WN) * 32) void wmma_i8_i32_kernel
     const I32x4* __restrict__ b_i8,
     int32_t* __restrict__ c_i32,
     int M, int N, int K) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int KW = 4; // 64 INT8 elements = 4 I32x4 words
     constexpr int waves_m = BM / WM;
     constexpr int waves_n = BN / WN;
@@ -303,7 +303,7 @@ __global__ __launch_bounds__(KWAVES * 32) void wmma_i8_i32_smallm_kpar_kernel(
     const I32x4* __restrict__ b_i8,
     int32_t* __restrict__ c_i32,
     int M, int N, int K) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int fm = BM / 16, fn = BN / 16;
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;

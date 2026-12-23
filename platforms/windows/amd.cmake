@@ -9,7 +9,7 @@ if(NOT DEFINED CMAKE_HIP_COMPILER OR CMAKE_HIP_COMPILER STREQUAL "")
 endif()
 
 set(HIP_PLATFORM "amd" CACHE STRING "HIP platform")
-set(CMAKE_HIP_ARCHITECTURES "gfx1151" CACHE STRING "AMD GPU offload architectures (e.g. gfx1151 for Radeon 8060S)")
+set(CMAKE_HIP_ARCHITECTURES "gfx1100;gfx1101;gfx1102;gfx1151" CACHE STRING "AMD GPU offload architectures (RDNA 3 / 3.5: RX 7600-7900 XTX & Radeon 8060S)")
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF CACHE BOOL "Disable C++20 module scanning for Clang/MSVC HIP builds")
 
 enable_language(HIP)

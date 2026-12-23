@@ -763,7 +763,37 @@ pub fn decode_audio_to_stereo_48k(bytes: &[u8]) -> Result<Vec<f32>, String> {
             .unwrap_or(0)
     ));
     std::fs::write(&tmp_path, bytes).map_err(|e| format!("Failed to write temp audio: {}", e))?;
-    let mut cmd = std::process::Command::new("ffmpeg");
+    let ffmpeg_bin = std::env::var_os("FFMPEG_PATH")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            std::env::current_exe().ok().and_then(|exe| {
+                let dir = exe.parent()?;
+                let exe_name = if cfg!(target_os = "windows") { "ffmpeg.exe" } else { "ffmpeg" };
+                for rel in [
+                    dir.join("resources").join("win-amd").join(exe_name),
+                    dir.join("resources").join("win-nvidia").join(exe_name),
+                    dir.join(exe_name),
+                ] {
+                    if rel.is_file() {
+                        return Some(rel);
+                    }
+                }
+                None
+            })
+        })
+        .or_else(|| {
+            #[cfg(target_os = "windows")]
+            {
+                let p = PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe");
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+            None
+        })
+        .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    let mut cmd = std::process::Command::new(ffmpeg_bin);
     cmd.args([
         "-hide_banner",
         "-loglevel",

@@ -90,7 +90,7 @@ __global__ __launch_bounds__(256) void wmma_16f_swiz_pf64_kernel(
     const float* __restrict__ bias,
     void* __restrict__ c,
     int M, int N, int K, float scale) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int BM = 128, BN = 128, WM = 64, WN = 32, BK = 64, PAD = 8;
     constexpr int waves_n = BN / WN, TH = 256, fm = 4, fn = 2;
 
@@ -219,7 +219,7 @@ __global__ __launch_bounds__((BM / WM) * (BN / WN) * 32) void wmma_16f_f32out_ke
     const float* __restrict__ bias,
     void* __restrict__ c,
     int M, int N, int K, float scale, bool rows_fastest) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int BK = 32, PAD = 8;
     constexpr int waves_m = BM / WM, waves_n = BN / WN;
     constexpr int TH = waves_m * waves_n * 32;

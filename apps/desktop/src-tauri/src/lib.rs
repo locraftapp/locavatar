@@ -1,5 +1,7 @@
 mod asr;
 mod desktop_paths;
+mod gpu_probe;
+mod h3_native;
 mod idle_pacing;
 mod llm;
 mod local_dialogue;
@@ -70,6 +72,14 @@ pub struct PlatformInfo {
     /// Free / total space on the volume that holds user data.
     pub disk_free_bytes: u64,
     pub disk_total_bytes: u64,
+    pub gpu_vendor: String,
+    pub gpu_arch: String,
+    pub vram_total_bytes: u64,
+    pub hip_runtime_ready: bool,
+    pub hardware_status: String,
+    pub hardware_warning_zh: Option<String>,
+    pub hardware_warning_en: Option<String>,
+    pub supported_arches: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -252,91 +262,31 @@ fn moss_weights_ready(moss_dir: &Path) -> bool {
         && codec_dir.join("moss_audio_tokenizer_decode_full.onnx").is_file()
 }
 
-fn probe_gpu_summary() -> (String, String) {
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(out) = Command::new("sysctl").args(["-n", "machdep.cpu.brand_string"]).output() {
-            let brand = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !brand.is_empty() {
-                return (brand, "Apple Silicon (Metal)".to_string());
-            }
-        }
-        return ("Apple Silicon".to_string(), "Metal".to_string());
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        let mut cmd = Command::new("nvidia-smi");
-        cmd.args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"]);
-        #[cfg(target_os = "windows")]
-        cmd.creation_flags(0x08000000);
-        if let Ok(out) = cmd.output() {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if let Some(first) = text.lines().next() {
-                    let parts: Vec<&str> = first.split(',').map(|s| s.trim()).collect();
-                    if parts.len() >= 2 {
-                        if let Ok(mib) = parts[1].parse::<f64>() {
-                            return (
-                                format!("{} · {:.0} GB", parts[0], mib / 1024.0),
-                                "NVIDIA CUDA".to_string(),
-                            );
-                        }
-                    }
-                    return (first.trim().to_string(), "NVIDIA CUDA".to_string());
-                }
-            }
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            let mut ps = Command::new("powershell");
-            ps.args([
-                "-NoProfile",
-                "-Command",
-                "(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -notmatch 'Virtual|Remote|Basic' } | Select-Object -First 1).Name",
-            ]);
-            ps.creation_flags(0x08000000);
-            if let Ok(out) = ps.output() {
-                if out.status.success() {
-                    let gpu = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    if !gpu.is_empty() {
-                        let backend = if gpu.to_ascii_lowercase().contains("amd")
-                            || gpu.to_ascii_lowercase().contains("radeon")
-                        {
-                            if Path::new(r"C:\Program Files\AMD\ROCm").is_dir()
-                                || find_project_root().join("build").join("windows-amd").join("bin").is_dir()
-                            {
-                                "AMD ROCm / HIP (gfx1151)"
-                            } else {
-                                "AMD ROCm / HIP"
-                            }
-                        } else if gpu.to_ascii_lowercase().contains("intel") {
-                            "Intel / DirectML / ONNX"
-                        } else {
-                            "Windows GPU / ONNX"
-                        };
-                        return (gpu, backend.to_string());
-                    }
-                }
-            }
-        }
-
-        ("CPU / Auto".to_string(), "Native".to_string())
-    }
-}
-
 #[tauri::command]
-fn get_platform_info() -> PlatformInfo {
-    let (gpu_summary, recommended_backend) = probe_gpu_summary();
+fn get_platform_info(app: tauri::AppHandle) -> PlatformInfo {
+    let resource_dir = app.path().resource_dir().ok();
+    let root = find_project_root();
+    let hw = gpu_probe::probe_hardware(
+        resource_dir.as_deref(),
+        &root,
+        is_nvidia_package(&app),
+    );
     let (disk_free_bytes, disk_total_bytes) = probe_disk();
     PlatformInfo {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
-        gpu_summary,
-        recommended_backend,
+        gpu_summary: hw.gpu_summary,
+        recommended_backend: hw.recommended_backend,
         disk_free_bytes,
         disk_total_bytes,
+        gpu_vendor: hw.gpu_vendor,
+        gpu_arch: hw.gpu_arch,
+        vram_total_bytes: hw.vram_total_bytes,
+        hip_runtime_ready: hw.hip_runtime_ready,
+        hardware_status: hw.hardware_status,
+        hardware_warning_zh: hw.hardware_warning_zh,
+        hardware_warning_en: hw.hardware_warning_en,
+        supported_arches: hw.supported_arches,
     }
 }
 
@@ -850,8 +800,7 @@ fn h3_models_status(
     }
     report.can_download = isolated_data_root().is_none();
     let project_root = find_project_root();
-    report.engine_available = h3_engine_binary_path(&app, &project_root).is_file()
-        && h3_worker_script_path(&app, &project_root).is_some();
+    report.engine_available = h3_engine_binary_path(&app, &project_root).is_file();
     Ok(report)
 }
 

@@ -65,7 +65,7 @@ __global__ __launch_bounds__(WAVES * 32) void flash_attn_bf16_wmma_kernel(
     const uint16_t* __restrict__ v_ptr,
     void* __restrict__ out_ptr,
     int H, int Q_len, int K_len) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int TILES = D / 16;
     constexpr int KEY_TILES = KC / 16;
     constexpr int TH = WAVES * 32;

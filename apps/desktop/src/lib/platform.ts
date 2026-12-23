@@ -2,6 +2,8 @@ import type { VoiceEntry } from "./api";
 
 export type HostOS = "linux" | "windows" | "macos" | "web";
 
+export type HardwareStatus = "supported" | "limited_vram" | "unsupported";
+
 export interface PlatformInfo {
   os: HostOS;
   arch: string;
@@ -9,6 +11,14 @@ export interface PlatformInfo {
   recommended_backend: string;
   disk_free_bytes: number;
   disk_total_bytes: number;
+  gpu_vendor?: string;
+  gpu_arch?: string;
+  vram_total_bytes?: number;
+  hip_runtime_ready?: boolean;
+  hardware_status?: HardwareStatus;
+  hardware_warning_zh?: string | null;
+  hardware_warning_en?: string | null;
+  supported_arches?: string[];
 }
 
 export interface DefaultPaths {
@@ -114,6 +124,9 @@ export async function getPlatformInfo(): Promise<PlatformInfo> {
     recommended_backend: "Local Server",
     disk_free_bytes: 0,
     disk_total_bytes: 0,
+    hardware_status: "supported",
+    hardware_warning_zh: null,
+    hardware_warning_en: null,
   };
 }
 

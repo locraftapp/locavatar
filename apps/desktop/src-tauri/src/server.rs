@@ -208,12 +208,7 @@ impl NativeEngineState {
             .paths
             .h3_engine_path
             .as_ref()
-            .is_some_and(|p| p.is_file())
-            && self
-                .paths
-                .h3_worker_script
-                .as_ref()
-                .is_some_and(|p| p.is_file());
+            .is_some_and(|p| p.is_file());
         let h3_available = h3_binary && h3_models;
         let h3_reason = if h3_available {
             None
@@ -283,7 +278,6 @@ impl NativeEngineState {
             "h3" => {
                 crate::models::h3_core_ready(&self.paths.h3_model_root)
                     && self.paths.h3_engine_path.as_ref().is_some_and(|p| p.is_file())
-                    && self.paths.h3_worker_script.as_ref().is_some_and(|p| p.is_file())
             }
             _ => self.paths.engine_path.is_file(),
         }
@@ -317,19 +311,10 @@ impl NativeEngineState {
                 .clone()
                 .filter(|p| p.is_file())
                 .ok_or_else(|| "h3_stream_daemon binary not found; configure its path in Settings → Engine.".to_string())?;
-            let worker_script = paths
-                .h3_worker_script
-                .clone()
-                .filter(|p| p.is_file())
-                .ok_or_else(|| "h3_live_worker.py not found in repository.".to_string())?;
-            let python_bin = self.resolve_python_bin();
             return tokio::task::spawn_blocking(move || {
-                NativeWorker::spawn_h3(
-                    &python_bin,
-                    &worker_script,
+                NativeWorker::spawn_h3_native(
                     &daemon_bin,
                     &paths.h3_model_root,
-                    &paths.model_root,
                     &image,
                     &paths.work_dir,
                     dims.0,
@@ -1050,6 +1035,27 @@ async fn handle_llm_test(Json(cfg): Json<DialogueConfig>) -> Response {
     }
 }
 
+fn resolve_ffmpeg_exe_for(st: &NativeEngineState) -> String {
+    let exe_name = if cfg!(target_os = "windows") { "ffmpeg.exe" } else { "ffmpeg" };
+    for bin in [
+        st.paths.wearact_engine_path.as_ref(),
+        st.paths.loxi_engine_path.as_ref(),
+        st.paths.h3_engine_path.as_ref(),
+        Some(&st.paths.engine_path),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(dir) = bin.parent() {
+            let bundled = dir.join(exe_name);
+            if bundled.is_file() {
+                return bundled.to_string_lossy().to_string();
+            }
+        }
+    }
+    resolve_ffmpeg_exe()
+}
+
 fn resolve_ffmpeg_exe() -> String {
     if let Some(env_ff) = std::env::var_os("FFMPEG_PATH").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(env_ff);
@@ -1132,7 +1138,7 @@ async fn apply_nanovsr_to_mp4(
     if !ckpt.is_file() {
         return Err("nanovsr_644k_x4.safetensors not found".into());
     }
-    let ffmpeg = resolve_ffmpeg_exe();
+    let ffmpeg = resolve_ffmpeg_exe_for(st);
     let in_rgb = job_dir.join("vsr_in.rgb");
     let out_rgb = job_dir.join("vsr_out.rgb");
     let sr_mp4 = job_dir.join("output_sr.mp4");
@@ -1175,6 +1181,19 @@ async fn apply_nanovsr_to_mp4(
         .arg(actual_frames.to_string())
         .arg(scale.to_string())
         .arg("12");
+    if let Some(engine_dir) = vsr_bin.parent() {
+        let mut paths = vec![engine_dir.to_path_buf()];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            vsr.env("PATH", joined);
+        }
+        let tensile_dir = engine_dir.join("rocblas").join("library");
+        if tensile_dir.is_dir() {
+            vsr.env("ROCBLAS_TENSILE_LIBPATH", tensile_dir);
+        }
+    }
     #[cfg(target_os = "windows")]
     vsr.creation_flags(0x08000000);
     let vsr_out = vsr.output().await.map_err(|e| format!("nanovsr_upscale failed: {e}"))?;
@@ -1570,6 +1589,15 @@ async fn handle_tryon_run(
     let cond_p = preset_cond_p.unwrap_or_else(|| root.join("default_cond.safetensors"));
 
     let mut cmd = tokio::process::Command::new(&wearact_bin);
+    if let Some(engine_dir) = wearact_bin.parent() {
+        let mut paths = vec![engine_dir.to_path_buf()];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("PATH", joined);
+        }
+    }
     cmd.arg("--dit")
         .arg(&dit_p)
         .arg("--vae-enc")
@@ -1591,6 +1619,7 @@ async fn handle_tryon_run(
     if cond_p.is_file() {
         cmd.arg("--cond").arg(&cond_p);
     }
+    cmd.env("FFMPEG_PATH", resolve_ffmpeg_exe_for(&st));
     #[cfg(target_os = "windows")]
     cmd.creation_flags(0x08000000);
 
@@ -1812,6 +1841,15 @@ async fn handle_swap_run(
     };
 
     let mut cmd = tokio::process::Command::new(&loxi_bin);
+    if let Some(engine_dir) = loxi_bin.parent() {
+        let mut paths = vec![engine_dir.to_path_buf()];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("PATH", joined);
+        }
+    }
     cmd.arg("--high")
         .arg(&high_p)
         .arg("--low")
@@ -1838,6 +1876,7 @@ async fn handle_swap_run(
         .arg(max_frames.to_string())
         .arg("--out-mp4")
         .arg(&out_mp4);
+    cmd.env("FFMPEG_PATH", resolve_ffmpeg_exe_for(&st));
     #[cfg(target_os = "windows")]
     cmd.creation_flags(0x08000000);
 

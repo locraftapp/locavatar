@@ -60,7 +60,7 @@ __global__ __launch_bounds__((BM / WM) * (BN / WN) * 32) void wmma_bf16_kernel(
     const uint16_t* __restrict__ a, const void* __restrict__ b, const void* __restrict__ b_sc,
     const uint16_t* __restrict__ bias, uint16_t* __restrict__ c,
     int M, int N, int K, int group_shift, bool rows_fastest) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int BK = 32, PAD = 8;
     constexpr int waves_m = BM / WM, waves_n = BN / WN;
     constexpr int TH = waves_m * waves_n * 32;
@@ -224,7 +224,7 @@ template <int BM, int BN, int WM, int WN>
 __global__ __launch_bounds__((BM / WM) * (BN / WN) * 32) void wmma_bf16_anyk_kernel(
     const uint16_t* __restrict__ a, const uint16_t* __restrict__ b, const uint16_t* __restrict__ bias,
     uint16_t* __restrict__ c, int M, int N, int K, bool rows_fastest) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int BK = 32, PAD = 8;
     constexpr int waves_m = BM / WM, waves_n = BN / WN;
     constexpr int TH = waves_m * waves_n * 32;
@@ -298,7 +298,7 @@ template <int BM, int BN, int WM, int WN, bool FastK32>
 __global__ __launch_bounds__((BM / WM) * (BN / WN) * 32) void wmma_fp16_kernel(
     const _Float16* __restrict__ a, const _Float16* __restrict__ b, const _Float16* __restrict__ bias,
     _Float16* __restrict__ c, int M, int N, int K, bool apply_lrelu, float slope, bool rows_fastest) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int BK = 32, PAD = 8;
     constexpr int waves_m = BM / WM, waves_n = BN / WN;
     constexpr int TH = waves_m * waves_n * 32;
@@ -440,7 +440,7 @@ __global__ __launch_bounds__(WAVES * 32) void flash_attn_bf16_h128_kernel(
     const uint16_t* __restrict__ q_ptr, const uint16_t* __restrict__ k_ptr,
     const uint16_t* __restrict__ v_ptr, uint16_t* __restrict__ out_ptr,
     int H, int Q_len, int K_len) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int D = 128, TILES = D / 16, KEY_TILES = KC / 16;
     constexpr int TH = WAVES * 32;
     __shared__ __align__(16) uint16_t sk[KC][D + 8];
@@ -613,7 +613,7 @@ __global__ __launch_bounds__(KWAVES * 32) void wmma_smallm_kpar_kernel(
     const uint16_t* __restrict__ a, const void* __restrict__ b, const void* __restrict__ b_sc,
     const uint16_t* __restrict__ bias, uint16_t* __restrict__ c,
     int M, int N, int K, int group_shift) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int fm = BM / 16, fn = BN / 16;
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, lane16 = lane & 15;
     const int row0 = blockIdx.y * BM;
@@ -714,7 +714,7 @@ __global__ __launch_bounds__(128) void direct_conv3x3_fp16_48to48_kernel(
     const _Float16* __restrict__ x, const _Float16* __restrict__ w,
     const _Float16* __restrict__ bias, _Float16* __restrict__ out,
     int B, int H, int W, bool apply_lrelu, float slope) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int CIN = 48, COUT = 48, TY = 8, TX = 16;
     constexpr int HY = TY + 2, HX = TX + 2, C_STRIDE = CIN + 8;
     constexpr int VEC_PER_PX = CIN / 8, TOTAL_VECS = HY * HX * VEC_PER_PX;
@@ -816,7 +816,7 @@ __global__ __launch_bounds__(256) void direct_conv3x3_fp16_gen_kernel(
     const _Float16* __restrict__ x, const _Float16* __restrict__ w,
     const _Float16* __restrict__ bias, _Float16* __restrict__ out,
     int B, int H, int W, int Cout, bool apply_lrelu, float slope) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int TY = 8, TX = 16;
     constexpr int HY = TY + 2, HX = TX + 2, C_STRIDE = CIN + 8;
     constexpr int VEC_PER_PX = CIN / 8, TOTAL_VECS = HY * HX * VEC_PER_PX;
@@ -1115,7 +1115,7 @@ __global__ __launch_bounds__(KWAVES * 32) void wmma_smallm_kpar_packed_kernel(
     const uint16_t* __restrict__ a, const void* __restrict__ b_packed, const void* __restrict__ b_sc_t,
     const uint16_t* __restrict__ bias, uint16_t* __restrict__ c,
     int M, int N, int K, int group_shift) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int fm = BM / 16, fn = BN / 16;
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, lane16 = lane & 15;
     const int row0 = blockIdx.y * BM;
@@ -1211,7 +1211,7 @@ __global__ __launch_bounds__(256) void wmma_i8_group_kernel(
     const void* __restrict__ b_packed, const void* __restrict__ b_sc_t,
     const uint16_t* __restrict__ bias, uint16_t* __restrict__ c_bf16,
     int M, int N, int K) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int BM = 64, BN = 128, WM = 32, WN = 32, KW = 4, TH = 256;
     constexpr int waves_n = BN / WN;
     constexpr int fm = WM / 16, fn = WN / 16;
@@ -1449,7 +1449,7 @@ __global__ __launch_bounds__(256) void wmma_i8_group_bm128_kernel(
     const I32x4* __restrict__ b_packed, const float* __restrict__ b_sc_t,
     const uint16_t* __restrict__ bias, uint16_t* __restrict__ c_bf16,
     int M, int N, int K) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int BM = 128, BN = 128, WM = 64, WN = 32, KW = 4, TH = 256;
     constexpr int waves_n = BN / WN, fm = WM / 16, fn = WN / 16;
 
@@ -1697,7 +1697,7 @@ __global__ __launch_bounds__(256) void wmma_i4_group_kernel(
     const uint4* __restrict__ b_u4_k128, const __half* __restrict__ b_sc_t,
     const uint16_t* __restrict__ bias, uint16_t* __restrict__ c_bf16,
     int M, int N, int K) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int BM = 64, BN = 128, WM = 32, WN = 32, TH = 256;
     constexpr int waves_n = BN / WN, fm = WM / 16, fn = WN / 16;
     constexpr int kSub = (GA == 64) ? 2 : 1;
@@ -1922,7 +1922,7 @@ __global__ __launch_bounds__(256) void wmma_i4_group_bm128_kernel(
     const uint4* __restrict__ b_u4_k128, const __half* __restrict__ b_sc_t,
     const uint16_t* __restrict__ bias, uint16_t* __restrict__ c_bf16,
     int M, int N, int K) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int BM = 128, BN = 128, WM = 64, WN = 32, TH = 256;
     constexpr int waves_n = BN / WN, fm = WM / 16, fn = WN / 16;
 
@@ -2550,7 +2550,7 @@ __global__ __launch_bounds__(256) void wmma_fp16_pair_kernel(
     const _Float16* __restrict__ b, const _Float16* __restrict__ w1,
     const _Float16* __restrict__ bias, _Float16* __restrict__ out,
     int M, int N, int K) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int BM = 128, BN = 64, BK = 32, WM = 32, WN = 32, PAD = 8, TH = 256;
     constexpr int fm = WM / 16, fn = WN / 16, waves_n = BN / WN;
     __shared__ __align__(16) _Float16 as[BM][BK + PAD];
@@ -2651,7 +2651,7 @@ __global__ __launch_bounds__(256) void direct_conv3d_chunk32_kernel(
     const void* __restrict__ bias_ptr, void* __restrict__ out_ptr,
     int N, int Tin, int H, int W, int Cin, int Cout,
     bool apply_lrelu, float slope) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     using Elem = std::conditional_t<IsFp16, _Float16, uint16_t>;
     using Vec16 = std::conditional_t<IsFp16, Half16, Bf16x16>;
     constexpr int TY = 8, TX = 16, HY = TY + 2, HX = TX + 2, CK = 32, STRIDE = CK + 8;
@@ -2813,7 +2813,7 @@ __global__ __launch_bounds__(128) void direct_conv3x3_fp16_3to48_kernel(
     const _Float16* __restrict__ x, const _Float16* __restrict__ w,
     const _Float16* __restrict__ bias, _Float16* __restrict__ out,
     int B, int H, int W, bool apply_lrelu, float slope) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int TY = 8, TX = 16, HY = 10, HX = 18;
     __shared__ __align__(16) _Float16 sx[HY][HX][4];
     __shared__ __align__(16) _Float16 sw[48][32];
@@ -2930,7 +2930,7 @@ __global__ __launch_bounds__(256) void direct_conv3x3_fp16_128to3_finalize_kerne
     const _Float16* __restrict__ x, const _Float16* __restrict__ w,
     const _Float16* __restrict__ bias, const _Float16* __restrict__ in_nchw,
     float* __restrict__ out_nchw, int in_h, int in_w) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int TY = 16, TX = 16, HY = 18, HX = 18, CIN = 128, CK = 32, STRIDE = CK + 8;
     __shared__ __align__(16) _Float16 sx[HY][HX][STRIDE];
     __shared__ __align__(16) _Float16 sw[2][16][STRIDE];
@@ -3033,7 +3033,7 @@ __global__ __launch_bounds__(256) void direct_conv3d_bf16_co16_kernel(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
     const uint16_t* __restrict__ bias, uint16_t* __restrict__ out,
     int N, int Tin, int H, int W, int Cin, int Cout) {
-#if defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int TY = 16, TX = 16, HY = 18, HX = 18, CK = 32, STRIDE = CK + 8;
     __shared__ __align__(16) uint16_t sx[HY][HX][STRIDE];
     __shared__ __align__(16) uint16_t sw[2][16][STRIDE];

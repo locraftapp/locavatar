@@ -1,3 +1,4 @@
+use crate::h3_native::NativeH3Session;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -36,11 +37,27 @@ struct RenderReq<'a> {
     audio: Option<&'a str>,
 }
 
-pub struct NativeWorker {
+struct ViduProcess {
     child: Child,
     stdin: Arc<Mutex<ChildStdin>>,
     stdout: BufReader<ChildStdout>,
     diagnostics: Arc<Mutex<VecDeque<u8>>>,
+}
+
+impl Drop for ViduProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+enum WorkerBackend {
+    Vidu(ViduProcess),
+    H3Native(NativeH3Session),
+}
+
+pub struct NativeWorker {
+    backend: WorkerBackend,
     pub fps: u32,
     pub width: u32,
     pub height: u32,
@@ -88,9 +105,50 @@ impl NativeWorker {
             .arg("Locked tripod portrait. Keep the face centered at a constant size and the background still. Relaxed posture, with very small head movements, natural blinks and subtle breathing.");
 
         cmd.env("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True");
+        if let Some(engine_dir) = engine_path.parent() {
+            let mut paths = vec![engine_dir.to_path_buf()];
+            if let Some(existing) = std::env::var_os("PATH") {
+                paths.extend(std::env::split_paths(&existing));
+            }
+            if let Ok(joined) = std::env::join_paths(paths) {
+                cmd.env("PATH", joined);
+            }
+            let tensile_dir = engine_dir.join("rocblas").join("library");
+            if tensile_dir.is_dir() {
+                cmd.env("ROCBLAS_TENSILE_LIBPATH", tensile_dir);
+            }
+        }
         Self::spawn_command(cmd, avatar_w * scale, avatar_h * scale, "vidu_generate")
     }
 
+    pub fn spawn_h3_native(
+        daemon_bin: &Path,
+        h3_model_root: &Path,
+        image_path: &Path,
+        work_dir: &Path,
+        avatar_w: u32,
+        avatar_h: u32,
+        scale: u32,
+    ) -> Result<Self, String> {
+        let session = NativeH3Session::spawn(
+            daemon_bin,
+            h3_model_root,
+            image_path,
+            work_dir,
+            avatar_w,
+            avatar_h,
+            scale,
+        )?;
+        let s = scale.max(1);
+        Ok(Self {
+            backend: WorkerBackend::H3Native(session),
+            fps: 24,
+            width: avatar_w * s,
+            height: avatar_h * s,
+        })
+    }
+
+    #[allow(dead_code)]
     pub fn spawn_h3(
         python_bin: &Path,
         worker_script: &Path,
@@ -234,10 +292,12 @@ impl NativeWorker {
             }
         };
         Ok(Self {
-            child,
-            stdin: Arc::new(Mutex::new(stdin)),
-            stdout: reader,
-            diagnostics,
+            backend: WorkerBackend::Vidu(ViduProcess {
+                child,
+                stdin: Arc::new(Mutex::new(stdin)),
+                stdout: reader,
+                diagnostics,
+            }),
             fps: 24,
             width: expected_w,
             height: expected_h,
@@ -252,11 +312,17 @@ impl NativeWorker {
     }
 
     pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        match &mut self.backend {
+            WorkerBackend::Vidu(p) => matches!(p.child.try_wait(), Ok(None)),
+            WorkerBackend::H3Native(h) => h.is_alive(),
+        }
     }
 
     pub fn cancel_handle(&self) -> Arc<Mutex<ChildStdin>> {
-        self.stdin.clone()
+        match &self.backend {
+            WorkerBackend::Vidu(p) => p.stdin.clone(),
+            WorkerBackend::H3Native(h) => h.cancel_handle(),
+        }
     }
 
     pub fn send_cancel(stdin: &Arc<Mutex<ChildStdin>>, id: u64) {
@@ -279,6 +345,12 @@ impl NativeWorker {
     where
         F: FnMut(VideoChunk) -> Result<(), String>,
     {
+        let proc = match &mut self.backend {
+            WorkerBackend::H3Native(h) => {
+                return h.render_stream(id, duration, quiet, seed, audio_path, on_chunk);
+            }
+            WorkerBackend::Vidu(p) => p,
+        };
         let req = RenderReq {
             id,
             duration,
@@ -290,7 +362,7 @@ impl NativeWorker {
         payload.push('\n');
 
         {
-            let mut guard = self.stdin.lock().map_err(|e| e.to_string())?;
+            let mut guard = proc.stdin.lock().map_err(|e| e.to_string())?;
             guard.write_all(payload.as_bytes()).map_err(|e| e.to_string())?;
             guard.flush().map_err(|e| e.to_string())?;
         }
@@ -298,9 +370,9 @@ impl NativeWorker {
         let mut line = String::new();
         loop {
             line.clear();
-            let n = self.stdout.read_line(&mut line).map_err(|e| e.to_string())?;
+            let n = proc.stdout.read_line(&mut line).map_err(|e| e.to_string())?;
             if n == 0 {
-                return Err(format!("vidu_generate worker closed stdout unexpectedly{}", Self::diagnostic_suffix(&self.diagnostics)));
+                return Err(format!("vidu_generate worker closed stdout unexpectedly{}", Self::diagnostic_suffix(&proc.diagnostics)));
             }
             let ev: WorkerEvent = match serde_json::from_str(line.trim()) {
                 Ok(v) => v,
@@ -315,10 +387,10 @@ impl NativeWorker {
                     let mut rgb = vec![0u8; rgb_bytes];
                     let mut pcm = vec![0u8; pcm_bytes];
                     if rgb_bytes > 0 {
-                        self.stdout.read_exact(&mut rgb).map_err(|e| e.to_string())?;
+                        proc.stdout.read_exact(&mut rgb).map_err(|e| e.to_string())?;
                     }
                     if pcm_bytes > 0 {
-                        self.stdout.read_exact(&mut pcm).map_err(|e| e.to_string())?;
+                        proc.stdout.read_exact(&mut pcm).map_err(|e| e.to_string())?;
                     }
                     on_chunk(VideoChunk { count, rgb, pcm })?;
                 }
@@ -330,12 +402,5 @@ impl NativeWorker {
                 _ => {}
             }
         }
-    }
-}
-
-impl Drop for NativeWorker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
