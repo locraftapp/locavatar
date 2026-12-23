@@ -165,10 +165,11 @@ def blend(outgoing, incoming, weight):
 def pingpong_loop(clip):
     """Turn a single quiet clip into a mathematically seamless forward+reverse idle loop.
 
-    For RefA2V engines (like SenseNova-Realita H3) where distinct random seeds can shift
-    head pose/framing/lighting slightly, stitching multiple seeds with a short crossfade
-    causes a visible ~3-5s repaint/flash. Playing one calm clip forward then backward
-    keeps every adjacent frame pair strictly 1 natural video frame apart (0 seam jump).
+    For both SenseNova-Realita H3 and Vidu S3, distinct random seeds can drift in head
+    pose, framing, or background (especially for Vidu S3 at low resolutions), so stitching
+    multiple seeds with a short crossfade causes a visible ~3s repaint/jump. Playing one
+    calm clip forward then backward keeps every adjacent frame pair strictly 1 natural
+    video frame apart (0 seam jump) and cuts startup warmup ~3x.
     """
     if len(clip) <= 2:
         return [(rgb, SILENT) for rgb, _ in clip]
@@ -1051,21 +1052,16 @@ class Service:
             await self.worker.start(self.portrait, *self.avatar_size, scale, engine_type=self.engine_type)
             self.vad = await asyncio.to_thread(self.load_vad)
             self.phase = "generating_idle"
-            if self.engine_type == "h3":
-                # Single calm 5s silent clip wrapped via seamless ping-pong (~10s cycle):
-                # eliminates the ~3-5s multi-seed RefA2V repaint/flash AND speeds up startup ~2x.
-                idle_clip = []
-                measured = await self.worker.generate(duration=5, seed=IDLE_SEEDS[0], receive=idle_clip.extend)
-                LOG.info("Generated H3 seamless ping-pong idle (%d frames -> %d loop) in %.3fs",
-                         len(idle_clip), max(len(idle_clip), 2 * len(idle_clip) - 2), measured["seconds"])
-                self.idle = pingpong_loop(idle_clip)
-            else:
-                clips = []
-                for seed in IDLE_SEEDS:
-                    clips.append([])
-                    measured = await self.worker.generate(duration=IDLE_SECONDS, seed=seed, receive=clips[-1].extend)
-                    LOG.info("Generated silent motion %s in %.3fs", seed, measured["seconds"])
-                self.idle = crossfade_loop(clips)
+            # Single calm silent clip wrapped via seamless forward+reverse ping-pong:
+            # eliminates cross-seed ~3s repaint/jumps (especially Vidu S3 at low resolutions)
+            # and speeds up startup ~3x. Vidu S3 stays at 3s (72f) to remain strictly inside
+            # its 7-chunk KV-cache window before Chunk-7 eviction at f=73.
+            idle_seconds = 5 if self.engine_type == "h3" else IDLE_SECONDS
+            idle_clip = []
+            measured = await self.worker.generate(duration=idle_seconds, seed=IDLE_SEEDS[0], receive=idle_clip.extend)
+            LOG.info("Generated %s seamless ping-pong idle (%d frames -> %d loop) in %.3fs",
+                     self.engine_type, len(idle_clip), max(len(idle_clip), 2 * len(idle_clip) - 2), measured["seconds"])
+            self.idle = pingpong_loop(idle_clip)
             if self.tts is None:
                 self.tts = await asyncio.to_thread(tts.MossTts, self.config.moss)
                 await asyncio.to_thread(self.load_custom_voices)

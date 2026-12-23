@@ -24,6 +24,7 @@ use tower_http::cors::CorsLayer;
 
 const FPS: u64 = 24;
 const IDLE_SEEDS: [i64; 3] = [43, 44, 45];
+#[cfg(test)]
 const CROSSFADE_FRAMES: usize = 5;
 
 #[derive(Clone)]
@@ -460,78 +461,37 @@ impl NativeEngineState {
     }
 
     async fn generate_idle_loop(&self, width: u32, height: u32) -> Result<RenderedClip, String> {
-        let mut clips: Vec<(Vec<Vec<u8>>, Vec<Vec<u8>>)> = Vec::new();
         let frame_rgb_bytes = (width * height * 3) as usize;
         let frame_pcm_bytes = 8000usize;
 
-        let active_engine = self.video_engine.read().await.clone();
         let mut worker_guard = self.worker.lock().await;
         let worker = worker_guard.as_mut().ok_or("Worker not running")?;
 
-        if active_engine == "h3" {
-            // Single seamless ping-pong clip for Realita H3 (matching vidu_live.py).
-            let id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
-            let mut rgbs = Vec::new();
-            let mut pcms = Vec::new();
-            worker.render_stream(id, 3.0, true, IDLE_SEEDS[0], None, |chunk| {
-                for f in 0..chunk.count {
-                    let r0 = f * frame_rgb_bytes;
-                    let r1 = r0 + frame_rgb_bytes;
-                    if r1 <= chunk.rgb.len() {
-                        rgbs.push(chunk.rgb[r0..r1].to_vec());
-                    }
-                    let p0 = f * frame_pcm_bytes;
-                    let p1 = p0 + frame_pcm_bytes;
-                    if p1 <= chunk.pcm.len() {
-                        pcms.push(chunk.pcm[p0..p1].to_vec());
-                    } else {
-                        pcms.push(vec![0u8; frame_pcm_bytes]);
-                    }
+        // Single calm 3.0s clip wrapped via seamless forward+reverse ping-pong (~6s cycle):
+        // eliminates cross-seed ~3s repaint/jumps (especially Vidu S3 at low resolutions),
+        // stays strictly within Vidu S3's 7-chunk (3.0s) KV-cache horizon before eviction,
+        // and speeds up startup warmup ~3x (matching apps/web/server/vidu_live.py).
+        let id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let mut rgbs = Vec::new();
+        let mut pcms = Vec::new();
+        worker.render_stream(id, 3.0, true, IDLE_SEEDS[0], None, |chunk| {
+            for f in 0..chunk.count {
+                let r0 = f * frame_rgb_bytes;
+                let r1 = r0 + frame_rgb_bytes;
+                if r1 <= chunk.rgb.len() {
+                    rgbs.push(chunk.rgb[r0..r1].to_vec());
                 }
-                Ok(())
-            })?;
-            let n = rgbs.len();
-            if n > 2 {
-                let mut rev_rgb: Vec<Vec<u8>> = rgbs[1..n - 1].iter().rev().cloned().collect();
-                let rev_pcm = vec![vec![0u8; frame_pcm_bytes]; rev_rgb.len()];
-                rgbs.append(&mut rev_rgb);
-                pcms.extend(rev_pcm);
-            }
-            return Ok(RenderedClip {
-                width,
-                height,
-                frames_rgb: rgbs,
-                frames_pcm: pcms,
-            });
-        }
-
-        for seed in IDLE_SEEDS {
-            let id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
-            let mut rgbs = Vec::new();
-            let mut pcms = Vec::new();
-            worker.render_stream(id, 3.0, true, seed, None, |chunk| {
-                for f in 0..chunk.count {
-                    let r0 = f * frame_rgb_bytes;
-                    let r1 = r0 + frame_rgb_bytes;
-                    if r1 <= chunk.rgb.len() {
-                        rgbs.push(chunk.rgb[r0..r1].to_vec());
-                    }
-                    let p0 = f * frame_pcm_bytes;
-                    let p1 = p0 + frame_pcm_bytes;
-                    if p1 <= chunk.pcm.len() {
-                        pcms.push(chunk.pcm[p0..p1].to_vec());
-                    } else {
-                        pcms.push(vec![0u8; frame_pcm_bytes]);
-                    }
+                let p0 = f * frame_pcm_bytes;
+                let p1 = p0 + frame_pcm_bytes;
+                if p1 <= chunk.pcm.len() {
+                    pcms.push(chunk.pcm[p0..p1].to_vec());
+                } else {
+                    pcms.push(vec![0u8; frame_pcm_bytes]);
                 }
-                Ok(())
-            })?;
-            if rgbs.len() > CROSSFADE_FRAMES * 2 {
-                clips.push((rgbs, pcms));
             }
-        }
-
-        Ok(merge_idle_clips(clips, width, height))
+            Ok(())
+        })?;
+        Ok(pingpong_idle_clip(rgbs, pcms, width, height))
     }
 
     pub async fn status_snapshot(&self) -> StatusSnapshot {
@@ -574,6 +534,29 @@ impl NativeEngineState {
     }
 }
 
+fn pingpong_idle_clip(
+    mut rgbs: Vec<Vec<u8>>,
+    mut pcms: Vec<Vec<u8>>,
+    width: u32,
+    height: u32,
+) -> RenderedClip {
+    let frame_pcm_bytes = 8000usize;
+    let n = rgbs.len();
+    if n > 2 {
+        let mut rev_rgb: Vec<Vec<u8>> = rgbs[1..n - 1].iter().rev().cloned().collect();
+        let rev_pcm = vec![vec![0u8; frame_pcm_bytes]; rev_rgb.len()];
+        rgbs.append(&mut rev_rgb);
+        pcms.extend(rev_pcm);
+    }
+    RenderedClip {
+        width,
+        height,
+        frames_rgb: rgbs,
+        frames_pcm: pcms,
+    }
+}
+
+#[cfg(test)]
 fn merge_idle_clips(
     mut clips: Vec<(Vec<Vec<u8>>, Vec<Vec<u8>>)>,
     width: u32,
@@ -3351,5 +3334,15 @@ mod portrait_regressions {
 
         task.abort();
         let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn pingpong_idle_clip_is_seamless() {
+        let rgbs: Vec<Vec<u8>> = (0u8..5).map(|i| vec![i; 12]).collect();
+        let pcms: Vec<Vec<u8>> = (0..5).map(|_| vec![0u8; 8000]).collect();
+        let loop_clip = pingpong_idle_clip(rgbs, pcms, 2, 2);
+        let tags: Vec<u8> = loop_clip.frames_rgb.iter().map(|f| f[0]).collect();
+        assert_eq!(tags, vec![0, 1, 2, 3, 4, 3, 2, 1]);
+        assert_eq!(loop_clip.frames_pcm.len(), 8);
     }
 }

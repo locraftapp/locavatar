@@ -68,6 +68,7 @@ const copy = {
     fitPad: '镜像模糊',
     fitCrop: '居中裁剪',
     fitHint: (output: string) => `等比缩放并 32 对齐，输出 ${output}。`,
+    s3LowResHint: '提示：Vidu S3 的 Backbone 在 1/2 尺寸运行，短边 ≤ 480（尤其 288 / 384）时背景可能出现抖动或漂移；低尺寸实时推荐使用 Realita H3，Vidu S3 推荐短边 ≥ 640。',
     applying: '正在应用',
     apply: '应用并重新生成',
     cancel: '取消',
@@ -184,6 +185,7 @@ const copy = {
     fitPad: 'Mirror blur',
     fitCrop: 'Center crop',
     fitHint: (output: string) => `Scaled & 32-aligned, output ${output}.`,
+    s3LowResHint: 'Note: Vidu S3 runs its Backbone at half size, so short side ≤ 480 (especially 288 / 384) may show background wobble/drift. For low-res real-time use Realita H3; Vidu S3 is most stable at ≥ 640.',
     applying: 'Applying',
     apply: 'Apply & Regenerate',
     cancel: 'Cancel',
@@ -1025,6 +1027,10 @@ function AvatarLive() {
             </div>
           </div>
           <p className="portrait-note" style={{ marginTop: 6 }}>{t.fitHint(output)}</p>
+          {activeVideoEngine === 'vidu-s3' && (sizes.find(option => option.key === size)?.short ?? 0) > 0 &&
+            (sizes.find(option => option.key === size)?.short ?? 0) <= 480 && (
+              <p className="portrait-note" style={{ marginTop: 4 }}>{t.s3LowResHint}</p>
+            )}
           {portraitNote && <p className={portraitNote.failed ? 'live-note error' : 'live-note ok'} role="status">{portraitNote.text}</p>}
         </section>
 

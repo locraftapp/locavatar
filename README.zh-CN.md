@@ -266,6 +266,7 @@ npm run tauri dev
   - `384×2`（`768×1024`）：Vidu S3 纯流式 **15.63 fps**（含落盘 `12.37 fps`，TTFF `4.2–6.5s`，`22.5 GiB`）；Realita H3（Sol-24L）1× 稳态 **16.8 fps** / 2× **8.86 fps**（TTFF **2.34s**，`21.9 GiB`）。
 - **RTX 4090 Sol-H3（24L）vs Full 36L VAE**（6 组官方用例均值）：Sol-24L 解码提速 **2.03×–2.50×**（`384`: `2.78s` vs `5.64s`、`480`: `4.35s` vs `9.06s`、`512`: `4.65s` vs `11.63s`），且 Tenengrad 清晰度更高（`638/606/599` vs `580/571/563`）。
 - **24 GB 显存 `--cache-backbone-bf16` 重要提示**：在 RTX 4090（22–24 GB）上，**实时 `--live-worker` 切勿传 `--cache-backbone-bf16`**（14 GiB BF16 Backbone + 9.5 GiB INT8 Refiner > 23.5 GiB 会触发 Unified Memory 频繁换页，导致帧率腰斩：`288×2` `24.57 → 13.61 fps`、`384×2` `15.63 → 8.88 fps`），离线批处理 `>=480` 也会 OOM；改用紧凑的 `--sage-attention all`（~15 GiB）即可提速近 2 倍且零 OOM。同时 24 GB 卡**禁止传 `--cache-refiner-bf16`**（~19 GiB）。详见 [docs/RTX4090_SYNC_AND_BENCHMARK.md](docs/RTX4090_SYNC_AND_BENCHMARK.md) 与 [docs/VIDU_S3.md](docs/VIDU_S3.md)。
+- **Vidu S3 低尺寸稳定性说明（`<= 480`）**：Vidu S3 的 Backbone 在 `--avatar-size` 的 **1/2 尺寸**运行（`288`/`384`/`480` 对应 Backbone `144`/`192`/`240`，远低于官方 `384`/`512` Backbone 训练面积），在低尺寸下可能出现背景轻微晃动或第 7 个 chunk（`f=73`）KV 滑窗边界背景漂移（与官方 PyTorch Vidu-S3 行为完全一致）。实时待机已统一改为单 seed 3.0s 往返无缝循环（`pingpong`）消除跨 seed 跳变；`<= 480` 低尺寸实时更推荐使用 **SenseNova-Realita H3**，**Vidu S3** 推荐在 `>= 640 / 768` 档位使用以获得最稳背景。
 
 ### 4. Vidu S3 分辨率扩展与多卡性能摘要
 

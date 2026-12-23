@@ -1071,6 +1071,13 @@ export function LiveWorkspace({
                         : (zh ? "NanoVSR 未安装 · 使用原生输出" : "NanoVSR not installed · native output")}
                   </p>
                 )}
+                {online && status && activeVideoEngine === "vidu-s3" && Number(nativeSize) > 0 && Number(nativeSize) <= 480 && (
+                  <p className="demo-note">
+                    {zh
+                      ? "提示：Vidu S3 的 Backbone 在 1/2 尺寸运行，短边 ≤ 480（尤其 288 / 384）时背景可能出现抖动或漂移；低尺寸实时推荐使用 Realita H3，Vidu S3 推荐短边 ≥ 640。"
+                      : "Note: Vidu S3 runs its Backbone at half size, so short side ≤ 480 (especially 288 / 384) may show background wobble/drift. For low-res real-time use Realita H3; Vidu S3 is most stable at ≥ 640."}
+                  </p>
+                )}
                 {hasPendingPortrait && !applyingPortrait && (
                   <div className="portrait-pending">
                     <button type="button" data-reset-portrait className="demo-btn demo-btn-quiet"
