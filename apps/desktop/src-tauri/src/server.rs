@@ -1183,6 +1183,9 @@ async fn apply_nanovsr_to_mp4(
         .max(1);
 
     let mut vsr = tokio::process::Command::new(vsr_bin);
+    if vsr_bin.file_name().and_then(|s| s.to_str()).is_some_and(|n| n == "locavatar-mlx") {
+        vsr.arg("nanovsr_upscale");
+    }
     vsr.arg(&ckpt)
         .arg(&in_rgb)
         .arg(&out_rgb)
@@ -1450,7 +1453,7 @@ async fn handle_tryon_status(State(st): State<Arc<NativeEngineState>>) -> Respon
         "available": available,
         "busy": st.tryon_busy.load(Ordering::Relaxed),
         "engine_name": if cfg!(target_os = "macos") {
-            "WearAct-480p (MLX Q4/Q8 + LightVAE)"
+            "WearAct-480p (Swift MLX Q4 + LightVAE)"
         } else {
             "WearAct-480p (FP8 + LightVAE)"
         },
@@ -1458,7 +1461,7 @@ async fn handle_tryon_status(State(st): State<Arc<NativeEngineState>>) -> Respon
             {
                 "id": "wearact-480p",
                 "name": if cfg!(target_os = "macos") {
-                    "WearAct-480p (MLX Q4/Q8 + LightVAE)"
+                    "WearAct-480p (Swift MLX Q4 + LightVAE)"
                 } else {
                     "WearAct-480p (FP8 + LightVAE)"
                 },
@@ -1620,6 +1623,9 @@ async fn handle_tryon_run(
     let cond_p = preset_cond_p.unwrap_or_else(|| root.join("default_cond.safetensors"));
 
     let mut cmd = tokio::process::Command::new(&wearact_bin);
+    if wearact_bin.file_name().and_then(|s| s.to_str()).is_some_and(|n| n == "locavatar-mlx") {
+        cmd.arg("wearact_native");
+    }
     if let Some(engine_dir) = wearact_bin.parent() {
         let mut paths = vec![engine_dir.to_path_buf()];
         #[cfg(target_os = "macos")]
@@ -1726,7 +1732,7 @@ async fn handle_swap_status(State(st): State<Arc<NativeEngineState>>) -> Respons
         "available": available,
         "busy": st.swap_busy.load(Ordering::Relaxed),
         "engine_name": if cfg!(target_os = "macos") {
-            "Loxi-Edit (MLX Q8/Q4 + Wan2.1 LightVAE)"
+            "Loxi-Edit (Swift MLX Q8 + Wan2.1 LightVAE)"
         } else {
             "Loxi-Edit (FP8 + AMD HIP WMMA)"
         },
@@ -1734,7 +1740,7 @@ async fn handle_swap_status(State(st): State<Arc<NativeEngineState>>) -> Respons
             {
                 "id": "loxi-edit-fp8",
                 "name": if cfg!(target_os = "macos") {
-                    "Loxi-Edit (MLX Q8/Q4 + Wan2.1 LightVAE)"
+                    "Loxi-Edit (Swift MLX Q8 + Wan2.1 LightVAE)"
                 } else {
                     "Loxi-Edit (FP8 + Wan2.1 LightVAE)"
                 },
@@ -1901,6 +1907,9 @@ async fn handle_swap_run(
     };
 
     let mut cmd = tokio::process::Command::new(&loxi_bin);
+    if loxi_bin.file_name().and_then(|s| s.to_str()).is_some_and(|n| n == "locavatar-mlx") {
+        cmd.arg("loxi_native");
+    }
     if let Some(engine_dir) = loxi_bin.parent() {
         let mut paths = vec![engine_dir.to_path_buf()];
         #[cfg(target_os = "macos")]

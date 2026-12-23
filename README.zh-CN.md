@@ -7,7 +7,7 @@
 [![Product](https://img.shields.io/badge/官网-locraft.app%2Fzh--cn%2Flocavatar-087db7.svg)](https://locraft.app/zh-cn/locavatar/)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%26%20Windows%20(CUDA)%20%26%20macOS%20(MLX)-blue.svg)](#windows-桌面应用)
 [![Windows](https://img.shields.io/badge/Windows-Supported-0078d4.svg)](#windows-桌面应用)
-[![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20(MLX)-blue.svg)](docs/MACOS_MLX.md)
+[![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20(Swift%20MLX)-blue.svg)](#macos-apple-silicon-桌面应用纯原生-swift-mlx--零-python)
 [![Vidu S3](https://img.shields.io/badge/HF-vidu--s3--avatar--mini--int4-yellow.svg)](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)
 [![H3 Realtime](https://img.shields.io/badge/HF-h3--realtime-purple.svg)](https://huggingface.co/locraftapp/h3-realtime)
 [![WearAct-480p](https://img.shields.io/badge/HF-wearact--480p--fp8-10b981.svg)](https://huggingface.co/locraftapp/wearact-480p-fp8)
@@ -217,6 +217,57 @@ npm run tauri dev
 ```
 
 如需构建可分发的 Windows NSIS 安装包，请参阅 [docs/windows-nvidia-installer.md](docs/windows-nvidia-installer.md) 与 [apps/desktop/README.md](apps/desktop/README.md)。
+
+</details>
+
+### macOS Apple Silicon 桌面应用（纯原生 Swift MLX · 零 Python）
+
+在 **macOS 14+（Apple Silicon M 系列芯片）** 上，**LocAvatar（`LocAvatar.app`，约 93 MiB）** 通过**纯原生 Swift + `mlx-swift` Metal** 跑通全部 4 个核心视频模型，应用包内**零 Python 运行时、零 PyTorch、零 CUDA 依赖**：
+
+- **单原生 arm64 引擎（`locavatar-mlx` + `mlx.metallib`）**：应用内仅打包一个 35 MB 原生 Swift MLX 二进制与 2.8 MB Metal Shader 库，统一承载 **Vidu S3 Avatar Mini**（`vidu_generate`）、**SenseNova-Realita V1.0 H3**（`h3_generate` / `h3_live_worker`）、**WearAct-480p**（`wearact_native`）、**Loxi-Edit**（`loxi_native`）与 **NanoVSR 2×/4×**（`nanovsr_upscale`）；语音链路则由 Rust 原生 ONNX 内置运行 **MOSS-TTS Nano 100M**、**SenseVoice-Small INT8 ASR** 与 **Silero VAD**。
+- **开箱内置全部默认示例**：自带默认数字人肖像（支持 **Vidu S3** / **Realita H3** 实时切换）、**WearAct-480p（`dance_01` · 舞蹈室上装换衣）** 与 **Loxi-Edit（Higgsfield `05_fashion_walk` · 都市时尚走秀）** 预设案例，下载模型后即可一键实测所有界面功能。
+- **24 GB 统一内存友好**：采用 MLX 仿射 INT4/INT8（`g64`）量化、AdaLN 权重折叠（Vidu-S3）、按需释放 `token_refiner` + INT8/INT4 GPU KV Cache（Realita H3），并在数字人、换衣、换人模式间自动接力释放显存。
+
+#### macOS Apple Silicon 桌面应用实测截图（中文界面）
+
+| 实时数字人（`Vidu S3 / Realita H3` · Swift MLX） | 实时换衣（`WearAct-480p` · Apple M5 Pro 实测生成） |
+| :---: | :---: |
+| <img src="docs/images/desktop-macos-avatar-zh.png" alt="LocAvatar macOS 桌面应用 - 实时数字人（中文）" width="440" /> | <img src="docs/images/desktop-macos-tryon-zh.png" alt="LocAvatar macOS 桌面应用 - 实时换衣（中文）" width="440" /> |
+| **实时换人（`Loxi-Edit` · Apple M5 Pro 实测生成）** | **模型管理（`设置 → 模型管理` · 18/18 已就绪）** |
+| <img src="docs/images/desktop-macos-swap-zh.png" alt="LocAvatar macOS 桌面应用 - 实时换人（中文）" width="440" /> | <img src="docs/images/desktop-macos-models-zh.png" alt="LocAvatar macOS 桌面应用 - 模型管理（中文）" width="440" /> |
+
+<details>
+<summary><strong>查看英文界面实测截图（macOS Apple Silicon App English UI）</strong></summary>
+
+| Live Avatar (`Vidu S3 / Realita H3` · Swift MLX) | Live Try-On (`WearAct-480p` · Real M5 Pro Output) |
+| :---: | :---: |
+| <img src="docs/images/desktop-macos-avatar-en.png" alt="LocAvatar macOS App - Live Avatar (EN)" width="440" /> | <img src="docs/images/desktop-macos-tryon-en.png" alt="LocAvatar macOS App - Live Try-On WearAct (EN)" width="440" /> |
+| **Live Swap (`Loxi-Edit` · Real M5 Pro Output)** | **Model Management (`Settings → Models` · 18/18 Ready)** |
+| <img src="docs/images/desktop-macos-swap-en.png" alt="LocAvatar macOS App - Live Swap Loxi-Edit (EN)" width="440" /> | <img src="docs/images/desktop-macos-models-en.png" alt="LocAvatar macOS App - Model Management (EN)" width="440" /> |
+
+</details>
+
+#### Apple M5 Pro（24 GB 统一内存）纯原生 Swift MLX 应用内实测汇总
+
+全部 4 个核心模型已在 `LocAvatar.app` 内完成端到端真机验证（零 Python，`otool -L locavatar-mlx` 仅链接 macOS 系统框架）：
+
+| 功能 / 模型 | 量化与推理栈 | 输出分辨率 | 实测速度 | 峰值统一内存 |
+| --- | --- | --- | ---: | ---: |
+| **实时数字人 · Vidu S3** | Swift MLX Q4 折叠 + LightVAE + 2× NanoVSR | `288×512` 实时 / `576×960`（`2×`） | **2.63 fps** 实时（`2.39 fps` `2×`） | **11.38 GiB** |
+| **实时数字人 · Realita H3** | Swift MLX Q4 DiT + Qwen3-VL 32B Q4 + FAST8 + INT8 KV | `288×512` 实时 / `576×960`（`2×`） | **1.43 fps** 实时（`0.81 fps` `2×`） | **19.52 GiB** |
+| **实时换衣 · WearAct-480p** | Swift MLX INT4（`g64`，`3.50 GiB`）+ LightVAE 64-ch | `480×832`（`dance_01`） | **1.43 fps** 稳态（`1.13 fps` 端到端） | **8.67 GiB** |
+| **实时换人 · Loxi-Edit** | Swift MLX INT8（`g64`）+ LightVAE 24-ch + CAS `0.38` | `384×672 → 480×832`（`05_fashion_walk`） | **1.33 fps** 稳态（`0.97 fps` 端到端） | **14.15 GiB** |
+
+<details>
+<summary><strong>快速上手 — 构建并启动 macOS 桌面应用（纯 Swift MLX）</strong></summary>
+
+```bash
+# 环境要求：Apple Silicon Mac（macOS 14+，建议 24 GB+ 统一内存）、Swift 6+、Rust、Node.js 20+、ffmpeg
+./scripts/build-macos-mlx-desktop.sh
+open apps/desktop/src-tauri/target/release/bundle/macos/LocAvatar.app
+```
+
+完整的 Swift MLX 命令行用法、模型离线量化与详细性能测试数据请参阅 [docs/MACOS_MLX.md](docs/MACOS_MLX.md)。
 
 </details>
 
@@ -440,7 +491,7 @@ PORT=8894 apps/web/run-wearact-demo.sh
 | --- | --- | --- |
 | **Linux** | NVIDIA CUDA（`sm_75` / `sm_89` / `sm_120`） | **已支持**（Vidu S3 + SenseNova-Realita H3 + WearAct-480p + Loxi-Edit，CLI、Web Demo 与多卡） |
 | **Windows** | NVIDIA CUDA（`sm_89`）/ 远端 GPU 桥接 | **已支持**（Windows x64 Tauri 2 桌面应用：原生 CUDA Vidu S3 实时推理、零 Python 语音链路、Realita H3 模型管理与切换、实时换衣 / 实时换人工作区与摄像头预览；详见 [docs/windows-nvidia-engine.md](docs/windows-nvidia-engine.md) 与 [docs/windows-nvidia-installer.md](docs/windows-nvidia-installer.md)） |
-| **macOS** | Apple Silicon（MLX） | **已支持**（macOS Apple Silicon Tauri 2 桌面应用 + MLX 引擎，完整支持 Vidu S3、SenseNova-Realita H3、WearAct-480p 与 Loxi-Edit；详见 [docs/MACOS_MLX.md](docs/MACOS_MLX.md)） |
+| **macOS** | Apple Silicon（纯原生 Swift MLX · 零 Python） | **已支持**（macOS Apple Silicon Tauri 2 桌面应用 + 纯原生 Swift MLX 引擎 `locavatar-mlx`，完整支持 Vidu S3、SenseNova-Realita H3、WearAct-480p、Loxi-Edit 与 NanoVSR；详见 [docs/MACOS_MLX.md](docs/MACOS_MLX.md)） |
 
 ---
 

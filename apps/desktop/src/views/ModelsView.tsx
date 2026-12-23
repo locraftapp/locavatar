@@ -828,8 +828,8 @@ export function ModelsView({
                           <div className="h3-family-info-bar">
                             <span className="page-subtitle" style={{ margin: 0 }}>
                               {zh
-                                ? `推荐 DiT：${isMacApple ? "MLX Q4/Q8 (Apple Silicon)" : isBlackwell5090 ? "SVDQuant NVFP4 (RTX 5090)" : isAmdGpu ? "NVFP4 ConvRot (AMD ROCm / HIP)" : "NVFP4 ConvRot (RTX 4090 / SM89)"} · 共享 MOSS TTS / SenseVoice / Silero VAD`
-                                : `Recommended DiT: ${isMacApple ? "MLX Q4/Q8 (Apple Silicon)" : isBlackwell5090 ? "SVDQuant NVFP4 (RTX 5090)" : isAmdGpu ? "NVFP4 ConvRot (AMD ROCm / HIP)" : "NVFP4 ConvRot (RTX 4090 / SM89)"} · Shares MOSS TTS / SenseVoice / Silero VAD`}
+                                ? `推荐 DiT：${isMacApple ? "Swift MLX Q4/Q8 (Apple Silicon)" : isBlackwell5090 ? "SVDQuant NVFP4 (RTX 5090)" : isAmdGpu ? "NVFP4 ConvRot (AMD ROCm / HIP)" : "NVFP4 ConvRot (RTX 4090 / SM89)"} · 共享 MOSS TTS / SenseVoice / Silero VAD`
+                                : `Recommended DiT: ${isMacApple ? "Swift MLX Q4/Q8 (Apple Silicon)" : isBlackwell5090 ? "SVDQuant NVFP4 (RTX 5090)" : isAmdGpu ? "NVFP4 ConvRot (AMD ROCm / HIP)" : "NVFP4 ConvRot (RTX 4090 / SM89)"} · Shares MOSS TTS / SenseVoice / Silero VAD`}
                             </span>
                             {h3Report && !h3Report.engine_available && onOpenEngineSettings && (
                               <button

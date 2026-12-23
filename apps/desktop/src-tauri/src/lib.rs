@@ -447,25 +447,42 @@ fn h3_models_manifest(app: tauri::AppHandle) -> Result<models::Manifest, String>
     load_h3_manifest(&app)
 }
 
+#[cfg(target_os = "macos")]
+fn macos_swift_mlx_binary(app: &tauri::AppHandle, root: &Path) -> Option<PathBuf> {
+    if let Ok(resources) = app.path().resource_dir() {
+        for candidate in [
+            resources.join("resources").join("macos-mlx").join("locavatar-mlx"),
+            resources.join("macos-mlx").join("locavatar-mlx"),
+            resources.join("engine").join("locavatar-mlx"),
+        ] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    for candidate in [
+        root.join("build-swift-mlx").join("bin").join("locavatar-mlx"),
+        root.join("engines")
+            .join("swift-mlx")
+            .join(".build")
+            .join("arm64-apple-macosx")
+            .join("release")
+            .join("locavatar-mlx"),
+    ] {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn h3_engine_binary_path(app: &tauri::AppHandle, root: &Path) -> PathBuf {
     #[cfg(target_os = "macos")]
     {
-        if let Ok(resources) = app.path().resource_dir() {
-            for candidate in [
-                resources.join("resources").join("macos-mlx").join("h3_live_worker"),
-                resources.join("macos-mlx").join("h3_live_worker"),
-                resources.join("engine").join("h3_live_worker"),
-            ] {
-                if candidate.is_file() {
-                    return candidate;
-                }
-            }
+        if let Some(swift_bin) = macos_swift_mlx_binary(app, root) {
+            return swift_bin;
         }
-        let mlx_bin = root.join("build-mlx").join("bin").join("h3_live_worker");
-        if mlx_bin.is_file() {
-            return mlx_bin;
-        }
-        return mlx_bin;
+        return root.join("build-swift-mlx").join("bin").join("locavatar-mlx");
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -545,93 +562,102 @@ fn h3_worker_script_path(app: &tauri::AppHandle, root: &Path) -> Option<PathBuf>
 }
 
 fn wearact_engine_binary_path(app: &tauri::AppHandle, root: &Path) -> PathBuf {
-    let executable = if cfg!(target_os = "windows") { "wearact_native.exe" } else { "wearact_native" };
-    if let Ok(resources) = app.path().resource_dir() {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(swift_bin) = macos_swift_mlx_binary(app, root) {
+            return swift_bin;
+        }
+        return root.join("build-swift-mlx").join("bin").join("locavatar-mlx");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let executable = if cfg!(target_os = "windows") { "wearact_native.exe" } else { "wearact_native" };
+        if let Ok(resources) = app.path().resource_dir() {
+            for candidate in [
+                resources.join("resources").join("win-amd").join(executable),
+                resources.join("engine").join(executable),
+            ] {
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
         for candidate in [
-            resources.join("resources").join("macos-mlx").join(executable),
-            resources.join("macos-mlx").join(executable),
-            resources.join("resources").join("win-amd").join(executable),
-            resources.join("engine").join(executable),
+            root.join("build").join("windows-amd").join("bin").join(executable),
+            root.join("build-wearact").join("bin").join(executable),
+            root.join("build").join("bin").join(executable),
         ] {
             if candidate.is_file() {
                 return candidate;
             }
         }
-    }
-    for candidate in [
-        root.join("build-mlx").join("bin").join(executable),
-        root.join("build").join("windows-amd").join("bin").join(executable),
-        root.join("build-wearact").join("bin").join(executable),
-        root.join("build").join("bin").join(executable),
-    ] {
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    if cfg!(target_os = "macos") {
-        root.join("build-mlx").join("bin").join(executable)
-    } else {
         root.join("build").join("windows-amd").join("bin").join(executable)
     }
 }
 
 fn loxi_engine_binary_path(app: &tauri::AppHandle, root: &Path) -> PathBuf {
-    let executable = if cfg!(target_os = "windows") { "loxi_native.exe" } else { "loxi_native" };
-    if let Ok(resources) = app.path().resource_dir() {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(swift_bin) = macos_swift_mlx_binary(app, root) {
+            return swift_bin;
+        }
+        return root.join("build-swift-mlx").join("bin").join("locavatar-mlx");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let executable = if cfg!(target_os = "windows") { "loxi_native.exe" } else { "loxi_native" };
+        if let Ok(resources) = app.path().resource_dir() {
+            for candidate in [
+                resources.join("resources").join("win-amd").join(executable),
+                resources.join("engine").join(executable),
+            ] {
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
         for candidate in [
-            resources.join("resources").join("macos-mlx").join(executable),
-            resources.join("macos-mlx").join(executable),
-            resources.join("resources").join("win-amd").join(executable),
-            resources.join("engine").join(executable),
+            root.join("build").join("windows-amd").join("bin").join(executable),
+            root.join("build-loxi").join("bin").join(executable),
+            root.join("build").join("bin").join(executable),
         ] {
             if candidate.is_file() {
                 return candidate;
             }
         }
-    }
-    for candidate in [
-        root.join("build-mlx").join("bin").join(executable),
-        root.join("build").join("windows-amd").join("bin").join(executable),
-        root.join("build-loxi").join("bin").join(executable),
-        root.join("build").join("bin").join(executable),
-    ] {
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    if cfg!(target_os = "macos") {
-        root.join("build-mlx").join("bin").join(executable)
-    } else {
         root.join("build").join("windows-amd").join("bin").join(executable)
     }
 }
 
 fn nanovsr_binary_path(app: &tauri::AppHandle, root: &Path) -> PathBuf {
-    let executable = if cfg!(target_os = "windows") { "nanovsr_upscale.exe" } else { "nanovsr_upscale" };
-    if let Ok(resources) = app.path().resource_dir() {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(swift_bin) = macos_swift_mlx_binary(app, root) {
+            return swift_bin;
+        }
+        return root.join("build-swift-mlx").join("bin").join("locavatar-mlx");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let executable = if cfg!(target_os = "windows") { "nanovsr_upscale.exe" } else { "nanovsr_upscale" };
+        if let Ok(resources) = app.path().resource_dir() {
+            for candidate in [
+                resources.join("resources").join("win-amd").join(executable),
+                resources.join("engine").join(executable),
+            ] {
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
         for candidate in [
-            resources.join("resources").join("macos-mlx").join(executable),
-            resources.join("macos-mlx").join(executable),
-            resources.join("resources").join("win-amd").join(executable),
-            resources.join("engine").join(executable),
+            root.join("build").join("windows-amd").join("bin").join(executable),
+            root.join("build").join("bin").join(executable),
         ] {
             if candidate.is_file() {
                 return candidate;
             }
         }
-    }
-    for candidate in [
-        root.join("build-mlx").join("bin").join(executable),
-        root.join("build").join("windows-amd").join("bin").join(executable),
-        root.join("build").join("bin").join(executable),
-    ] {
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    if cfg!(target_os = "macos") {
-        root.join("build-mlx").join("bin").join(executable)
-    } else {
         root.join("build").join("windows-amd").join("bin").join(executable)
     }
 }
@@ -811,58 +837,59 @@ fn resolve_h3_model_root(
 
 /// Use the same engine resolution for provisioning and for backend launch.
 fn engine_binary_path(app: &tauri::AppHandle, root: &Path) -> PathBuf {
-    if is_nvidia_package(app) {
-        return app
-            .path()
-            .resource_dir()
-            .unwrap_or_else(|_| root.join(".locavatar"))
-            .join("resources")
-            .join("win-nvidia")
-            .join("vidu_generate.exe");
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(swift_bin) = macos_swift_mlx_binary(app, root) {
+            return swift_bin;
+        }
+        return root.join("build-swift-mlx").join("bin").join("locavatar-mlx");
     }
 
-    let executable = if cfg!(target_os = "windows") { "vidu_generate.exe" } else { "vidu_generate" };
-    if let Ok(resources) = app.path().resource_dir() {
-        for bundled in [
-            resources.join("resources").join("macos-mlx").join(executable),
-            resources.join("macos-mlx").join(executable),
-            resources.join("resources").join("win-amd").join(executable),
-            resources.join("engine").join(executable),
-        ] {
-            if bundled.is_file() {
-                return bundled;
+    #[cfg(not(target_os = "macos"))]
+    {
+        if is_nvidia_package(app) {
+            return app
+                .path()
+                .resource_dir()
+                .unwrap_or_else(|_| root.join(".locavatar"))
+                .join("resources")
+                .join("win-nvidia")
+                .join("vidu_generate.exe");
+        }
+
+        let executable = if cfg!(target_os = "windows") { "vidu_generate.exe" } else { "vidu_generate" };
+        if let Ok(resources) = app.path().resource_dir() {
+            for bundled in [
+                resources.join("resources").join("win-amd").join(executable),
+                resources.join("engine").join(executable),
+            ] {
+                if bundled.is_file() {
+                    return bundled;
+                }
             }
         }
-    }
 
-    if cfg!(target_os = "macos") {
-        let mlx_bin = root.join("build-mlx").join("bin").join(executable);
-        if mlx_bin.is_file() {
-            return mlx_bin;
+        if cfg!(target_os = "windows") {
+            let amd_native = root.join("build").join("windows-amd").join("bin");
+            if amd_native.join(executable).is_file() {
+                return amd_native.join(executable);
+            }
+            let native = root.join("build-win").join("bin");
+            if native.join(executable).is_file()
+                && native.join("vidu_worker.dll").is_file()
+                && native.join("vidu-tokenizer.exe").is_file()
+            {
+                return native.join(executable);
+            }
+            return root.join("build").join(executable);
         }
-        return mlx_bin;
-    }
 
-    if cfg!(target_os = "windows") {
-        let amd_native = root.join("build").join("windows-amd").join("bin");
-        if amd_native.join(executable).is_file() {
-            return amd_native.join(executable);
+        let built = root.join("build").join(executable);
+        if built.is_file() {
+            built
+        } else {
+            root.join("build-sm75").join(executable)
         }
-        let native = root.join("build-win").join("bin");
-        if native.join(executable).is_file()
-            && native.join("vidu_worker.dll").is_file()
-            && native.join("vidu-tokenizer.exe").is_file()
-        {
-            return native.join(executable);
-        }
-        return root.join("build").join(executable);
-    }
-
-    let built = root.join("build").join(executable);
-    if built.is_file() {
-        built
-    } else {
-        root.join("build-sm75").join(executable)
     }
 }
 
@@ -1953,12 +1980,21 @@ async fn start_backend(app: tauri::AppHandle, state: State<'_, SharedHost>, args
     }
 
     let project_root = find_project_root();
+    let engine_path = {
+        let req = PathBuf::from(args.engine_path.trim());
+        if !args.engine_path.trim().is_empty() && req.is_file() {
+            req
+        } else {
+            engine_binary_path(&app, &project_root)
+        }
+    };
     let h3_engine_path = args
         .h3_engine_path
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+        .filter(|p| p.is_file())
         .or_else(|| {
             let detected = h3_engine_binary_path(&app, &project_root);
             detected.is_file().then_some(detected)
@@ -1974,6 +2010,7 @@ async fn start_backend(app: tauri::AppHandle, state: State<'_, SharedHost>, args
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+        .filter(|p| p.is_file())
         .or_else(|| {
             let detected = wearact_engine_binary_path(&app, &project_root);
             detected.is_file().then_some(detected)
@@ -1989,6 +2026,7 @@ async fn start_backend(app: tauri::AppHandle, state: State<'_, SharedHost>, args
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+        .filter(|p| p.is_file())
         .or_else(|| {
             let detected = loxi_engine_binary_path(&app, &project_root);
             detected.is_file().then_some(detected)
@@ -2034,7 +2072,7 @@ async fn start_backend(app: tauri::AppHandle, state: State<'_, SharedHost>, args
         .to_string();
 
     let paths = EnginePaths {
-        engine_path: PathBuf::from(&args.engine_path),
+        engine_path,
         h3_engine_path,
         h3_worker_script: h3_worker_script_path(&app, &project_root),
         h3_model_root,

@@ -7,3 +7,6 @@
 __pycache__/
 node_modules/
 dist/
+engines/swift-mlx/.build/
+apps/desktop/src-tauri/resources/macos-mlx/
+apps/desktop/src-tauri/target/

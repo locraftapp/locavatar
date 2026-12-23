@@ -167,7 +167,7 @@ export function SettingsView({
               <label className="lc-label">{t(locale, "h3EnginePath")}</label>
               <input
                 className="lc-input"
-                placeholder="build-mlx/bin/h3_live_worker"
+                placeholder="build-swift-mlx/bin/h3_live_worker"
                 value={launcher.h3EnginePath ?? ""}
                 onChange={(e) => onChangeLauncher({ ...launcher, h3EnginePath: e.target.value })}
               />
@@ -187,7 +187,7 @@ export function SettingsView({
               <label className="lc-label">{t(locale, "wearactEnginePath")}</label>
               <input
                 className="lc-input"
-                placeholder="build-mlx/bin/wearact_native"
+                placeholder="build-swift-mlx/bin/wearact_native"
                 value={launcher.wearactEnginePath ?? ""}
                 onChange={(e) => onChangeLauncher({ ...launcher, wearactEnginePath: e.target.value })}
               />
@@ -207,7 +207,7 @@ export function SettingsView({
               <label className="lc-label">{t(locale, "loxiEnginePath")}</label>
               <input
                 className="lc-input"
-                placeholder="build-mlx/bin/loxi_native"
+                placeholder="build-swift-mlx/bin/loxi_native"
                 value={launcher.loxiEnginePath ?? ""}
                 onChange={(e) => onChangeLauncher({ ...launcher, loxiEnginePath: e.target.value })}
               />

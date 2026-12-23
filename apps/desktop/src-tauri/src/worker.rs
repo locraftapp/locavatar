@@ -64,6 +64,12 @@ pub struct NativeWorker {
 }
 
 impl NativeWorker {
+    fn is_unified_swift_mlx(bin: &Path) -> bool {
+        bin.file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n == "locavatar-mlx")
+    }
+
     pub fn spawn(
         engine_path: &Path,
         model_root: &Path,
@@ -75,6 +81,9 @@ impl NativeWorker {
         gpu_flags: &[String],
     ) -> Result<Self, String> {
         let mut cmd = Command::new(engine_path);
+        if Self::is_unified_swift_mlx(engine_path) {
+            cmd.arg("vidu_generate");
+        }
         cmd.arg("--live-worker")
             .arg("--model-root")
             .arg(model_root)
@@ -143,6 +152,9 @@ impl NativeWorker {
         scale: u32,
     ) -> Result<Self, String> {
         let mut cmd = Command::new(worker_bin);
+        if Self::is_unified_swift_mlx(worker_bin) {
+            cmd.arg("h3_live_worker");
+        }
         cmd.arg("--live-worker")
             .arg("--model-root")
             .arg(h3_model_root)

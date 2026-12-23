@@ -1,50 +1,50 @@
-# macOS Apple Silicon (MLX) Guide
+# macOS Apple Silicon (Pure Swift MLX · Zero Python) Guide
 
-LocAvatar runs natively on Apple Silicon via **pure MLX** (no PyTorch or CUDA required at inference time), supporting all **4 core models** — **Vidu-S3 Avatar Mini**, **H3 SenseNova-Realita-V1.0** (with **FAST8** 8-layer ViT Video VAE), **WearAct-480p** (Live Virtual Try-On), and **Loxi-Edit** (Live Character Swap) — plus **NanoVSR** 2×/4× super-resolution and the native macOS Desktop App (**LocAvatar.app**).
+LocAvatar runs natively on Apple Silicon via **pure Swift + `mlx-swift` Metal** (**zero Python, zero PyTorch, and zero CUDA at runtime**), supporting all **4 core models** — **Vidu-S3 Avatar Mini**, **H3 SenseNova-Realita-V1.0** (with **FAST8** 8-layer ViT Video VAE), **WearAct-480p** (Live Virtual Try-On), and **Loxi-Edit** (Live Character Swap) — plus **NanoVSR** 2×/4× super-resolution bundled into the native macOS Desktop App (**`LocAvatar.app`**, ~93 MiB).
 
-## Supported Engines
+## Supported Native Swift MLX Engines (`engines/swift-mlx`)
 
-| Engine | Binary / Entrypoint | Architecture | Key MLX Optimizations |
+All engines compile into a single arm64 Mach-O binary (`locavatar-mlx` + `mlx.metallib`) dispatching via subcommand or symlink (`build-swift-mlx/bin/*`):
+
+| Engine | Subcommand / Symlink | Architecture | Key Swift MLX Optimizations |
 | --- | --- | --- | --- |
-| **Vidu-S3 Avatar Mini** | `build-mlx/bin/vidu_generate` | T5Gemma 9B Q4 + DAC/Wav2Vec2 + Wan2.2 Enc + 24L Backbone + 24L Refiner + LightVAE + NanoVSR | Load-time / offline AdaLN folding (drops 11.6 GB `modulate_proj` weights), MLX affine Q8/Q4 (`g64`), GPU BF16 sink/window KV cache |
-| **H3 SenseNova-Realita-V1.0** | `build-mlx/bin/h3_generate`, `build-mlx/bin/h3_live_worker` | Qwen3-VL 32B Q4 + H3 FP16 Cond Enc + 50L Single-Stream DiT + FAST8 8L ViT VAE + 32 kHz Audio VAE + NanoVSR | ConvRot-256 inverse Hadamard de-rotation to MLX Q4 (`g64`), on-demand `token_refiner` offload (-1.6 GB), INT8/INT4 quantized GPU KV cache (`--kv-bits`), persistent condition cache, `tile_size=16` FAST8 VAE |
-| **WearAct-480p** (Live Try-On) | `build-mlx/bin/wearact_native`, `build-mlx/bin/wearact_convert_mlx` | Wan2.2 5B 30L Causal DiT + Streaming Wan2.2 VAE Encoder + LightVAE 64-ch Decoder | FP8 E4M3 → MLX affine INT4 (`g64`, `3.50 GiB`), sliding KV cache with sink pinning, streaming chunked VAE |
-| **Loxi-Edit** (Live Character Swap) | `build-mlx/bin/loxi_native`, `build-mlx/bin/loxi_convert_mlx` | Dual-Expert 1.3B (High/Low) 30L Causal DiT + Wan2.1 VAE / LightVAE 24-ch + Bicubic + FidelityFX CAS | FP8 E4M3 → MLX affine INT8 (`g64`, `1.36 GiB` × 2), Visual-ID 3D RoPE, lossless compressed Cross-Attention, stage-local shared KV cache |
-| **NanoVSR 644K** | `build-mlx/bin/nanovsr_upscale` | RepVGG-fused 12-block bidirectional recurrent VSR | Compiled 12-block recurrent chains, folded 2× RGB PixelShuffle |
+| **Vidu-S3 Avatar Mini** | `locavatar-mlx vidu_generate` | T5Gemma 9B Q4 + DAC/Wav2Vec2 + Wan2.2 Enc + 24L Backbone + 24L Refiner + LightVAE + NanoVSR | Load-time / offline AdaLN folding (drops 11.6 GB `modulate_proj`), MLX affine Q4/Q8 (`g64`), GPU BF16 sink/window KV cache, native `--live-worker` |
+| **H3 SenseNova-Realita-V1.0** | `locavatar-mlx h3_generate`, `h3_live_worker` | Qwen3-VL 32B Q4 + H3 FP16 Cond Enc + 50L Single-Stream DiT + FAST8 8L ViT VAE + 32 kHz Audio VAE + NanoVSR | Zero-copy `loadAllFast`, on-demand `token_refiner` offload (-1.6 GB), INT8/INT4 quantized GPU KV cache, `.safetensors` disk condition cache, `tile_size=16` FAST8 VAE |
+| **WearAct-480p** (Live Try-On) | `locavatar-mlx wearact_native`, `wearact_convert_mlx` | Wan2.2 5B 30L Causal DiT + Streaming Wan2.2 VAE Encoder + LightVAE 64-ch Decoder | FP8 E4M3 → MLX affine INT4 (`g64`, `3.50 GiB`), sliding KV cache with sink pinning, streaming chunked VAE |
+| **Loxi-Edit** (Live Character Swap) | `locavatar-mlx loxi_native`, `loxi_convert_mlx` | Dual-Expert 1.3B (High/Low) 30L Causal DiT + Wan2.1 VAE / LightVAE 24-ch + CoreGraphics Bicubic + MLX FidelityFX CAS | FP8 E4M3 → MLX affine INT8 (`g64`, `1.36 GiB` × 2), large-M Q8 matmul chunking, Visual-ID 3D RoPE, lossless compressed Cross-Attention |
+| **NanoVSR 644K** | `locavatar-mlx nanovsr_upscale` | RepVGG-fused 12-block bidirectional recurrent VSR | Fused 3×3/1×1/BN RepVGG weights, folded 2× RGB PixelShuffle |
 
 ## Prerequisites & Build
 
 1. Apple Silicon Mac (macOS 14+, 24 GB+ unified memory recommended; 16 GB works with S3 Q4 at `288×480`).
-2. `ffmpeg` / `ffprobe` (`brew install ffmpeg`) and a Python 3.12 environment with `mlx`, `mlx-metal`, `numpy`, `Pillow`, `tokenizers`, and `safetensors`.
-3. Configure and build the MLX launchers with CMake (macOS auto-selects `LOCAVATAR_BACKEND=mlx`):
+2. Swift 6+ (`swift build`), Rust/Cargo, Node.js 20+, and `ffmpeg` (`brew install ffmpeg`). **No Python environment is required at runtime.**
+3. Build the pure Swift MLX engine + macOS Desktop App (`LocAvatar.app`):
 
 ```bash
-cmake -B build-mlx -DLOCAVATAR_BACKEND=mlx \
-  -DLOCAVATAR_MLX_PYTHON=/path/to/python3.12 \
-  -DLOCAVATAR_MLX_PYTHONPATH=/path/to/mlx-site-packages
-cmake --build build-mlx
-```
-
-Built wrappers in `build-mlx/bin/`:
-- `vidu_generate` — Vidu-S3 CLI, `--benchmark`, and `--live-worker`
-- `vidu_convert_mlx` — Offline Wan2.2 encoder extractor & AdaLN-folded Q8/Q4 compactor
-- `h3_generate` — H3 SenseNova-Realita-V1.0 RefA2V / RefA2VA CLI
-- `h3_live_worker` — H3 SenseNova-Realita-V1.0 `--live-worker` adapter for Desktop & Web Demo
-- `h3_convert_mlx` — ConvRot-256 INT8 → MLX affine Q4/Q8 DiT converter
-- `wearact_native` — WearAct-480p Live Try-On MLX CLI
-- `wearact_convert_mlx` — WearAct-480p FP8 E4M3 → MLX affine Q4/Q8 converter
-- `loxi_native` — Loxi-Edit Live Character Swap MLX CLI
-- `loxi_convert_mlx` — Loxi-Edit High/Low FP8 E4M3 → MLX affine Q8/Q4 converter
-- `nanovsr_upscale` — Standalone NanoVSR 2×/4× MLX video upscaler
-
-### macOS Desktop App (`LocAvatar.app`)
-
-Build the full native Tauri 2 + React + Rust macOS Desktop App (integrating Live Avatar for Vidu-S3 & Realita H3, MOSS-TTS Nano, SenseVoice ASR, Silero VAD, Live Try-On for WearAct-480p, Live Character Swap for Loxi-Edit, NanoVSR 2×, and Model Management):
-
-```bash
+# Builds engines/swift-mlx (locavatar-mlx + mlx.metallib), populates build-swift-mlx/bin/,
+# stages ONLY locavatar-mlx + mlx.metallib into LocAvatar.app, and builds the Tauri 2 bundle:
 ./scripts/build-macos-mlx-desktop.sh
 open apps/desktop/src-tauri/target/release/bundle/macos/LocAvatar.app
 ```
+
+CLI symlinks in `build-swift-mlx/bin/` (all pointing to `locavatar-mlx`):
+- `vidu_generate` — Vidu-S3 CLI and `--live-worker`
+- `h3_generate` — H3 SenseNova-Realita-V1.0 RefA2V / RefA2VA CLI
+- `h3_live_worker` — H3 SenseNova-Realita-V1.0 `--live-worker` adapter
+- `wearact_native` / `wearact_convert_mlx` — WearAct-480p Live Try-On CLI & FP8→INT4 quantizer
+- `loxi_native` / `loxi_convert_mlx` — Loxi-Edit Live Character Swap CLI & FP8→INT8 quantizer
+- `nanovsr_upscale` — Standalone NanoVSR 2×/4× video upscaler
+
+> Legacy Python MLX reference scripts remain in `engines/mlx/` for offline conversion helpers (`vidu_convert_mlx`, `h3_convert_mlx`).
+
+### Pure Swift MLX Live App Benchmarks (Apple M5 Pro, 24 GB Unified Memory, Zero Python)
+
+| Feature / Model | Command / Preset | Output Resolution | Measured Speed | Peak Memory |
+| --- | --- | --- | ---: | ---: |
+| **Vidu-S3 Avatar Mini** | `vidu_generate --prefer-q4` (`288×480`, `2×` NanoVSR) | `576×960` (`48 f`) | **2.39 fps** (`2.63 fps` live `288×512`) | **11.38 GiB** |
+| **SenseNova-Realita H3** | `h3_generate` (`288×480`, FAST8, `2×` NanoVSR) | `576×960` (`39 f`) | **0.81 fps** (`1.43 fps` live `288×512`) | **19.52 GiB** |
+| **WearAct-480p** | `wearact_native` (`dance_01`, INT4 `g64`) | `480×832` (`21 f`) | **1.43 fps** steady (`1.13 fps` e2e) | **8.67 GiB** |
+| **Loxi-Edit** | `loxi_native` (`05_fashion_walk`, INT8 `g64`, `cas=0.38`) | `384×672 → 480×832` (`21 f`) | **1.33 fps** steady (`0.97 fps` e2e) | **14.15 GiB** |
 
 ## Model Preparation & Offline Conversion
 
