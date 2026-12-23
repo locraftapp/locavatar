@@ -5,8 +5,9 @@
 **Local video generation · S3 and H3 voice avatars, WearAct virtual try-on and Loxi-Edit character swap**
 
 [![Product](https://img.shields.io/badge/Website-locraft.app%2Flocavatar-087db7.svg)](https://locraft.app/locavatar/)
-[![Platform](https://img.shields.io/badge/Platform-Linux%20%26%20Windows%20(CUDA)-blue.svg)](#windows-desktop-app)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%26%20Windows%20(CUDA)%20%26%20macOS%20(MLX)-blue.svg)](#windows-desktop-app)
 [![Windows](https://img.shields.io/badge/Windows-Supported-0078d4.svg)](#windows-desktop-app)
+[![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20(MLX)-blue.svg)](docs/MACOS_MLX.md)
 [![Vidu S3](https://img.shields.io/badge/HF-vidu--s3--avatar--mini--int4-yellow.svg)](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)
 [![H3 Realtime](https://img.shields.io/badge/HF-h3--realtime-purple.svg)](https://huggingface.co/locraftapp/h3-realtime)
 [![WearAct-480p](https://img.shields.io/badge/HF-wearact--480p--fp8-10b981.svg)](https://huggingface.co/locraftapp/wearact-480p-fp8)
@@ -439,7 +440,7 @@ See [engines/nvidia/wearact/README.md](engines/nvidia/wearact/README.md) for FP8
 | --- | --- | --- |
 | **Linux** | NVIDIA CUDA (`sm_75` / `sm_89` / `sm_120`) | **Supported** (Vidu S3 + SenseNova-Realita H3 + WearAct-480p + Loxi-Edit, CLI, Web Demo & Multi-GPU) |
 | **Windows** | NVIDIA CUDA (`sm_89`) / Remote GPU Bridge | **Supported** (Windows x64 Tauri 2 Desktop App: native CUDA Vidu S3 inference, zero-Python speech stack, Realita H3 model manager & switcher, Live Try-On / Live Swap workspaces with webcam preview; see [docs/windows-nvidia-engine.md](docs/windows-nvidia-engine.md) & [docs/windows-nvidia-installer.md](docs/windows-nvidia-installer.md)) |
-| **macOS** | Apple Silicon (MLX) | *Coming Soon* |
+| **macOS** | Apple Silicon (MLX) | **Supported** (macOS Apple Silicon Tauri 2 Desktop App + MLX engines for Vidu S3, SenseNova-Realita H3, WearAct-480p, and Loxi-Edit; see [docs/MACOS_MLX.md](docs/MACOS_MLX.md)) |
 
 ---
 

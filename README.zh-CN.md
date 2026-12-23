@@ -5,8 +5,9 @@
 **本地视频生成 · S3 与 H3 语音数字人、WearAct 虚拟换衣、Loxi-Edit 角色替换**
 
 [![Product](https://img.shields.io/badge/官网-locraft.app%2Fzh--cn%2Flocavatar-087db7.svg)](https://locraft.app/zh-cn/locavatar/)
-[![Platform](https://img.shields.io/badge/Platform-Linux%20%26%20Windows%20(CUDA)-blue.svg)](#windows-桌面应用)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%26%20Windows%20(CUDA)%20%26%20macOS%20(MLX)-blue.svg)](#windows-桌面应用)
 [![Windows](https://img.shields.io/badge/Windows-Supported-0078d4.svg)](#windows-桌面应用)
+[![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20(MLX)-blue.svg)](docs/MACOS_MLX.md)
 [![Vidu S3](https://img.shields.io/badge/HF-vidu--s3--avatar--mini--int4-yellow.svg)](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)
 [![H3 Realtime](https://img.shields.io/badge/HF-h3--realtime-purple.svg)](https://huggingface.co/locraftapp/h3-realtime)
 [![WearAct-480p](https://img.shields.io/badge/HF-wearact--480p--fp8-10b981.svg)](https://huggingface.co/locraftapp/wearact-480p-fp8)
@@ -439,7 +440,7 @@ PORT=8894 apps/web/run-wearact-demo.sh
 | --- | --- | --- |
 | **Linux** | NVIDIA CUDA（`sm_75` / `sm_89` / `sm_120`） | **已支持**（Vidu S3 + SenseNova-Realita H3 + WearAct-480p + Loxi-Edit，CLI、Web Demo 与多卡） |
 | **Windows** | NVIDIA CUDA（`sm_89`）/ 远端 GPU 桥接 | **已支持**（Windows x64 Tauri 2 桌面应用：原生 CUDA Vidu S3 实时推理、零 Python 语音链路、Realita H3 模型管理与切换、实时换衣 / 实时换人工作区与摄像头预览；详见 [docs/windows-nvidia-engine.md](docs/windows-nvidia-engine.md) 与 [docs/windows-nvidia-installer.md](docs/windows-nvidia-installer.md)） |
-| **macOS** | Apple Silicon (MLX) | *Coming Soon* |
+| **macOS** | Apple Silicon（MLX） | **已支持**（macOS Apple Silicon Tauri 2 桌面应用 + MLX 引擎，完整支持 Vidu S3、SenseNova-Realita H3、WearAct-480p 与 Loxi-Edit；详见 [docs/MACOS_MLX.md](docs/MACOS_MLX.md)） |
 
 ---
 
