@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Download, Loader2, X } from "lucide-react";
+import { AlertTriangle, Download, Loader2, X } from "lucide-react";
 import { Locale } from "../lib/i18n";
 import {
   cancelModelDownload,
@@ -130,6 +130,16 @@ export function StartupGate({
   const firstRun = (status?.present_bytes ?? 0) === 0;
   const diskFree = platform?.disk_free_bytes ?? 0;
   const diskOk = diskFree === 0 || diskFree >= missingBytes;
+  const hwStatus = platform?.hardware_status ?? "supported";
+  const hwWarning = zh
+    ? platform?.hardware_warning_zh ?? null
+    : platform?.hardware_warning_en ?? null;
+  const hwDotClass =
+    hwStatus === "unsupported"
+      ? "is-danger"
+      : hwStatus === "limited_vram" || !diskOk
+        ? "is-missing"
+        : "is-ready";
   const hardwareText = platform
     ? `${platform.gpu_summary || "GPU ?"} · ${gb(diskFree)} ${zh ? "可用" : "free"}`
     : "…";
@@ -231,10 +241,19 @@ export function StartupGate({
             </span>
           </div>
           <div className="startup-row">
-            <span className={`startup-dot ${diskOk ? "is-ready" : "is-missing"}`} />
+            <span className={`startup-dot ${hwDotClass}`} />
             <span className="startup-row-name">{zh ? "硬件" : "Hardware"}</span>
             <span className="startup-row-size">{hardwareText}</span>
           </div>
+          {hwWarning ? (
+            <div
+              className={`startup-hw-alert ${hwStatus === "unsupported" ? "is-danger" : "is-warn"}`}
+              role="alert"
+            >
+              <AlertTriangle size={15} className="startup-hw-icon" />
+              <span>{hwWarning}</span>
+            </div>
+          ) : null}
           <div className="startup-row">
             <span className={`startup-dot ${missing.length === 0 ? "is-ready" : "is-missing"}`} />
             <span className="startup-row-name">{zh ? "模型" : "Models"}</span>

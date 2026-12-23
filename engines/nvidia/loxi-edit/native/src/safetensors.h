@@ -50,7 +50,12 @@ public:
 private:
     void close();
     std::string path_;
+#ifdef _WIN32
+    void* file_handle_ = nullptr;
+    void* map_handle_ = nullptr;
+#else
     int fd_ = -1;
+#endif
     const uint8_t* mapped_ = nullptr;
     size_t file_size_ = 0;
     size_t data_base_ = 0;

@@ -30,11 +30,13 @@ inline void cuda_check(cudaError_t status) {
 
 struct Int8LtHandle {
     cublasLtHandle_t value = nullptr;
-    Int8LtHandle() {
-        if (cublasLtCreate(&value) != CUBLAS_STATUS_SUCCESS)
-            throw std::runtime_error("cuBLASLt INT8 create failed");
-    }
+    Int8LtHandle() = default;
     ~Int8LtHandle() { if (value) cublasLtDestroy(value); }
+    cublasLtHandle_t get() {
+        if (!value && cublasLtCreate(&value) != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("cuBLASLt INT8 create failed");
+        return value;
+    }
 };
 thread_local Int8LtHandle int8_lt;
 
@@ -62,11 +64,13 @@ thread_local Int8Scratch int8_ws;
 
 struct SvqCublasHandle {
     cublasHandle_t value = nullptr;
-    SvqCublasHandle() {
-        if (cublasCreate(&value) != CUBLAS_STATUS_SUCCESS)
-            throw std::runtime_error("cuBLAS handle create failed in h3_nvfp4_gemm");
-    }
+    SvqCublasHandle() = default;
     ~SvqCublasHandle() { if (value) cublasDestroy(value); }
+    cublasHandle_t get() {
+        if (!value && cublasCreate(&value) != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("cuBLAS handle create failed in h3_nvfp4_gemm");
+        return value;
+    }
 };
 thread_local SvqCublasHandle svq_blas;
 
@@ -120,7 +124,7 @@ Int8LtPlan& get_int8_plan(int m_pad, int k, int n, const void* sample_w, const v
     cublasLtMatmulHeuristicResult_t algos[16];
     int count = 0;
     if (ok) {
-        ok = cublasLtMatmulAlgoGetHeuristic(int8_lt.value, plan->op, plan->la, plan->lb,
+        ok = cublasLtMatmulAlgoGetHeuristic(int8_lt.get(), plan->op, plan->la, plan->lb,
                                             plan->lc, plan->lc, plan->pref, 16, algos, &count) == CUBLAS_STATUS_SUCCESS && count > 0;
     }
     if (!ok) {
@@ -137,13 +141,13 @@ Int8LtPlan& get_int8_plan(int m_pad, int k, int n, const void* sample_w, const v
         const int32_t one = 1, zero = 0;
         float best_ms = 1e9f;
         for (int a = 0; a < count; ++a) {
-            if (cublasLtMatmul(int8_lt.value, plan->op, &one, sample_w, plan->la, sample_x, plan->lb,
+            if (cublasLtMatmul(int8_lt.get(), plan->op, &one, sample_w, plan->la, sample_x, plan->lb,
                                &zero, sample_out, plan->lc, sample_out, plan->lc,
                                &algos[a].algo, int8_ws.lt_ws.data(), kLtWsBytes, nullptr) != CUBLAS_STATUS_SUCCESS)
                 continue;
             cudaEventRecord(e0, nullptr);
             for (int it = 0; it < 3; ++it) {
-                cublasLtMatmul(int8_lt.value, plan->op, &one, sample_w, plan->la, sample_x, plan->lb,
+                cublasLtMatmul(int8_lt.get(), plan->op, &one, sample_w, plan->la, sample_x, plan->lb,
                                &zero, sample_out, plan->lc, sample_out, plan->lc,
                                &algos[a].algo, int8_ws.lt_ws.data(), kLtWsBytes, nullptr);
             }
@@ -947,7 +951,7 @@ const int32_t* h3_nvfp4_gemm_int8_raw(const Tensor& x_i8, int m,
 
     Int8LtPlan& plan = get_int8_plan(m_pad, k, n, w_ptr, x_i8.data(), int8_ws.out_i32.data());
     const int32_t one = 1, zero = 0;
-    if (cublasLtMatmul(int8_lt.value, plan.op, &one,
+    if (cublasLtMatmul(int8_lt.get(), plan.op, &one,
                        w_ptr, plan.la,
                        x_i8.data(), plan.lb,
                        &zero, int8_ws.out_i32.data(), plan.lc,
@@ -2016,7 +2020,7 @@ Nvfp4LtPlan& get_sm120_nvfp4_plan(int m_pad, int k, int n,
     cublasLtMatmulHeuristicResult_t algos[16];
     int count = 0;
     if (ok) {
-        ok = cublasLtMatmulAlgoGetHeuristic(int8_lt.value, plan->op, plan->la, plan->lb,
+        ok = cublasLtMatmulAlgoGetHeuristic(int8_lt.get(), plan->op, plan->la, plan->lb,
                                             plan->lc, plan->lc, plan->pref, 16, algos, &count) == CUBLAS_STATUS_SUCCESS && count > 0;
     }
     if (!ok) {
@@ -2030,13 +2034,13 @@ Nvfp4LtPlan& get_sm120_nvfp4_plan(int m_pad, int k, int n,
         cudaEventCreate(&e1);
         float best_ms = 1e9f;
         for (int a = 0; a < count; ++a) {
-            if (cublasLtMatmul(int8_lt.value, plan->op, alpha_d, sample_w, plan->la, sample_x, plan->lb,
+            if (cublasLtMatmul(int8_lt.get(), plan->op, alpha_d, sample_w, plan->la, sample_x, plan->lb,
                                beta_d, sample_out, plan->lc, sample_out, plan->lc,
                                &algos[a].algo, int8_ws.lt_ws.data(), kLtWsBytes, nullptr) != CUBLAS_STATUS_SUCCESS)
                 continue;
             cudaEventRecord(e0, nullptr);
             for (int it = 0; it < 3; ++it) {
-                cublasLtMatmul(int8_lt.value, plan->op, alpha_d, sample_w, plan->la, sample_x, plan->lb,
+                cublasLtMatmul(int8_lt.get(), plan->op, alpha_d, sample_w, plan->la, sample_x, plan->lb,
                                beta_d, sample_out, plan->lc, sample_out, plan->lc,
                                &algos[a].algo, int8_ws.lt_ws.data(), kLtWsBytes, nullptr);
             }
@@ -2197,7 +2201,7 @@ const void* h3_nvfp4_gemm_sm120_raw(const Tensor& x_fp4, const Tensor& x_scales,
         cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sb_ptr, sizeof(sb_ptr)) != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error("cuBLASLt SM120 NVFP4 scale pointer update failed");
     }
-    if (cublasLtMatmul(int8_lt.value, plan.op, alpha_d,
+    if (cublasLtMatmul(int8_lt.get(), plan.op, alpha_d,
                        packed_weight.data(), plan.la,
                        x_fp4.data(), plan.lb,
                        beta_d, sm120_ws.out_bf16.data(), plan.lc,
@@ -2460,7 +2464,7 @@ void h3_nvfp4_add_lora_r32_bf16_inplace(const void* x_bf16, int m,
     }
     const float one = 1.0f, zero = 0.0f;
     // T [m, r] = X [m, k] @ L_down^T [k, r]  (col-major: T^T [r, m] = L_down [r, k] @ X^T [k, m])
-    if (cublasGemmEx(svq_blas.value, CUBLAS_OP_T, CUBLAS_OP_N,
+    if (cublasGemmEx(svq_blas.get(), CUBLAS_OP_T, CUBLAS_OP_N,
                      r, m, k, &one,
                      lora_down_bf16.data(), CUDA_R_16BF, k,
                      x_bf16, CUDA_R_16BF, k,
@@ -2469,7 +2473,7 @@ void h3_nvfp4_add_lora_r32_bf16_inplace(const void* x_bf16, int m,
         throw std::runtime_error("cuBLAS SVDQuant lora_down GEMM failed");
     }
     // out [m, n] += T [m, r] @ L_up^T [r, n] (col-major: out^T [n, m] += L_up [n, r] @ T^T [r, m])
-    if (cublasGemmEx(svq_blas.value, CUBLAS_OP_T, CUBLAS_OP_N,
+    if (cublasGemmEx(svq_blas.get(), CUBLAS_OP_T, CUBLAS_OP_N,
                      n, m, r, &one,
                      lora_up_bf16.data(), CUDA_R_16BF, r,
                      int8_ws.lora_tmp.data(), CUDA_R_16BF, r,

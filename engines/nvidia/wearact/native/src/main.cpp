@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <random>
 #include <stdexcept>
@@ -52,8 +53,24 @@ double compute_psnr_u8(const uint8_t* a, const uint8_t* b, size_t n) {
     return -10.0 * std::log10(std::max(mse, 1e-12));
 }
 
-// Shell-escape single quotes safely for ffmpeg popen.
+std::string resolve_ffmpeg_exe() {
+    if (const char* env = std::getenv("FFMPEG_PATH")) {
+        if (*env && std::filesystem::exists(env)) return std::string(env);
+    }
+    return "ffmpeg";
+}
+
+// Shell-escape quotes safely for ffmpeg popen on Linux and Windows.
 std::string sh_quote(const std::string& s) {
+#ifdef _WIN32
+    std::string out = "\"";
+    for (char c : s) {
+        if (c == '"') out += "\\\"";
+        else out += c;
+    }
+    out += "\"";
+    return out;
+#else
     std::string out = "'";
     for (char c : s) {
         if (c == '\'') out += "'\\''";
@@ -61,6 +78,33 @@ std::string sh_quote(const std::string& s) {
     }
     out += "'";
     return out;
+#endif
+}
+
+FILE* open_pipe_read(const std::string& cmd) {
+#ifdef _WIN32
+    std::string wrapped = "\"" + cmd + "\"";
+    return _popen(wrapped.c_str(), "rb");
+#else
+    return popen(cmd.c_str(), "r");
+#endif
+}
+
+FILE* open_pipe_write(const std::string& cmd) {
+#ifdef _WIN32
+    std::string wrapped = "\"" + cmd + "\"";
+    return _popen(wrapped.c_str(), "wb");
+#else
+    return popen(cmd.c_str(), "w");
+#endif
+}
+
+int close_pipe(FILE* p) {
+#ifdef _WIN32
+    return _pclose(p);
+#else
+    return pclose(p);
+#endif
 }
 
 // Read RGB24 frames [N, H, W, 3] via ffmpeg (cover-crop for video, aspect-fit pad=0 for reference image).
@@ -72,11 +116,11 @@ std::vector<uint8_t> read_rgb_via_ffmpeg(
            ":(ow-iw)/2:(oh-ih)/2:black")
         : ("scale=" + std::to_string(W) + ":" + std::to_string(H) +
            ":force_original_aspect_ratio=increase,crop=" + std::to_string(W) + ":" + std::to_string(H));
-    std::string cmd = "ffmpeg -v error -i " + sh_quote(path) + " -vf " + sh_quote(vf);
+    std::string cmd = sh_quote(resolve_ffmpeg_exe()) + " -v error -i " + sh_quote(path) + " -vf " + sh_quote(vf);
     if (max_frames > 0) cmd += " -frames:v " + std::to_string(max_frames);
     cmd += " -f rawvideo -pix_fmt rgb24 -";
 
-    FILE* pipe = popen(cmd.c_str(), "r");
+    FILE* pipe = open_pipe_read(cmd);
     if (!pipe) throw std::runtime_error("Failed to run ffmpeg for input: " + path);
     const size_t frame_bytes = static_cast<size_t>(W) * H * 3;
     std::vector<uint8_t> data;
@@ -94,21 +138,21 @@ std::vector<uint8_t> read_rgb_via_ffmpeg(
         out_frames++;
         if (max_frames > 0 && out_frames >= max_frames) break;
     }
-    pclose(pipe);
+    close_pipe(pipe);
     if (out_frames == 0) throw std::runtime_error("ffmpeg returned 0 frames for: " + path);
     return data;
 }
 
 void write_mp4_via_ffmpeg(const std::string& path, const uint8_t* rgb, int num_frames, int W, int H, double fps) {
-    std::string cmd = "ffmpeg -y -v error -f rawvideo -pix_fmt rgb24 -s " +
+    std::string cmd = sh_quote(resolve_ffmpeg_exe()) + " -y -v error -f rawvideo -pix_fmt rgb24 -s " +
                       std::to_string(W) + "x" + std::to_string(H) +
                       " -r " + std::to_string(fps) +
                       " -i - -c:v libx264 -crf 18 -pix_fmt yuv420p -movflags +faststart " + sh_quote(path);
-    FILE* pipe = popen(cmd.c_str(), "w");
+    FILE* pipe = open_pipe_write(cmd);
     if (!pipe) throw std::runtime_error("Failed to run ffmpeg for output: " + path);
     const size_t total = static_cast<size_t>(num_frames) * W * H * 3;
     size_t written = std::fwrite(rgb, 1, total, pipe);
-    int rc = pclose(pipe);
+    int rc = close_pipe(pipe);
     if (written != total || rc != 0) {
         throw std::runtime_error("ffmpeg write failed for: " + path);
     }

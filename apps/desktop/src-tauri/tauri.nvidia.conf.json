@@ -1,27 +1,61 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "LocAvatar NVIDIA Beta",
-  "version": "0.1.3",
+  "productName": "LocAvatar NVIDIA",
+  "version": "1.0.0",
   "identifier": "app.locraft.locavatar.nvidia",
-  "build": { "beforeBuildCommand": "npm run build:nvidia" },
-  "app": { "windows": [{ "label": "main", "title": "LocAvatar NVIDIA Beta", "width": 1240, "height": 860, "minWidth": 960, "minHeight": 720, "decorations": false, "center": true }] },
+  "build": {
+    "beforeBuildCommand": "npm run build:nvidia"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "LocAvatar (NVIDIA CUDA)",
+        "width": 1240,
+        "height": 860,
+        "minWidth": 960,
+        "minHeight": 720,
+        "decorations": false,
+        "center": true
+      }
+    ]
+  },
   "bundle": {
     "targets": ["nsis"],
     "resources": {
       "resources/model-manifest.json": "resources/model-manifest.json",
       "resources/h3-model-manifest.json": "resources/h3-model-manifest.json",
+      "resources/wearact-model-manifest.json": "resources/wearact-model-manifest.json",
+      "resources/loxi-model-manifest.json": "resources/loxi-model-manifest.json",
       "resources/portrait.png": "resources/portrait.png",
-      "resources/win-nvidia/vidu_generate.exe": "resources/win-nvidia/vidu_generate.exe",
-      "resources/win-nvidia/vidu_worker.dll": "resources/win-nvidia/vidu_worker.dll",
-      "resources/win-nvidia/vidu-tokenizer.exe": "resources/win-nvidia/vidu-tokenizer.exe",
+      "resources/presets/tryon/01_higgsfield_black_tee/input.mp4": "resources/presets/tryon/01_higgsfield_black_tee/input.mp4",
+      "resources/presets/tryon/01_higgsfield_black_tee/reference.png": "resources/presets/tryon/01_higgsfield_black_tee/reference.png",
+      "resources/presets/tryon/01_higgsfield_black_tee/cond.safetensors": "resources/presets/tryon/01_higgsfield_black_tee/cond.safetensors",
+      "resources/presets/tryon/01_higgsfield_black_tee/meta.json": "resources/presets/tryon/01_higgsfield_black_tee/meta.json",
+      "resources/presets/tryon/dance_01/input.mp4": "resources/presets/tryon/dance_01/input.mp4",
+      "resources/presets/tryon/dance_01/reference.png": "resources/presets/tryon/dance_01/reference.png",
+      "resources/presets/tryon/dance_01/cond.safetensors": "resources/presets/tryon/dance_01/cond.safetensors",
+      "resources/presets/tryon/dance_01/meta.json": "resources/presets/tryon/dance_01/meta.json",
+      "resources/presets/swap/05_fashion_walk/input.mp4": "resources/presets/swap/05_fashion_walk/input.mp4",
+      "resources/presets/swap/05_fashion_walk/reference.png": "resources/presets/swap/05_fashion_walk/reference.png",
+      "resources/presets/swap/05_fashion_walk/meta.json": "resources/presets/swap/05_fashion_walk/meta.json",
+      "resources/win-nvidia/*.exe": "resources/win-nvidia/",
+      "resources/win-nvidia/*.dll": "resources/win-nvidia/",
       "resources/win-nvidia/NOTICE": "resources/win-nvidia/NOTICE",
       "resources/win-nvidia/LICENSE": "resources/win-nvidia/LICENSE",
       "resources/win-nvidia/THIRD_PARTY_NOTICES.md": "resources/win-nvidia/THIRD_PARTY_NOTICES.md",
-      "resources/win-nvidia/Verify-LocAvatar-Models.ps1": "resources/win-nvidia/Verify-LocAvatar-Models.ps1"
+      "resources/win-nvidia/Verify-LocAvatar-Models.ps1": "resources/win-nvidia/Verify-LocAvatar-Models.ps1",
+      "resources/win-nvidia/root-vcredist/*.dll": "./"
     },
     "windows": {
-      "webviewInstallMode": {"type": "offlineInstaller", "silent": true},
-      "nsis": { "installMode": "currentUser" }
+      "webviewInstallMode": {
+        "type": "offlineInstaller",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "compression": "lzma"
+      }
     }
   }
 }

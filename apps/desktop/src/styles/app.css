@@ -1385,6 +1385,88 @@ details.demo-log > summary .headline {
   background: var(--lc-success);
 }
 
+.startup-dot.is-danger {
+  background: var(--lc-danger);
+}
+
+.startup-hw-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--lc-radius-sm);
+  font: var(--lc-font-caption);
+  line-height: 1.45;
+  border: 1px solid transparent;
+}
+
+.startup-hw-alert.is-warn {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.35);
+  color: var(--lc-text-primary);
+}
+
+.startup-hw-alert.is-danger {
+  background: rgba(239, 68, 68, 0.12);
+  border-color: rgba(239, 68, 68, 0.35);
+  color: var(--lc-danger);
+}
+
+.startup-hw-icon {
+  flex: none;
+  margin-top: 2px;
+}
+
+.hw-compat-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  font: var(--lc-font-caption);
+  line-height: 1.4;
+  border-bottom: 1px solid transparent;
+}
+
+.hw-compat-banner.is-warn {
+  background: rgba(245, 158, 11, 0.12);
+  border-bottom-color: rgba(245, 158, 11, 0.3);
+  color: var(--lc-text-primary);
+}
+
+.hw-compat-banner.is-danger {
+  background: rgba(239, 68, 68, 0.12);
+  border-bottom-color: rgba(239, 68, 68, 0.3);
+  color: var(--lc-danger);
+}
+
+.hw-compat-icon {
+  flex: none;
+}
+
+.hw-compat-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.hw-compat-close {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  opacity: 0.75;
+}
+
+.hw-compat-close:hover {
+  opacity: 1;
+  background: rgba(127, 127, 127, 0.15);
+}
+
 .startup-row-name {
   flex: 1;
   min-width: 0;

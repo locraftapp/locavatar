@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cstddef>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace h3 {

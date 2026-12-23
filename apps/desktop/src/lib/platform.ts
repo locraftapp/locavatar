@@ -2,6 +2,8 @@ import type { VoiceEntry } from "./api";
 
 export type HostOS = "linux" | "windows" | "macos" | "web";
 
+export type HardwareStatus = "supported" | "limited_vram" | "unsupported";
+
 export interface PlatformInfo {
   os: HostOS;
   arch: string;
@@ -9,15 +11,27 @@ export interface PlatformInfo {
   recommended_backend: string;
   disk_free_bytes: number;
   disk_total_bytes: number;
+  gpu_vendor?: string;
+  gpu_arch?: string;
+  vram_total_bytes?: number;
+  hip_runtime_ready?: boolean;
+  hardware_status?: HardwareStatus;
+  hardware_warning_zh?: string | null;
+  hardware_warning_en?: string | null;
+  supported_arches?: string[];
 }
 
 export interface DefaultPaths {
   project_root: string;
   model_root: string;
   h3_model_root: string;
+  wearact_model_root?: string;
+  loxi_model_root?: string;
   work_dir: string;
   engine_path: string;
   h3_engine_path: string;
+  wearact_engine_path?: string;
+  loxi_engine_path?: string;
   image_path: string;
 }
 
@@ -35,6 +49,10 @@ export interface StartBackendArgs {
   port?: number;
   h3_engine_path?: string;
   h3_model_root?: string;
+  wearact_engine_path?: string;
+  wearact_model_root?: string;
+  loxi_engine_path?: string;
+  loxi_model_root?: string;
   video_engine?: string;
 }
 
@@ -106,6 +124,9 @@ export async function getPlatformInfo(): Promise<PlatformInfo> {
     recommended_backend: "Local Server",
     disk_free_bytes: 0,
     disk_total_bytes: 0,
+    hardware_status: "supported",
+    hardware_warning_zh: null,
+    hardware_warning_en: null,
   };
 }
 
@@ -163,12 +184,16 @@ export async function inspectModels(modelRoot: string): Promise<ModelComponentSt
 
 export async function inspectModelsGrouped(
   modelRoot: string,
-  h3ModelRoot?: string
+  h3ModelRoot?: string,
+  wearactModelRoot?: string,
+  loxiModelRoot?: string,
 ): Promise<ModelModuleStatus[]> {
   if (isTauriEnv()) {
     return tauriInvoke<ModelModuleStatus[]>("inspect_models_grouped", {
       modelRoot,
       h3ModelRoot: h3ModelRoot?.trim() || null,
+      wearactModelRoot: wearactModelRoot?.trim() || null,
+      loxiModelRoot: loxiModelRoot?.trim() || null,
     });
   }
   return [];
@@ -420,11 +445,107 @@ export async function onH3ModelsFinished(
   );
 }
 
+export async function getWearActModelStatus(
+  modelRoot: string,
+  wearactModelRoot?: string,
+): Promise<ModelStatusReport | null> {
+  if (!isTauriEnv()) return null;
+  return tauriInvoke<ModelStatusReport>("wearact_models_status", {
+    modelRoot: modelRoot.trim() || null,
+    wearactModelRoot: wearactModelRoot?.trim() || null,
+  });
+}
+
+export async function startWearActModelDownload(
+  components: string[],
+  modelRoot: string,
+  wearactModelRoot?: string,
+): Promise<void> {
+  if (!isTauriEnv()) return;
+  await tauriInvoke<void>("wearact_models_download", {
+    components,
+    modelRoot: modelRoot.trim() || null,
+    wearactModelRoot: wearactModelRoot?.trim() || null,
+  });
+}
+
+export async function cancelWearActModelDownload(): Promise<void> {
+  if (!isTauriEnv()) return;
+  await tauriInvoke<void>("wearact_models_cancel");
+}
+
+export async function onWearActModelProgress(
+  cb: (p: ModelProgress) => void,
+): Promise<() => void> {
+  if (!isTauriEnv()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<ModelProgress>("wearact-models:progress", (e) => cb(e.payload));
+}
+
+export async function onWearActModelsFinished(
+  cb: (r: { ok: boolean; error: string | null }) => void,
+): Promise<() => void> {
+  if (!isTauriEnv()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<{ ok: boolean; error: string | null }>("wearact-models:finished", (e) =>
+    cb(e.payload),
+  );
+}
+
+export async function getLoxiModelStatus(
+  modelRoot: string,
+  loxiModelRoot?: string,
+): Promise<ModelStatusReport | null> {
+  if (!isTauriEnv()) return null;
+  return tauriInvoke<ModelStatusReport>("loxi_models_status", {
+    modelRoot: modelRoot.trim() || null,
+    loxiModelRoot: loxiModelRoot?.trim() || null,
+  });
+}
+
+export async function startLoxiModelDownload(
+  components: string[],
+  modelRoot: string,
+  loxiModelRoot?: string,
+): Promise<void> {
+  if (!isTauriEnv()) return;
+  await tauriInvoke<void>("loxi_models_download", {
+    components,
+    modelRoot: modelRoot.trim() || null,
+    loxiModelRoot: loxiModelRoot?.trim() || null,
+  });
+}
+
+export async function cancelLoxiModelDownload(): Promise<void> {
+  if (!isTauriEnv()) return;
+  await tauriInvoke<void>("loxi_models_cancel");
+}
+
+export async function onLoxiModelProgress(
+  cb: (p: ModelProgress) => void,
+): Promise<() => void> {
+  if (!isTauriEnv()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<ModelProgress>("loxi-models:progress", (e) => cb(e.payload));
+}
+
+export async function onLoxiModelsFinished(
+  cb: (r: { ok: boolean; error: string | null }) => void,
+): Promise<() => void> {
+  if (!isTauriEnv()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<{ ok: boolean; error: string | null }>("loxi-models:finished", (e) =>
+    cb(e.payload),
+  );
+}
+
 export async function deleteModelComponent(
-  manifestKind: "s3" | "h3",
+  manifestKind: "s3" | "h3" | "wearact" | "loxi",
   componentId: string,
   modelRoot: string,
   h3ModelRoot?: string,
+  wearactModelRoot?: string,
+  loxiModelRoot?: string,
 ): Promise<number> {
   if (!isTauriEnv()) return 0;
   return tauriInvoke<number>("delete_model_component", {
@@ -432,5 +553,7 @@ export async function deleteModelComponent(
     componentId,
     modelRoot: modelRoot.trim() || null,
     h3ModelRoot: h3ModelRoot?.trim() || null,
+    wearactModelRoot: wearactModelRoot?.trim() || null,
+    loxiModelRoot: loxiModelRoot?.trim() || null,
   });
 }

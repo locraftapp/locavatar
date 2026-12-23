@@ -32,6 +32,9 @@
 #include <cuda_runtime.h>
 #ifndef _WIN32
 #include <unistd.h>
+#else
+#include <fcntl.h>
+#include <io.h>
 #endif
 
 using namespace h3;
@@ -1456,6 +1459,10 @@ struct PersistentEngine {
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
     if (argc < 2) {
         std::cerr << "usage: h3_stream_daemon [--daemon | REQUEST1.json [REQUEST2.json ...]]\n";
         return 2;

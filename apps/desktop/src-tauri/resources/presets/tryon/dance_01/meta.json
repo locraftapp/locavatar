@@ -1,0 +1,8 @@
+{
+  "id": "dance_01",
+  "title_zh": "舞蹈室上装换衣 · 粉白粗花呢外套",
+  "title_en": "Studio Dance (Top) · Pink Tweed Jacket",
+  "tag": "Built-in · WearAct Blog",
+  "prompt_en": "Replace the person's top with the pink-and-white tweed collarless jacket in [image1], keeping the person's face, hairstyle, baggy trousers, dance movements, and studio background unchanged.",
+  "prompt_zh": "将视频中人物的上衣替换为[image1]中的粉白粗花呢圆领外套，保持人物面部、发型、宽松长裤、舞蹈动作和舞蹈室背景不变。"
+}

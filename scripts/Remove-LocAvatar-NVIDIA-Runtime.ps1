@@ -1,7 +1,7 @@
 # Optional cleanup for files installed separately from the Tauri/NSIS installer.
 # Run after closing the Beta app and before its uninstaller.
 [CmdletBinding(SupportsShouldProcess)]
-param([string]$InstallDirectory=(Join-Path $env:LOCALAPPDATA 'LocAvatar NVIDIA Beta'))
+param([string]$InstallDirectory=(Join-Path $env:LOCALAPPDATA 'LocAvatar NVIDIA'))
 $ErrorActionPreference = 'Stop'
 $base=[IO.Path]::GetFullPath($InstallDirectory).TrimEnd('\')
 $dir=Join-Path $base 'resources\win-nvidia'

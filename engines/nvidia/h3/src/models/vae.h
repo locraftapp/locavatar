@@ -4,6 +4,7 @@
 #include "core/tensor.h"
 #include "core/ops.h"
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace h3 {

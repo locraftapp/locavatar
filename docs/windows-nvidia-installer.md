@@ -1,73 +1,67 @@
-# LocAvatar NVIDIA Beta：Windows 安装说明
+# LocAvatar NVIDIA `v1.0.0`：Windows 安装与构建说明
 
-内部测试版 0.1.3：Windows x64、RTX 4090（CUDA 12.4 / SM89）。不代表
-RTX 5090、AMD 或其他显卡已经支持。需要兼容的 NVIDIA 官方驱动和
-Microsoft Visual C++ x64 运行库；不随包修改驱动或系统 PATH。
-NSIS 安装器内置 Microsoft WebView2 Evergreen 离线安装程序。主安装器
-是未签名的内部版本；先通过可信渠道核对 SHA-256，不要添加未知签名信任。
+正式版 `v1.0.0`：面向 **Windows 10/11 (x64)** 与 **NVIDIA CUDA 显卡（Ampere `sm_80`/`sm_86`、Ada `sm_89` + `compute_89` PTX 前向兼容 Hopper `sm_90` / Blackwell `sm_120`）**，全链路 **零 Python、零 CUDA Toolkit、零 FFmpeg 外部依赖**，内置全部 4 套原生 C++/CUDA 引擎（**Vidu S3**、**SenseNova-Realita H3**、**WearAct-480p**、**Loxi-Edit**）、**NanoVSR 2×/4×**、**`nv_gpu_probe.exe` 启动硬件检测** 以及 **Higgsfield 内置示例预设**。
+
+- **显卡与驱动**：需要 NVIDIA 官方 Game Ready / Studio 驱动 **550+**（CUDA 12.4+，RTX 50 系列推荐 570+）；**推荐 RTX 4090 / 5090（16–32 GB 显存）**。应用启动时自动探测显卡型号、算力架构、显存与驱动版本，并在低显存（< 16 GB）、Ampere 缺少硬件 FP8、缺失运行库或非 NVIDIA / 旧架构显卡上给出分级警示。
+- **零系统侵入**：NSIS 安装器内置 Microsoft WebView2 Evergreen 离线安装程序与 VC++ x64 运行库，默认安装至 `%LOCALAPPDATA%\LocAvatar NVIDIA`，不修改系统 `PATH`，不随包分发 NVIDIA 驱动。
+- **未签名直发包**：主安装器为未签名构建；下载后请核对发布的 SHA-256 校验值，若弹出 Windows SmartScreen 提示，点击「更多信息 → 仍要运行」即可。
+
+---
 
 ## 安装与首次启动
 
-把 NSIS 安装器、CUDA 运行库 ZIP 和随附的 PowerShell 脚本留在同一目录。
-使用发布时另行核对的两条 SHA-256，从该目录运行：
+从 [GitHub Release `v1.0.0`](https://github.com/locraftapp/locavatar/releases/tag/v1.0.0) 下载以下文件并放入同一目录：
 
-~~~powershell
-.\Install-LocAvatar-NVIDIA.ps1 -InstallerSha256 '<NSIS SHA-256>' -RuntimeSha256 '<runtime ZIP SHA-256>'
-~~~
+1. `LocAvatar NVIDIA_1.0.0_x64-setup.exe`（NSIS 安装器，内置应用、4 大原生引擎、静态 `ffmpeg`/`ffprobe`、VC++ 运行库、WebView2 离线包与 Higgsfield 示例预设）
+2. `LocAvatar-NVIDIA-Runtime-v1.0.0-cu124.zip`（配套的 CUDA 12.4 / cuDNN 9 / LibTorch 2.5.1+cu124 零 Python 运行库）
+3. `Install-LocAvatar-NVIDIA.ps1` 与 `Install-LocAvatar-NVIDIA-Runtime.ps1`（位于本仓库 `scripts/` 目录，或随 Release 下载）
 
-也可先双击 NSIS 安装器，不立即启动 App，再执行以下命令。如果安装时
-选择其他目录，向脚本传入实际的 Beta 安装目录。
+### 方式一：一键校验安装（推荐）
 
-~~~powershell
-.\Install-LocAvatar-NVIDIA-Runtime.ps1 -ArchiveSha256 '<runtime ZIP SHA-256>' -InstallDirectory "$env:LOCALAPPDATA\LocAvatar NVIDIA Beta"
-~~~
+```powershell
+.\Install-LocAvatar-NVIDIA.ps1 `
+  -InstallerSha256 '<LocAvatar NVIDIA_1.0.0_x64-setup.exe 的 SHA-256>' `
+  -RuntimeSha256 '<LocAvatar-NVIDIA-Runtime-v1.0.0-cu124.zip 的 SHA-256>'
+```
 
-默认安装目录为 %LOCALAPPDATA%\LocAvatar NVIDIA Beta。运行库放到 Beta
-安装目录的 resources\win-nvidia，不修改机器级 PATH。运行库安装脚本先
-验证整个归档，再校验每个文件，不接受旧 LocAvatar 的目录。模型、
-生成缓存和其他数据由 Beta 保存到 %APPDATA%\LocAvatar NVIDIA Beta，
-本地后端使用 18894，不连接旧版的 8894。
+### 方式二：双击安装主程序 + 展开运行库
 
-从「开始」菜单启动 LocAvatar NVIDIA Beta。默认人像和原生推理三个
-侧车程序随 App 安装。首启再取得模型，核心视频、TTS 和相关清单
-约 42.5 GB；ASR/VAD 与 NanoVSR 是可选组件。下载固定至官方源的
-30d223fc2caafceb1785193a38465d8ca0ea8bad，各文件下载完成后以 SHA-256
-校验后写入。首次启动的速查不重哈希自行复制的缓存。如已经有合规完整模型，
-可仅在本次启动进程设置 LOCAVATAR_MODEL_ROOT 指向其目录，避免复制。
+1. 双击运行 `LocAvatar NVIDIA_1.0.0_x64-setup.exe`（安装完成后先不启动应用），默认安装至 `%LOCALAPPDATA%\LocAvatar NVIDIA`。
+2. 在同一目录执行运行库安装脚本（若自定义了安装路径，请传入 `-InstallDirectory`）：
 
-~~~powershell
-$engine = Join-Path $env:LOCALAPPDATA 'LocAvatar NVIDIA Beta\resources\win-nvidia'
-& (Join-Path $engine 'Verify-LocAvatar-Models.ps1') -ModelRoot 'D:\my-verified-model-cache'
-& (Join-Path $engine 'Verify-LocAvatar-Models.ps1') -ModelRoot 'D:\my-verified-model-cache' -Voice
-~~~
+```powershell
+.\Install-LocAvatar-NVIDIA-Runtime.ps1 `
+  -ArchiveSha256 '<LocAvatar-NVIDIA-Runtime-v1.0.0-cu124.zip 的 SHA-256>' `
+  -InstallDirectory "$env:LOCALAPPDATA\LocAvatar NVIDIA"
+```
 
-全量校验会读取每一份权重。-Voice 额外校验 VAD/ASR，-Upscale 独立校验
-NanoVSR。报告坏文件时检查并移开对应文件，再从 App 重新下载。内部
-mock 大文件的环境开关在该发行构建中不生效。
+### 启动与模型配置
 
-在「文字」模式下，无麦克风也可使用。不配置 LLM 时，应用走本地固定
-回复模板；语音播报仍需 MOSS TTS。切换到「语音」模式才请求麦克风，
-需另安装 SenseVoice + Silero。出现窗口、海报或 phase=ready 不等于已经
-跑了 NVIDIA 推理；以本地原生媒体回合是否成功为准。
+- 从「开始」菜单启动 **LocAvatar NVIDIA**（本地后端使用端口 `18894`，数据目录为 `%APPDATA%\LocAvatar NVIDIA`，与标准开发版 `8894` 隔离）。
+- 首次启动会自动完成 GPU 硬件与运行库检测，并引导下载核心权重（支持断点续传与 SHA-256 校验）。
+- 若本地已有模型权重，点击「稍后」进入应用，在 **设置 → 模型管理** 分别指定以下目录即可秒扫复用：
+  - Vidu S3：`avatar-mini-int4`（含 MOSS-TTS、可选 SenseVoice ASR / Silero VAD / NanoVSR）
+  - SenseNova-Realita H3：`SenseNova-Realita-V1.0-Comfyui`
+  - WearAct-480p：`wearact-480p-fp8`
+  - Loxi-Edit：`Loxi-Edit-FP8`
+
+---
 
 ## 卸载
 
-关闭 Beta 后运行 Remove-LocAvatar-NVIDIA-Runtime.ps1（可带 -WhatIf
-预览），再在 Windows 已安装应用中卸载 LocAvatar NVIDIA Beta。
-NSIS 不负责后来独立添加的 CUDA 文件；清理脚本仅删除本次登记且 SHA
-仍匹配的运行库。原 LocAvatar、用户文件、模型和 AppData 均保留。
+先关闭 **LocAvatar NVIDIA**，运行 `scripts/Remove-LocAvatar-NVIDIA-Runtime.ps1`（可加 `-WhatIf` 预览）清理配套运行库，再在 Windows「已安装的应用」中卸载 **LocAvatar NVIDIA**。模型权重与 `%APPDATA%\LocAvatar NVIDIA` 用户数据均默认保留。
 
-## 构建和授权边界
+---
 
-~~~powershell
-.\scripts\test-windows-nvidia-package.ps1
-.\scripts\build-windows-nvidia-installer.ps1
-.\scripts\build-windows-nvidia-runtime.ps1 -LibTorchRoot '<LibTorch 2.5.1+cu124>' -FFmpegRoot '<FFmpeg root>' -OutputDirectory '<不含旧归档的私有输出目录>'
-~~~
+## 从源码构建 `v1.0.0` 安装包
 
-先使用 docs/windows-nvidia-engine.md 构建并校验本地 SM89 引擎，同时
-准备 Node/npm、Rust/MSVC 和与 Cargo 锁一致的 ONNX Runtime。默认 NSIS
-输出在 build-win\desktop-installer-cargo\release\bundle\nsis。
-CUDA/cuDNN/LibTorch/FFmpeg 分包用于本机获准测试；它不包含驱动、
-系统字体、用户模型或音视频内容。生产分发前必须核实 Vidu S3 的
-地区与用途授权以及所有组件的再分发条件。本次没有向仓库或公网发布。
+```powershell
+# 一键编译多架构原生 CUDA 引擎（sm_80;sm_86;sm_89 + compute_89 PTX）、前端并打包 NSIS 安装器与配套运行库 ZIP
+.\scripts\build-windows-nvidia-desktop.ps1 -BundleNsis
+```
+
+产出位于 `apps\desktop\src-tauri\target\release\bundle\nsis\`：
+- `LocAvatar NVIDIA_1.0.0_x64-setup.exe`（+ `.sha256`）
+- `LocAvatar-NVIDIA-Runtime-v1.0.0-cu124.zip`（+ `.sha256`）
+
+详细打包规范与零依赖验收清单请参阅 [AGENTS.md](../AGENTS.md)。
