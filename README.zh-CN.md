@@ -5,7 +5,7 @@
 **本地视频生成 · S3 与 H3 语音数字人、WearAct 虚拟换衣、Loxi-Edit 角色替换**
 
 [![Product](https://img.shields.io/badge/官网-locraft.app%2Fzh--cn%2Flocavatar-087db7.svg)](https://locraft.app/zh-cn/locavatar/)
-[![Platform](https://img.shields.io/badge/Platform-Linux%20%26%20Windows%20(CUDA)-blue.svg)](#windows-桌面应用)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%26%20Windows%20(CUDA%20%2F%20AMD%20ROCm)-blue.svg)](#windows-桌面应用)
 [![Windows](https://img.shields.io/badge/Windows-Supported-0078d4.svg)](#windows-桌面应用)
 [![Vidu S3](https://img.shields.io/badge/HF-vidu--s3--avatar--mini--int4-yellow.svg)](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)
 [![H3 Realtime](https://img.shields.io/badge/HF-h3--realtime-purple.svg)](https://huggingface.co/locraftapp/h3-realtime)
@@ -215,7 +215,71 @@ npm install
 npm run tauri dev
 ```
 
-如需构建可分发的 Windows NSIS 安装包，请参阅 [docs/windows-nvidia-installer.md](docs/windows-nvidia-installer.md) 与 [apps/desktop/README.md](apps/desktop/README.md)。
+如需构建可分发的 Windows NSIS 安装包，请参阅 [docs/windows-nvidia-installer.md](docs/windows-nvidia-installer.md)、[AGENTS.md](AGENTS.md) 与 [apps/desktop/README.md](apps/desktop/README.md)。
+
+</details>
+
+### AMD ROCm Windows 桌面应用（`v1.0.0` · 零 Python 一体化安装包）
+
+面向 **AMD RDNA 3 / 3.5 显卡的 Windows 10/11（x64）电脑**，**LocAvatar AMD（`v1.0.0`）** 现提供**单文件自包含 NSIS 安装程序（`LocAvatar AMD_1.0.0_x64-setup.exe`，约 168 MB）**，无需在目标机编译代码、无需安装 ROCm SDK、Python 或 FFmpeg，即可全本地跑通 4 大核心模型：
+
+- **4 大模型全原生零 Python 运行**：**Vidu S3**（`vidu_generate.exe`）、**SenseNova-Realita H3**（纯 Rust 原生 `h3_native` + `h3_stream_daemon.exe`，**彻底告别 Python**）、**WearAct-480p**（`wearact_native.exe`）、**Loxi-Edit**（`loxi_native.exe`）与 **NanoVSR 2×/4×** 实时超分。
+- **多架构 RDNA 3 / 3.5 Fat Binary（`gfx1100;gfx1101;gfx1102;gfx1151`）**：单包同时覆盖 **RX 7600–7900 XTX**、**Radeon PRO W7500–W7900** 以及 **Ryzen AI Max（Radeon 8050S / 8060S）**，并内置 ROCm 6.2 最小运行库、RDNA 3/3.5 Tensile 内核、静态版 `ffmpeg`/`ffprobe` 与 VC++ 运行库。
+- **启动期硬件架构 / 显存 / 驱动自动检测与分级警示**：内置 `amd_gpu_probe.exe` 启动即探测显卡型号、GCN 架构、可用显存与 HIP 状态，对显存受限（< 16 GB）或不支持的硬件（RDNA 2、RDNA 4、NVIDIA/Intel 或未装 Adrenalin 驱动）给出清晰中英文提示。
+- **开箱即用内置示例**：内置 **WearAct（`dance_01` 舞蹈室上装换衣）** 与 **Loxi-Edit（Higgsfield `05_fashion_walk` 都市时尚走秀换人）** 示例素材，配齐权重后即可一键实测。
+
+#### AMD Windows 应用实测界面（中文）
+
+| 实时数字人（`Vidu S3 / Realita H3`） | 实时换衣（`WearAct-480p` · AMD 8060S 实测生成） |
+| :---: | :---: |
+| <img src="docs/images/desktop-amd-avatar-zh.png" alt="LocAvatar AMD Windows 桌面应用 - 实时数字人（中文）" width="440" /> | <img src="docs/images/desktop-amd-tryon-zh.png" alt="LocAvatar AMD Windows 桌面应用 - 实时换衣（中文）" width="440" /> |
+| **实时换人（`Loxi-Edit` · AMD 8060S 实测生成）** | **模型管理与 AMD 显卡架构检测（`设置 → 模型管理`）** |
+| <img src="docs/images/desktop-amd-swap-zh.png" alt="LocAvatar AMD Windows 桌面应用 - 实时换人（中文）" width="440" /> | <img src="docs/images/desktop-amd-models-zh.png" alt="LocAvatar AMD Windows 桌面应用 - 模型管理（中文）" width="440" /> |
+
+<details>
+<summary><strong>展开查看英文界面截图（AMD Windows App English UI）</strong></summary>
+
+| Live Avatar (`Vidu S3 / Realita H3`) | Live Try-On (`WearAct-480p` · Real AMD 8060S Output) |
+| :---: | :---: |
+| <img src="docs/images/desktop-amd-avatar-en.png" alt="LocAvatar AMD Windows App - Live Avatar (EN)" width="440" /> | <img src="docs/images/desktop-amd-tryon-en.png" alt="LocAvatar AMD Windows App - Live Try-On WearAct (EN)" width="440" /> |
+| **Live Swap (`Loxi-Edit` · Real AMD 8060S Output)** | **Model Management & AMD GPU Detection (`Settings → Models`)** |
+| <img src="docs/images/desktop-amd-swap-en.png" alt="LocAvatar AMD Windows App - Live Swap Loxi-Edit (EN)" width="440" /> | <img src="docs/images/desktop-amd-models-en.png" alt="LocAvatar AMD Windows App - Model Management (EN)" width="440" /> |
+
+</details>
+
+#### AMD 显卡架构支持与启动检测分级
+
+| 架构代号 | 典型支持显卡 | 显存 / 统一内存 | 启动检测状态与推荐运行模型 |
+| --- | --- | --- | --- |
+| **`gfx1151`**（RDNA 3.5） | Ryzen AI Max（`Radeon 8060S / 8050S`） | 显存池 ≥ 16 GB（推荐 32–96 GB） | **完全支持** — 全部 4 大模型（`Vidu S3`、`Realita H3`、`WearAct-480p`、`Loxi-Edit`） |
+| **`gfx1100`**（RDNA 3） | RX 7900 XTX（24 GB）、RX 7900 XT（20 GB）、RX 7900 GRE（16 GB）、PRO W7900 / W7800 | 16–48 GB | **完全支持** — 全部 4 大模型 |
+| **`gfx1101`**（RDNA 3） | RX 7800 XT（16 GB）、PRO W7700（16 GB）、RX 7700 XT（12 GB） | 12–16 GB | 16 GB：**完全支持** · 12 GB：**显存受限提示**（推荐优先使用 `Loxi-Edit` / `WearAct`） |
+| **`gfx1102`**（RDNA 3） | RX 7600 XT（16 GB）、RX 7600（8 GB） | 8–16 GB | 16 GB：**完全支持** · 8 GB：**显存受限提示**（可流畅运行 `Loxi-Edit` 约 8.2 GiB，S3/H3 可能显存不足） |
+| **`gfx1030` / `gfx12xx` / 非 AMD** | RX 6000（RDNA 2）、RX 9000（RDNA 4）、NVIDIA / Intel | — | **不兼容警示**（RDNA 2 缺少 WMMA 指令；RDNA 4 需 ROCm 6.4+；NVIDIA 显卡请改用 CUDA 专版） |
+
+#### 安装与使用说明（AMD Windows `v1.0.0`）
+
+1. **安装显卡驱动**：确认 Windows 10/11（x64）已安装最新 **AMD Software: Adrenalin Edition** 官方驱动。无需安装 ROCm SDK、Python 或 FFmpeg。
+2. **一键安装应用**：双击运行 `LocAvatar AMD_1.0.0_x64-setup.exe`（未签名直发包，若弹出 Windows SmartScreen 提示，核对 SHA-256 后点击「更多信息 → 仍要运行」即可）。默认安装至 `%LOCALAPPDATA%\LocAvatar AMD`，不修改系统 `PATH`。
+3. **下载或指定模型权重**：从「开始」菜单启动 **LocAvatar AMD**。
+   - 首次使用可在首启引导或「设置 → 模型管理」中在线下载所需权重（支持断点续传与 SHA-256 校验）。
+   - 若本地已有模型目录，点「稍后」进入应用并在「设置 → 模型管理」分别指定 `avatar-mini-int4`、`SenseNova-Realita-V1.0-Comfyui`、`wearact-480p-fp8` 与 `Loxi-Edit-FP8` 目录即可秒扫复用。
+4. **四大功能快速上手**：
+   - **实时数字人（`Vidu S3` / `Realita H3`）**：左上角自由切换模型，上传任意人像（或使用默认人像），选择短边尺寸（`288`–`768`，可勾选 `2× 超分`）与本地 MOSS 音色/声音克隆，即可在「文字」或「语音」模式实时对话（也可在「设置 → LLM 接口」接入任意 OpenAI 兼容大模型）。
+   - **实时换衣（`WearAct-480p`）**：切换至顶栏「实时换衣」，直接点选内置的 **舞蹈室上装换衣（`dance_01`）** 示例或上传自定义视频与服装图，点击「开始实时换衣」即可本地生成并对比播放。
+   - **实时换人（`Loxi-Edit`）**：切换至顶栏「实时换人」，直接点选内置的 **Higgsfield 都市时尚走秀（`05_fashion_walk`）** 示例或上传自定义视频与目标人物图，点击「开始实时换人」即可本地生成并对比播放。
+
+<details>
+<summary><strong>从源码一键打包 AMD Windows NSIS 安装包（PowerShell）</strong></summary>
+
+```powershell
+# 自动编译全部 4 个多架构 RDNA 3/3.5 引擎（gfx1100;gfx1101;gfx1102;gfx1151），
+# 暂存最小 ROCm 6.2 DLL + Tensile 内核 + 静态 FFmpeg/FFprobe + VC++ 运行库，
+# 输出 apps\desktop\src-tauri\target\release\bundle\nsis\LocAvatar AMD_1.0.0_x64-setup.exe
+.\scripts\build-windows-amd-desktop.ps1 -BundleNsis
+```
+
+完整 Windows 安装包打包规范与避坑指南（含面向 NVIDIA Windows 环境的打包方案），请参阅 [AGENTS.md](AGENTS.md)。
 
 </details>
 

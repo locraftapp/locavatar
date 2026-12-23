@@ -5,7 +5,7 @@
 **Local video generation · S3 and H3 voice avatars, WearAct virtual try-on and Loxi-Edit character swap**
 
 [![Product](https://img.shields.io/badge/Website-locraft.app%2Flocavatar-087db7.svg)](https://locraft.app/locavatar/)
-[![Platform](https://img.shields.io/badge/Platform-Linux%20%26%20Windows%20(CUDA)-blue.svg)](#windows-desktop-app)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%26%20Windows%20(CUDA%20%2F%20AMD%20ROCm)-blue.svg)](#windows-desktop-app)
 [![Windows](https://img.shields.io/badge/Windows-Supported-0078d4.svg)](#windows-desktop-app)
 [![Vidu S3](https://img.shields.io/badge/HF-vidu--s3--avatar--mini--int4-yellow.svg)](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)
 [![H3 Realtime](https://img.shields.io/badge/HF-h3--realtime-purple.svg)](https://huggingface.co/locraftapp/h3-realtime)
@@ -215,7 +215,71 @@ npm install
 npm run tauri dev
 ```
 
-For building the Windows NSIS installer and runtime bundle, see [docs/windows-nvidia-installer.md](docs/windows-nvidia-installer.md) and [apps/desktop/README.md](apps/desktop/README.md).
+For building the Windows NSIS installer and runtime bundle, see [docs/windows-nvidia-installer.md](docs/windows-nvidia-installer.md), [AGENTS.md](AGENTS.md), and [apps/desktop/README.md](apps/desktop/README.md).
+
+</details>
+
+### AMD ROCm Windows Desktop App (`v1.0.0` · Zero-Python All-in-One Installer)
+
+On **Windows 10/11 (x64) with AMD RDNA 3 / 3.5 GPUs**, **LocAvatar AMD (`v1.0.0`)** ships as a **single self-contained NSIS installer (`LocAvatar AMD_1.0.0_x64-setup.exe`, ~168 MB)** that runs all 4 core models **100% locally with zero Python, zero ROCm SDK, and zero FFmpeg setup** on target machines:
+
+- **All 4 Models Native on AMD HIP/ROCm**: **Vidu S3** (`vidu_generate.exe`), **SenseNova-Realita H3** (pure-Rust `h3_native` + `h3_stream_daemon.exe`, **zero Python**), **WearAct-480p** (`wearact_native.exe`), **Loxi-Edit** (`loxi_native.exe`), plus **NanoVSR 2×/4×** super-resolution.
+- **Multi-Architecture RDNA 3 / 3.5 Fat Binary (`gfx1100;gfx1101;gfx1102;gfx1151`)**: Covers desktop & workstation **RX 7600–7900 XTX**, **Radeon PRO W7500–W7900**, and **Ryzen AI Max (Radeon 8050S / 8060S)**, with minimal ROCm 6.2 DLLs, RDNA 3/3.5 Tensile kernels, static FFmpeg/FFprobe, and VC++ runtimes bundled inside the installer.
+- **Startup Hardware Probe & Graded Warnings**: Automatically detects GPU model, GCN architecture, VRAM, and HIP runtime readiness via `amd_gpu_probe.exe`, warning users cleanly on low-VRAM (< 16 GB) or unsupported hardware (RDNA 2, RDNA 4, NVIDIA, Intel, or missing Adrenalin driver).
+- **Built-in Demo Presets**: Ships with ready-to-run **WearAct (`dance_01`)** and **Loxi-Edit (Higgsfield `05_fashion_walk`)** presets so you can test live try-on and character swap immediately after downloading model weights.
+
+#### AMD Windows App Live Screenshots (English)
+
+| Live Avatar (`Vidu S3 / Realita H3`) | Live Try-On (`WearAct-480p` · Real AMD 8060S Output) |
+| :---: | :---: |
+| <img src="docs/images/desktop-amd-avatar-en.png" alt="LocAvatar AMD Windows App - Live Avatar (EN)" width="440" /> | <img src="docs/images/desktop-amd-tryon-en.png" alt="LocAvatar AMD Windows App - Live Try-On WearAct (EN)" width="440" /> |
+| **Live Swap (`Loxi-Edit` · Real AMD 8060S Output)** | **Model Management & AMD GPU Detection (`Settings → Models`)** |
+| <img src="docs/images/desktop-amd-swap-en.png" alt="LocAvatar AMD Windows App - Live Swap Loxi-Edit (EN)" width="440" /> | <img src="docs/images/desktop-amd-models-en.png" alt="LocAvatar AMD Windows App - Model Management (EN)" width="440" /> |
+
+<details>
+<summary><strong>View Chinese UI Screenshots (AMD Windows 桌面应用中文实测界面)</strong></summary>
+
+| 实时数字人（`Vidu S3 / Realita H3`） | 实时换衣（`WearAct-480p` · AMD 8060S 实测生成） |
+| :---: | :---: |
+| <img src="docs/images/desktop-amd-avatar-zh.png" alt="LocAvatar AMD Windows 桌面应用 - 实时数字人（中文）" width="440" /> | <img src="docs/images/desktop-amd-tryon-zh.png" alt="LocAvatar AMD Windows 桌面应用 - 实时换衣（中文）" width="440" /> |
+| **实时换人（`Loxi-Edit` · AMD 8060S 实测生成）** | **模型管理与 AMD 显卡架构检测（`设置 → 模型管理`）** |
+| <img src="docs/images/desktop-amd-swap-zh.png" alt="LocAvatar AMD Windows 桌面应用 - 实时换人（中文）" width="440" /> | <img src="docs/images/desktop-amd-models-zh.png" alt="LocAvatar AMD Windows 桌面应用 - 模型管理（中文）" width="440" /> |
+
+</details>
+
+#### Supported AMD Hardware & Compatibility Matrix
+
+| Architecture | Representative GPUs | VRAM / Unified Memory | Startup Status & Recommended Models |
+| --- | --- | --- | --- |
+| **`gfx1151`** (RDNA 3.5) | Ryzen AI Max (`Radeon 8060S / 8050S`) | ≥ 16 GB GPU Pool (32–96 GB recommended) | **Supported** — All 4 models (`Vidu S3`, `Realita H3`, `WearAct-480p`, `Loxi-Edit`) |
+| **`gfx1100`** (RDNA 3) | RX 7900 XTX (24 GB), RX 7900 XT (20 GB), RX 7900 GRE (16 GB), PRO W7900 / W7800 | 16–48 GB | **Supported** — All 4 models |
+| **`gfx1101`** (RDNA 3) | RX 7800 XT (16 GB), PRO W7700 (16 GB), RX 7700 XT (12 GB) | 12–16 GB | 16 GB: **Supported** · 12 GB: **Limited VRAM warning** (`Loxi-Edit` / `WearAct` recommended) |
+| **`gfx1102`** (RDNA 3) | RX 7600 XT (16 GB), RX 7600 (8 GB) | 8–16 GB | 16 GB: **Supported** · 8 GB: **Limited VRAM warning** (`Loxi-Edit` ~8.2 GiB fits; S3/H3 may OOM) |
+| **`gfx1030` / `gfx12xx` / Non-AMD** | RX 6000 (RDNA 2), RX 9000 (RDNA 4), NVIDIA / Intel | — | **Unsupported warning** shown at startup (RDNA 2 lacks WMMA; RDNA 4 needs ROCm 6.4+; NVIDIA uses CUDA edition) |
+
+#### How to Install & Use (AMD Windows `v1.0.0`)
+
+1. **Install the Driver**: Ensure Windows 10/11 (x64) has an up-to-date **AMD Software: Adrenalin Edition** driver installed. No ROCm SDK, Python, or FFmpeg installation is required.
+2. **Run the Installer**: Double-click `LocAvatar AMD_1.0.0_x64-setup.exe` (unsigned direct build — if Windows SmartScreen prompts, click **More info → Run anyway** after verifying SHA-256). Install finishes in `%LOCALAPPDATA%\LocAvatar AMD` without modifying system `PATH`.
+3. **Download or Link Models**: Launch **LocAvatar AMD** from the Start Menu.
+   - First-time users can download required core weights directly from the startup screen or **Settings → Models** (resumable SHA-256 verified downloads).
+   - If you already downloaded weights locally, click **Later** and point **Settings → Models** to your existing `avatar-mini-int4`, `SenseNova-Realita-V1.0-Comfyui`, `wearact-480p-fp8`, and `Loxi-Edit-FP8` folders.
+4. **Use the 4 Local Features**:
+   - **Live Avatar (`Vidu S3` / `Realita H3`)**: Pick the video model in the top-left selector, upload a portrait (or keep the default), choose output short side (`288`–`768`, optional `2× SR`), pick/clone a local MOSS-TTS voice, and chat in **Text** or **Voice** mode (or connect any OpenAI-compatible LLM in **Settings → LLM APIs**).
+   - **Live Try-On (`WearAct-480p`)**: Switch to the **Live Try-On** tab, select the built-in **Studio Dance (`dance_01`)** preset or upload your own driving video + garment image, then click **Start Live Try-On**.
+   - **Live Swap (`Loxi-Edit`)**: Switch to the **Live Swap** tab, select the built-in **Higgsfield · Urban Style Walk (`05_fashion_walk`)** preset or upload a driving video + target character image, then click **Start Live Swap**.
+
+<details>
+<summary><strong>Build the AMD Windows NSIS Installer from Source (PowerShell)</strong></summary>
+
+```powershell
+# Builds all 4 multi-arch RDNA 3/3.5 engines (gfx1100;gfx1101;gfx1102;gfx1151),
+# stages minimal ROCm 6.2 DLLs + Tensile kernels + static FFmpeg/FFprobe + VC++ DLLs,
+# and produces apps\desktop\src-tauri\target\release\bundle\nsis\LocAvatar AMD_1.0.0_x64-setup.exe
+.\scripts\build-windows-amd-desktop.ps1 -BundleNsis
+```
+
+For full Windows NSIS packaging notes (also applicable to NVIDIA Windows builds), see [AGENTS.md](AGENTS.md).
 
 </details>
 
