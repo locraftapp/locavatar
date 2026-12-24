@@ -346,7 +346,7 @@ export function App() {
     <div className="demo-shell">
       {/* Minimal Web-Demo-style Top Bar (doubles as Tauri frameless title bar) */}
       <header
-        className="live-bar"
+        className={`live-bar${isTauriEnv() && platform.os === "macos" ? " is-macos" : ""}`}
         data-tauri-drag-region
         onMouseDown={(e) => {
           const target = e.target as HTMLElement;

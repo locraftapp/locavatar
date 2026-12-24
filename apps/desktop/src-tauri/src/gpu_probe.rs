@@ -873,17 +873,45 @@ pub fn probe_hardware(
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Apple Silicon".to_string());
+        let mem_bytes = Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let summary = if mem_bytes > 0 {
+            format!("{} · {} Unified", brand, format_gib(mem_bytes))
+        } else {
+            brand.clone()
+        };
+        let (hw_status, warn_zh, warn_en) = if mem_bytes > 0 && mem_bytes < RECOMMENDED_VRAM_BYTES {
+            (
+                "limited_vram".to_string(),
+                Some(format!(
+                    "检测到 {}（{} 统一内存），低于推荐的 16 GB：可运行 Loxi-Edit 与 WearAct，运行 Vidu-S3 / Realita H3 时建议使用 Q4 量化并关闭其他大型应用。",
+                    brand,
+                    format_gib(mem_bytes)
+                )),
+                Some(format!(
+                    "Detected {} ({} unified memory), below recommended 16 GB: Loxi-Edit and WearAct should run; prefer Q4 weights for Vidu-S3 / Realita H3.",
+                    brand,
+                    format_gib(mem_bytes)
+                )),
+            )
+        } else {
+            ("supported".to_string(), None, None)
+        };
         return HardwareProbeResult {
-            gpu_summary: brand,
-            recommended_backend: "Apple Silicon (Metal)".to_string(),
+            gpu_summary: summary,
+            recommended_backend: "Apple Silicon (MLX Metal)".to_string(),
             gpu_vendor: "apple".to_string(),
             gpu_arch: std::env::consts::ARCH.to_string(),
-            vram_total_bytes: 0,
-            hip_runtime_ready: false,
-            hardware_status: "supported".to_string(),
-            hardware_warning_zh: None,
-            hardware_warning_en: None,
-            supported_arches: Vec::new(),
+            vram_total_bytes: mem_bytes,
+            hip_runtime_ready: true,
+            hardware_status: hw_status,
+            hardware_warning_zh: warn_zh,
+            hardware_warning_en: warn_en,
+            supported_arches: vec!["arm64-mlx".to_string()],
         };
     }
 

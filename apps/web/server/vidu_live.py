@@ -214,6 +214,22 @@ class SileroVad:
 
 def detect_gpu_profile(engine_path):
     """Select native worker cache flags and default portrait size for the local GPU."""
+    import platform
+    if platform.system() == "Darwin":
+        mem_gib = 0.0
+        try:
+            proc = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=5)
+            if proc.returncode == 0 and proc.stdout.strip():
+                mem_gib = int(proc.stdout.strip()) / (1024 ** 3)
+        except Exception:
+            pass
+        return {
+            "compute": "apple_mlx",
+            "vram_gib": round(mem_gib, 1),
+            "mxfp8_supported": False,
+            "flags": [],
+            "default_size": "288x2",
+        }
     info = {}
     validator = Path(engine_path).with_name("vidu_validate")
     if validator.is_file():

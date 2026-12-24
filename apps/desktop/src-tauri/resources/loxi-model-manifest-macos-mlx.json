@@ -1,0 +1,48 @@
+{
+  "schema": 1,
+  "repo": "locraftapp/loxi-edit-mlx",
+  "revision": "60f085d7583a6ddbf71cf992f3cd4ba92f652494",
+  "generated_at": "2026-12-24T00:01:00.480847+00:00",
+  "variant": "mlx-int8-g64",
+  "total_bytes": 3192031926,
+  "components": [
+    {
+      "id": "loxi_core",
+      "label": "Loxi-Edit Swift MLX INT8 + Wan2.1 VAE / LightVAE",
+      "required": true,
+      "size_bytes": 3192031926,
+      "files": [
+        {
+          "path": "loxi_high_mlx_int8_g64.safetensors",
+          "size": 1461061400,
+          "sha256": "b060de954de3559999df183480983a1bff44e867d0c52e9e9793a65ee18bdca8"
+        },
+        {
+          "path": "loxi_low_mlx_int8_g64.safetensors",
+          "size": 1461061399,
+          "sha256": "0f3df56991b803144f0030d9546e19a2eb2b4cb832f06badc7601ca44dc85a65"
+        },
+        {
+          "path": "lightvaew2_1_bf16.safetensors",
+          "size": 16090518,
+          "sha256": "b0684f7e4099d2c0f4799502230737596d290631c2f5a7d8491149fea0532f7c"
+        },
+        {
+          "path": "wan21_vae_bf16.safetensors",
+          "size": 253806246,
+          "sha256": "a506bb08599a262f843f9c13c9a8c17e4ebdb07cc0e3612e19f79f29f9db1669"
+        },
+        {
+          "path": "LICENSE",
+          "size": 11357,
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+        },
+        {
+          "path": "THIRD_PARTY_NOTICES.md",
+          "size": 1006,
+          "sha256": "45853214c65ba14e5f694a509a53fadfca08a544f885a81e92aa2a6ad2243a57"
+        }
+      ]
+    }
+  ]
+}

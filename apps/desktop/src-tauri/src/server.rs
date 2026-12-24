@@ -193,8 +193,9 @@ impl NativeEngineState {
 
     pub fn video_engine_catalog(&self) -> Vec<VideoEngineOption> {
         let s3_binary = self.paths.engine_path.is_file();
-        let s3_models = self.paths.model_root.join("avatar-mini-int4.json").is_file()
-            && self.paths.model_root.join("diffusion_models").is_dir();
+        let s3_models = (self.paths.model_root.join("avatar-mini-int4.json").is_file()
+            && self.paths.model_root.join("diffusion_models").is_dir())
+            || crate::models::vidu_s3_mlx_core_ready(&self.paths.model_root);
         let s3_available = s3_binary && s3_models;
         let s3_reason = if s3_available {
             None
@@ -311,17 +312,35 @@ impl NativeEngineState {
                 .h3_engine_path
                 .clone()
                 .filter(|p| p.is_file())
-                .ok_or_else(|| "h3_stream_daemon binary not found; configure its path in Settings → Engine.".to_string())?;
+                .ok_or_else(|| "H3 engine binary not found; configure its path in Settings → Engine.".to_string())?;
+            let is_mlx_worker = cfg!(target_os = "macos")
+                || daemon_bin
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains("h3_live_worker"));
             return tokio::task::spawn_blocking(move || {
-                NativeWorker::spawn_h3_native(
-                    &daemon_bin,
-                    &paths.h3_model_root,
-                    &image,
-                    &paths.work_dir,
-                    dims.0,
-                    dims.1,
-                    scale,
-                )
+                if is_mlx_worker {
+                    NativeWorker::spawn_h3_mlx(
+                        &daemon_bin,
+                        &paths.h3_model_root,
+                        &paths.model_root,
+                        &image,
+                        &paths.work_dir,
+                        dims.0,
+                        dims.1,
+                        scale,
+                    )
+                } else {
+                    NativeWorker::spawn_h3_native(
+                        &daemon_bin,
+                        &paths.h3_model_root,
+                        &image,
+                        &paths.work_dir,
+                        dims.0,
+                        dims.1,
+                        scale,
+                    )
+                }
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -1053,6 +1072,14 @@ fn resolve_ffmpeg_exe() -> String {
             return win_default.to_string_lossy().to_string();
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        for cand in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+            if Path::new(cand).is_file() {
+                return cand.to_string();
+            }
+        }
+    }
     "ffmpeg".to_string()
 }
 
@@ -1156,6 +1183,9 @@ async fn apply_nanovsr_to_mp4(
         .max(1);
 
     let mut vsr = tokio::process::Command::new(vsr_bin);
+    if vsr_bin.file_name().and_then(|s| s.to_str()).is_some_and(|n| n == "locavatar-mlx") {
+        vsr.arg("nanovsr_upscale");
+    }
     vsr.arg(&ckpt)
         .arg(&in_rgb)
         .arg(&out_rgb)
@@ -1166,6 +1196,11 @@ async fn apply_nanovsr_to_mp4(
         .arg("12");
     if let Some(engine_dir) = vsr_bin.parent() {
         let mut paths = vec![engine_dir.to_path_buf()];
+        #[cfg(target_os = "macos")]
+        {
+            paths.push(Path::new("/opt/homebrew/bin").to_path_buf());
+            paths.push(Path::new("/usr/local/bin").to_path_buf());
+        }
         if let Some(existing) = std::env::var_os("PATH") {
             paths.extend(std::env::split_paths(&existing));
         }
@@ -1417,11 +1452,19 @@ async fn handle_tryon_status(State(st): State<Arc<NativeEngineState>>) -> Respon
     Json(serde_json::json!({
         "available": available,
         "busy": st.tryon_busy.load(Ordering::Relaxed),
-        "engine_name": "WearAct-480p (FP8 + LightVAE)",
+        "engine_name": if cfg!(target_os = "macos") {
+            "WearAct-480p (Swift MLX Q4 + LightVAE)"
+        } else {
+            "WearAct-480p (FP8 + LightVAE)"
+        },
         "models": [
             {
                 "id": "wearact-480p",
-                "name": "WearAct-480p (FP8 + LightVAE)",
+                "name": if cfg!(target_os = "macos") {
+                    "WearAct-480p (Swift MLX Q4 + LightVAE)"
+                } else {
+                    "WearAct-480p (FP8 + LightVAE)"
+                },
                 "available": available
             }
         ],
@@ -1553,7 +1596,15 @@ async fn handle_tryon_run(
     st.tryon_busy.store(true, Ordering::Relaxed);
     let wearact_bin = st.paths.wearact_engine_path.clone().expect("wearact_ready checked");
     let root = &st.paths.wearact_model_root;
-    let dit_p = root.join("wearact-480p-fp8-e4m3.safetensors");
+    let dit_p = [
+        "wearact-480p-mlx-int4-g64.safetensors",
+        "wearact-480p-mlx-int8-g64.safetensors",
+        "wearact-480p-fp8-e4m3.safetensors",
+    ]
+    .iter()
+    .map(|f| root.join(f))
+    .find(|p| p.is_file())
+    .unwrap_or_else(|| root.join("wearact-480p-fp8-e4m3.safetensors"));
     let enc_p = root.join("wan22_vae_encoder_bf16.safetensors");
     let dec_p = root.join("lightvae_wan22_64ch_decoder.safetensors");
     let preset_cond_p = st.paths.presets_dir.as_ref().and_then(|base| {
@@ -1572,8 +1623,16 @@ async fn handle_tryon_run(
     let cond_p = preset_cond_p.unwrap_or_else(|| root.join("default_cond.safetensors"));
 
     let mut cmd = tokio::process::Command::new(&wearact_bin);
+    if wearact_bin.file_name().and_then(|s| s.to_str()).is_some_and(|n| n == "locavatar-mlx") {
+        cmd.arg("wearact_native");
+    }
     if let Some(engine_dir) = wearact_bin.parent() {
         let mut paths = vec![engine_dir.to_path_buf()];
+        #[cfg(target_os = "macos")]
+        {
+            paths.push(Path::new("/opt/homebrew/bin").to_path_buf());
+            paths.push(Path::new("/usr/local/bin").to_path_buf());
+        }
         if let Some(existing) = std::env::var_os("PATH") {
             paths.extend(std::env::split_paths(&existing));
         }
@@ -1677,7 +1736,9 @@ async fn handle_swap_status(State(st): State<Arc<NativeEngineState>>) -> Respons
             let s = p.to_string_lossy().to_ascii_lowercase();
             s.contains("win-amd") || s.contains("windows-amd")
         });
-    let engine_name = if is_amd {
+    let engine_name = if cfg!(target_os = "macos") {
+        "Loxi-Edit (Swift MLX Q8 + Wan2.1 LightVAE)"
+    } else if is_amd {
         "Loxi-Edit (FP8 + AMD HIP WMMA)"
     } else {
         "Loxi-Edit (FP8 + NVIDIA CUDA)"
@@ -1689,7 +1750,11 @@ async fn handle_swap_status(State(st): State<Arc<NativeEngineState>>) -> Respons
         "models": [
             {
                 "id": "loxi-edit-fp8",
-                "name": "Loxi-Edit (FP8 + Wan2.1 LightVAE)",
+                "name": if cfg!(target_os = "macos") {
+                    "Loxi-Edit (Swift MLX Q8 + Wan2.1 LightVAE)"
+                } else {
+                    "Loxi-Edit (FP8 + Wan2.1 LightVAE)"
+                },
                 "available": available
             }
         ],
@@ -1823,8 +1888,24 @@ async fn handle_swap_run(
     st.swap_busy.store(true, Ordering::Relaxed);
     let loxi_bin = st.paths.loxi_engine_path.clone().expect("loxi_ready checked");
     let root = &st.paths.loxi_model_root;
-    let high_p = root.join("loxi_high_fp8_e4m3.safetensors");
-    let low_p = root.join("loxi_low_fp8_e4m3.safetensors");
+    let high_p = [
+        "loxi_high_mlx_int8_g64.safetensors",
+        "loxi_high_mlx_int4_g64.safetensors",
+        "loxi_high_fp8_e4m3.safetensors",
+    ]
+    .iter()
+    .map(|f| root.join(f))
+    .find(|p| p.is_file())
+    .unwrap_or_else(|| root.join("loxi_high_fp8_e4m3.safetensors"));
+    let low_p = [
+        "loxi_low_mlx_int8_g64.safetensors",
+        "loxi_low_mlx_int4_g64.safetensors",
+        "loxi_low_fp8_e4m3.safetensors",
+    ]
+    .iter()
+    .map(|f| root.join(f))
+    .find(|p| p.is_file())
+    .unwrap_or_else(|| root.join("loxi_low_fp8_e4m3.safetensors"));
     let full_vae = root.join("wan21_vae_bf16.safetensors");
     let light_vae = root.join("lightvaew2_1_bf16.safetensors");
     let enc_p = if light_vae.is_file() { light_vae.clone() } else { full_vae.clone() };
@@ -1837,8 +1918,16 @@ async fn handle_swap_run(
     };
 
     let mut cmd = tokio::process::Command::new(&loxi_bin);
+    if loxi_bin.file_name().and_then(|s| s.to_str()).is_some_and(|n| n == "locavatar-mlx") {
+        cmd.arg("loxi_native");
+    }
     if let Some(engine_dir) = loxi_bin.parent() {
         let mut paths = vec![engine_dir.to_path_buf()];
+        #[cfg(target_os = "macos")]
+        {
+            paths.push(Path::new("/opt/homebrew/bin").to_path_buf());
+            paths.push(Path::new("/usr/local/bin").to_path_buf());
+        }
         if let Some(existing) = std::env::var_os("PATH") {
             paths.extend(std::env::split_paths(&existing));
         }

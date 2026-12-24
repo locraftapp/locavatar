@@ -5,8 +5,9 @@
 **Local video generation · S3 and H3 voice avatars, WearAct virtual try-on and Loxi-Edit character swap**
 
 [![Product](https://img.shields.io/badge/Website-locraft.app%2Flocavatar-087db7.svg)](https://locraft.app/locavatar/)
-[![Platform](https://img.shields.io/badge/Platform-Linux%20%26%20Windows%20(CUDA)-blue.svg)](#windows-desktop-app)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%26%20Windows%20(CUDA)%20%26%20macOS%20(MLX)-blue.svg)](#windows-desktop-app)
 [![Windows](https://img.shields.io/badge/Windows-Supported-0078d4.svg)](#windows-desktop-app)
+[![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20(Swift%20MLX)-blue.svg)](#macos-apple-silicon-desktop-app)
 [![Vidu S3](https://img.shields.io/badge/HF-vidu--s3--avatar--mini--int4-yellow.svg)](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)
 [![H3 Realtime](https://img.shields.io/badge/HF-h3--realtime-purple.svg)](https://huggingface.co/locraftapp/h3-realtime)
 [![WearAct-480p](https://img.shields.io/badge/HF-wearact--480p--fp8-10b981.svg)](https://huggingface.co/locraftapp/wearact-480p-fp8)
@@ -259,6 +260,77 @@ For detailed packaging steps, verification gates, and uninstall instructions, se
 
 </details>
 
+## macOS Apple Silicon Desktop App
+
+On **macOS 14+ (Apple Silicon M-series)**, **LocAvatar (`LocAvatar_1.0.0_aarch64.dmg`, `87 MiB`)** runs all 4 core video models **100% natively in Swift + `mlx-swift` Metal** — with **zero Python, zero PyTorch, zero CUDA, and zero Homebrew dependencies** inside the app bundle:
+
+- **Self-Contained Zero-Homebrew Bundle**: Ships a single 35 MB pure Swift MLX binary (`locavatar-mlx`) + 2.8 MB Metal shader library (`mlx.metallib`) + bundled static arm64 `ffmpeg`/`ffprobe` covering **Vidu S3 Avatar Mini**, **SenseNova-Realita V1.0 H3**, **WearAct-480p**, **Loxi-Edit**, and **NanoVSR 2×/4×**, paired with in-process Rust ONNX **MOSS-TTS Nano 100M**, **SenseVoice-Small INT8 ASR**, and **Silero VAD**.
+- **Built-in Default Examples Ready Out of the Box**: Includes the default talking avatar portrait (**Vidu S3** & **Realita H3** live switcher), **WearAct-480p (`dance_01` · Studio Dance Top)**, and **Loxi-Edit (Higgsfield `05_fashion_walk` · Urban Style Walk)** presets so every workspace can be verified immediately.
+- **24 GB Unified Memory Friendly**: Uses MLX affine INT4/INT8 (`g64`) weights, AdaLN folding (Vidu-S3), on-demand `token_refiner` offload + INT8/INT4 quantized GPU KV cache (Realita H3), and automatic GPU worker handoff between Live Avatar, Try-On, and Swap.
+
+### Download & Install (`v1.0.0`)
+
+| Package | Architecture & OS | Size | Download |
+| --- | --- | ---: | --- |
+| **LocAvatar macOS Installer (`.dmg`)** | Apple Silicon (`arm64`) · macOS 14+ · Zero Python & Zero Homebrew | `87 MiB` | [LocAvatar_1.0.0_aarch64.dmg](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar_1.0.0_aarch64.dmg) · [SHA-256](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar_1.0.0_aarch64.dmg.sha256) |
+
+1. Download [`LocAvatar_1.0.0_aarch64.dmg`](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar_1.0.0_aarch64.dmg) from Release [`v1.0.0`](https://github.com/locraftapp/locavatar/releases/tag/v1.0.0), open the disk image, and drag **`LocAvatar.app`** into **`Applications`**.
+2. Because this direct GitHub release build is not Apple-notarized yet, if macOS Gatekeeper warns on first launch, clear the quarantine flag once:
+   ```bash
+   xattr -cr /Applications/LocAvatar.app
+   open /Applications/LocAvatar.app
+   ```
+3. Open **Settings → Models** inside `LocAvatar.app` to download our pre-quantized Apple Silicon MLX packs directly from Hugging Face (SHA-256 verified, resumable) or point to an existing local MLX directory (recommended: **24 GB+ Unified Memory**; 16 GB works with Vidu-S3 Q4 at `288×480` and WearAct-480p INT4):
+   - **Vidu S3 Avatar Mini MLX (`21.35 GB`)**: [`locraftapp/vidu-s3-avatar-mini-mlx`](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-mlx)
+   - **SenseNova-Realita H3 MLX (`35.60 GB`)**: [`locraftapp/h3-realtime-mlx`](https://huggingface.co/locraftapp/h3-realtime-mlx)
+   - **WearAct-480p MLX (`4.34 GB`)**: [`locraftapp/wearact-480p-mlx`](https://huggingface.co/locraftapp/wearact-480p-mlx)
+   - **Loxi-Edit MLX (`3.19 GB`)**: [`locraftapp/loxi-edit-mlx`](https://huggingface.co/locraftapp/loxi-edit-mlx)
+
+### macOS Apple Silicon App Live Screenshots (English)
+
+| Live Avatar (`Vidu S3 / Realita H3` · Swift MLX) | Live Try-On (`WearAct-480p` · Real M5 Pro Output) |
+| :---: | :---: |
+| <img src="docs/images/desktop-macos-avatar-en.png" alt="LocAvatar macOS App - Live Avatar (EN)" width="440" /> | <img src="docs/images/desktop-macos-tryon-en.png" alt="LocAvatar macOS App - Live Try-On WearAct (EN)" width="440" /> |
+| **Live Swap (`Loxi-Edit` · Real M5 Pro Output)** | **Model Management (`Settings → Models` · 18/18 Ready)** |
+| <img src="docs/images/desktop-macos-swap-en.png" alt="LocAvatar macOS App - Live Swap Loxi-Edit (EN)" width="440" /> | <img src="docs/images/desktop-macos-models-en.png" alt="LocAvatar macOS App - Model Management (EN)" width="440" /> |
+
+<details>
+<summary><strong>View Chinese UI Screenshots (macOS Apple Silicon 桌面应用中文实测界面)</strong></summary>
+
+| 实时数字人（`Vidu S3 / Realita H3` · Swift MLX） | 实时换衣（`WearAct-480p` · Apple M5 Pro 实测生成） |
+| :---: | :---: |
+| <img src="docs/images/desktop-macos-avatar-zh.png" alt="LocAvatar macOS 桌面应用 - 实时数字人（中文）" width="440" /> | <img src="docs/images/desktop-macos-tryon-zh.png" alt="LocAvatar macOS 桌面应用 - 实时换衣（中文）" width="440" /> |
+| **实时换人（`Loxi-Edit` · Apple M5 Pro 实测生成）** | **模型管理（`设置 → 模型管理` · 18/18 已就绪）** |
+| <img src="docs/images/desktop-macos-swap-zh.png" alt="LocAvatar macOS 桌面应用 - 实时换人（中文）" width="440" /> | <img src="docs/images/desktop-macos-models-zh.png" alt="LocAvatar macOS 桌面应用 - 模型管理（中文）" width="440" /> |
+
+</details>
+
+### Apple M5 Pro (24 GB Unified Memory) Pure Swift MLX Live Verification
+
+All 4 core models verified end-to-end inside `LocAvatar.app` with **zero Python and zero Homebrew** (`otool -L` on `locavatar-desktop`, `locavatar-mlx`, `ffmpeg`, and `ffprobe` links only macOS system frameworks):
+
+| Feature / Model | Quantization & Stack | Output Resolution | Measured Speed | Peak Unified Memory |
+| --- | --- | --- | ---: | ---: |
+| **Live Avatar · Vidu S3** | Swift MLX Q4 Folded + LightVAE + 2× NanoVSR | `288×512` live / `576×960` (`2×`) | **2.63 fps** live (`2.39 fps` `2×`) | **11.38 GiB** |
+| **Live Avatar · Realita H3** | Swift MLX Q4 DiT + Qwen3-VL 32B Q4 + FAST8 + INT8 KV | `288×512` live / `576×960` (`2×`) | **1.43 fps** live (`0.81 fps` `2×`) | **19.52 GiB** |
+| **Live Try-On · WearAct-480p** | Swift MLX INT4 (`g64`, `3.50 GiB`) + LightVAE 64-ch | `480×832` (`dance_01`) | **1.43 fps** steady (`1.13 fps` e2e) | **8.67 GiB** |
+| **Live Swap · Loxi-Edit** | Swift MLX INT8 (`g64`) + LightVAE 24-ch + CAS `0.38` | `384×672 → 480×832` (`05_fashion_walk`) | **1.33 fps** steady (`0.97 fps` e2e) | **14.15 GiB** |
+
+<details>
+<summary><strong>Quick Start — Build macOS App & DMG from Source (Pure Swift MLX)</strong></summary>
+
+```bash
+# Dev build requires: Apple Silicon Mac (macOS 14+), Swift 6+, Rust, Node.js 20+
+# Automatically fetches static arm64 ffmpeg/ffprobe, verifies zero Homebrew linkage,
+# and packages LocAvatar.app + LocAvatar_1.0.0_aarch64.dmg (+ .sha256):
+./scripts/build-macos-mlx-desktop.sh
+open apps/desktop/src-tauri/target/release/bundle/macos/LocAvatar.app
+```
+
+See [docs/MACOS_MLX.md](docs/MACOS_MLX.md) for Swift MLX CLI usage, offline weight quantization (`wearact_convert_mlx`, `loxi_convert_mlx`), and full M5 Pro benchmarks.
+
+</details>
+
 ---
 
 ## Performance
@@ -479,7 +551,7 @@ See [engines/nvidia/wearact/README.md](engines/nvidia/wearact/README.md) for FP8
 | --- | --- | --- |
 | **Linux** | NVIDIA CUDA (`sm_75` / `sm_89` / `sm_120`) | **Supported** (Vidu S3 + SenseNova-Realita H3 + WearAct-480p + Loxi-Edit, CLI, Web Demo & Multi-GPU) |
 | **Windows** | NVIDIA CUDA (`sm_89`) / Remote GPU Bridge | **Supported** (Windows x64 Tauri 2 Desktop App: native CUDA Vidu S3 inference, zero-Python speech stack, Realita H3 model manager & switcher, Live Try-On / Live Swap workspaces with webcam preview; see [docs/windows-nvidia-engine.md](docs/windows-nvidia-engine.md) & [docs/windows-nvidia-installer.md](docs/windows-nvidia-installer.md)) |
-| **macOS** | Apple Silicon (MLX) | *Coming Soon* |
+| **macOS** | Apple Silicon (Pure Swift MLX · Zero Python) | **Supported** (macOS Apple Silicon Tauri 2 Desktop App + pure native Swift MLX binary `locavatar-mlx` for Vidu S3, SenseNova-Realita H3, WearAct-480p, Loxi-Edit, and NanoVSR; see [docs/MACOS_MLX.md](docs/MACOS_MLX.md)) |
 
 ---
 

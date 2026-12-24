@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "repo": "locraftapp/wearact-480p-mlx",
+  "revision": "549c60f4006852d7b90b79d7cdc35ddecd5fa758",
+  "generated_at": "2026-12-24T00:43:50.004329+00:00",
+  "variant": "mlx-int4-g64",
+  "total_bytes": 4342603721,
+  "components": [
+    {
+      "id": "wearact_core",
+      "label": "WearAct-480p Swift MLX INT4 + Wan2.2 LightVAE",
+      "required": true,
+      "size_bytes": 4342603721,
+      "files": [
+        {
+          "path": "wearact-480p-mlx-int4-g64.safetensors",
+          "size": 3759352521,
+          "sha256": "6574b6afac522a093a3697100565799d8eca2302366b69a1db73b110cddff42d"
+        },
+        {
+          "path": "wan22_vae_encoder_bf16.safetensors",
+          "size": 299284520,
+          "sha256": "b20706cba26e6c3f084388499e01b85c99d3c04734052432dd8d28514c97f5fc"
+        },
+        {
+          "path": "lightvae_wan22_64ch_decoder.safetensors",
+          "size": 279772064,
+          "sha256": "83108f552805ea308633aab5c11d3c8a675452f35e3da1d6e410405ed04a88ec"
+        },
+        {
+          "path": "default_cond.safetensors",
+          "size": 4194616,
+          "sha256": "a50bd48b9cbba15086872193e8c0b5d434058a0bd4a9fc913681b70f54a6bce6"
+        }
+      ]
+    }
+  ]
+}

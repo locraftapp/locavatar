@@ -167,7 +167,7 @@ export function SettingsView({
               <label className="lc-label">{t(locale, "h3EnginePath")}</label>
               <input
                 className="lc-input"
-                placeholder="build-win/bin/h3_stream_daemon.exe"
+                placeholder="build-swift-mlx/bin/h3_live_worker"
                 value={launcher.h3EnginePath ?? ""}
                 onChange={(e) => onChangeLauncher({ ...launcher, h3EnginePath: e.target.value })}
               />
@@ -187,7 +187,7 @@ export function SettingsView({
               <label className="lc-label">{t(locale, "wearactEnginePath")}</label>
               <input
                 className="lc-input"
-                placeholder="build-win/bin/wearact_native.exe"
+                placeholder={typeof navigator !== "undefined" && /Mac/i.test(navigator.userAgent) ? "build-swift-mlx/bin/wearact_native" : "build-win/bin/wearact_native.exe"}
                 value={launcher.wearactEnginePath ?? ""}
                 onChange={(e) => onChangeLauncher({ ...launcher, wearactEnginePath: e.target.value })}
               />
@@ -207,7 +207,7 @@ export function SettingsView({
               <label className="lc-label">{t(locale, "loxiEnginePath")}</label>
               <input
                 className="lc-input"
-                placeholder="build-win/bin/loxi_native.exe"
+                placeholder={typeof navigator !== "undefined" && /Mac/i.test(navigator.userAgent) ? "build-swift-mlx/bin/loxi_native" : "build-win/bin/loxi_native.exe"}
                 value={launcher.loxiEnginePath ?? ""}
                 onChange={(e) => onChangeLauncher({ ...launcher, loxiEnginePath: e.target.value })}
               />

@@ -258,6 +258,7 @@ export function ModelsView({
     };
   }, [modelRoot, h3ModelRoot, wearactModelRoot, loxiModelRoot, scan, onModelsChanged, zh]);
 
+  const isMacApple = platform?.os === "macos" || /apple\s+m\d/i.test(platform?.gpu_summary ?? "");
   const isAmdGpu = /amd|radeon/i.test(platform?.gpu_summary ?? "");
   const isBlackwell5090 = /5090|5080|5070|sm_?120/i.test(platform?.gpu_summary ?? "");
   const recommendedH3Dit = isBlackwell5090 ? "h3_dit_svdquant" : "h3_dit_nvfp4";
@@ -360,7 +361,10 @@ export function ModelsView({
   const loxiMissingBytes = (loxiReport?.components ?? [])
     .filter((c) => !c.ready)
     .reduce((sum, c) => sum + Math.max(0, c.size_bytes - c.present_bytes), 0);
-  const h3EffectiveRoot = h3ModelRoot.trim() || h3Report?.root || (modelRoot.trim() ? `${modelRoot.trim()}\\h3` : "");
+  const h3EffectiveRoot =
+    h3ModelRoot.trim() ||
+    h3Report?.root ||
+    (modelRoot.trim() ? `${modelRoot.trim()}${isMacApple ? "/h3" : "\\h3"}` : "");
   const wearactEffectiveRoot = wearactModelRoot.trim() || wearactReport?.root || "";
   const loxiEffectiveRoot = loxiModelRoot.trim() || loxiReport?.root || "";
 
@@ -824,8 +828,8 @@ export function ModelsView({
                           <div className="h3-family-info-bar">
                             <span className="page-subtitle" style={{ margin: 0 }}>
                               {zh
-                                ? `推荐 DiT：${isBlackwell5090 ? "SVDQuant NVFP4 (RTX 5090)" : isAmdGpu ? "NVFP4 ConvRot (AMD ROCm / HIP)" : "NVFP4 ConvRot (RTX 4090 / SM89)"} · 共享 MOSS TTS / SenseVoice / Silero VAD`
-                                : `Recommended DiT: ${isBlackwell5090 ? "SVDQuant NVFP4 (RTX 5090)" : isAmdGpu ? "NVFP4 ConvRot (AMD ROCm / HIP)" : "NVFP4 ConvRot (RTX 4090 / SM89)"} · Shares MOSS TTS / SenseVoice / Silero VAD`}
+                                ? `推荐 DiT：${isMacApple ? "Swift MLX Q4/Q8 (Apple Silicon)" : isBlackwell5090 ? "SVDQuant NVFP4 (RTX 5090)" : isAmdGpu ? "NVFP4 ConvRot (AMD ROCm / HIP)" : "NVFP4 ConvRot (RTX 4090 / SM89)"} · 共享 MOSS TTS / SenseVoice / Silero VAD`
+                                : `Recommended DiT: ${isMacApple ? "Swift MLX Q4/Q8 (Apple Silicon)" : isBlackwell5090 ? "SVDQuant NVFP4 (RTX 5090)" : isAmdGpu ? "NVFP4 ConvRot (AMD ROCm / HIP)" : "NVFP4 ConvRot (RTX 4090 / SM89)"} · Shares MOSS TTS / SenseVoice / Silero VAD`}
                             </span>
                             {h3Report && !h3Report.engine_available && onOpenEngineSettings && (
                               <button

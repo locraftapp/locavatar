@@ -64,6 +64,12 @@ pub struct NativeWorker {
 }
 
 impl NativeWorker {
+    fn is_unified_swift_mlx(bin: &Path) -> bool {
+        bin.file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n == "locavatar-mlx")
+    }
+
     pub fn spawn(
         engine_path: &Path,
         model_root: &Path,
@@ -75,6 +81,9 @@ impl NativeWorker {
         gpu_flags: &[String],
     ) -> Result<Self, String> {
         let mut cmd = Command::new(engine_path);
+        if Self::is_unified_swift_mlx(engine_path) {
+            cmd.arg("vidu_generate");
+        }
         cmd.arg("--live-worker")
             .arg("--model-root")
             .arg(model_root)
@@ -95,7 +104,13 @@ impl NativeWorker {
                 .arg(nanovsr)
                 .arg("--upscale")
                 .arg(scale.to_string());
+        } else {
+            #[cfg(target_os = "macos")]
+            cmd.arg("--upscale").arg("1");
         }
+
+        #[cfg(target_os = "macos")]
+        cmd.arg("--prefer-q4");
 
         for flag in gpu_flags {
             cmd.arg(flag);
@@ -107,6 +122,11 @@ impl NativeWorker {
         cmd.env("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True");
         if let Some(engine_dir) = engine_path.parent() {
             let mut paths = vec![engine_dir.to_path_buf()];
+            #[cfg(target_os = "macos")]
+            {
+                paths.push(Path::new("/opt/homebrew/bin").to_path_buf());
+                paths.push(Path::new("/usr/local/bin").to_path_buf());
+            }
             if let Some(existing) = std::env::var_os("PATH") {
                 paths.extend(std::env::split_paths(&existing));
             }
@@ -119,6 +139,71 @@ impl NativeWorker {
             }
         }
         Self::spawn_command(cmd, avatar_w * scale, avatar_h * scale, "vidu_generate")
+    }
+
+    pub fn spawn_h3_mlx(
+        worker_bin: &Path,
+        h3_model_root: &Path,
+        shared_model_root: &Path,
+        image_path: &Path,
+        work_dir: &Path,
+        avatar_w: u32,
+        avatar_h: u32,
+        scale: u32,
+    ) -> Result<Self, String> {
+        let mut cmd = Command::new(worker_bin);
+        if Self::is_unified_swift_mlx(worker_bin) {
+            cmd.arg("h3_live_worker");
+        }
+        cmd.arg("--live-worker")
+            .arg("--model-root")
+            .arg(h3_model_root)
+            .arg("--image")
+            .arg(image_path)
+            .arg("--avatar-size")
+            .arg(avatar_w.to_string())
+            .arg(avatar_h.to_string())
+            .arg("--output")
+            .arg(work_dir);
+
+        if scale > 1 {
+            let nanovsr_h3 = h3_model_root
+                .join("upscale_models")
+                .join("nanovsr_644k_x4.safetensors");
+            let nanovsr_shared = shared_model_root
+                .join("upscale_models")
+                .join("nanovsr_644k_x4.safetensors");
+            let nanovsr = if nanovsr_h3.is_file() {
+                nanovsr_h3
+            } else if nanovsr_shared.is_file() {
+                nanovsr_shared
+            } else {
+                return Err("Requested NanoVSR weight is missing".into());
+            };
+            cmd.arg("--nanovsr")
+                .arg(nanovsr)
+                .arg("--upscale")
+                .arg(scale.to_string());
+        } else {
+            cmd.arg("--upscale").arg("1");
+        }
+
+        if let Some(engine_dir) = worker_bin.parent() {
+            let mut paths = vec![engine_dir.to_path_buf()];
+            #[cfg(target_os = "macos")]
+            {
+                paths.push(Path::new("/opt/homebrew/bin").to_path_buf());
+                paths.push(Path::new("/usr/local/bin").to_path_buf());
+            }
+            if let Some(existing) = std::env::var_os("PATH") {
+                paths.extend(std::env::split_paths(&existing));
+            }
+            if let Ok(joined) = std::env::join_paths(paths) {
+                cmd.env("PATH", joined);
+            }
+        }
+
+        Self::spawn_command(cmd, avatar_w * scale.max(1), avatar_h * scale.max(1), "h3_live_worker")
     }
 
     pub fn spawn_h3_native(

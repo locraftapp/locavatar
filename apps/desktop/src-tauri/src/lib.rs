@@ -313,7 +313,12 @@ fn probe_disk() -> (u64, u64) {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        if let Ok(out) = Command::new("df").args(["-k", "/"]).output() {
+        let probe_path = if cfg!(target_os = "macos") && Path::new("/Volumes/BANQ").is_dir() {
+            "/Volumes/BANQ"
+        } else {
+            "/"
+        };
+        if let Ok(out) = Command::new("df").args(["-k", probe_path]).output() {
             let text = String::from_utf8_lossy(&out.stdout);
             if let Some(line) = text.lines().nth(1) {
                 let cols: Vec<&str> = line.split_whitespace().collect();
@@ -364,6 +369,22 @@ fn selected_model_root(
         Some(path) => desktop_paths::data_root(data.join("models"), Some(Path::new(&path)))
             .map_err(|_| "LOCAVATAR_MODEL_ROOT must be an existing absolute local directory")?,
         None => {
+            #[cfg(target_os = "macos")]
+            {
+                for mac_s3 in [
+                    PathBuf::from("/Volumes/BANQ/Workspace/locraft/model-release-20261120/Vidu-S3"),
+                    PathBuf::from("/Volumes/BANQ/Workspace/locraft/models/Vidu-S3"),
+                    PathBuf::from("/Users/amadeuzou/Workspace/locraft/models/Vidu-S3"),
+                ] {
+                    if isolated_data_root().is_none() && mac_s3.is_dir() {
+                        return desktop_paths::model_root(
+                            mac_s3,
+                            requested.map(str::trim).filter(|p| !p.is_empty()).map(Path::new),
+                            false,
+                        );
+                    }
+                }
+            }
             let default_dir = data.join("models");
             let repo_models = find_project_root().join("models").join("avatar-mini-int4");
             if isolated_data_root().is_none()
@@ -403,12 +424,31 @@ fn manifest_path_for(app: &tauri::AppHandle, filename: &str) -> Result<PathBuf, 
     Err(format!("model manifest not found: {filename}"))
 }
 
+fn load_manifest_prefer_macos_mlx(app: &tauri::AppHandle, macos_file: &str, fallback_file: &str) -> Result<models::Manifest, String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(path) = manifest_path_for(app, macos_file) {
+            return models::Manifest::load(&path);
+        }
+    }
+    let _ = macos_file;
+    models::Manifest::load(&manifest_path_for(app, fallback_file)?)
+}
+
 fn load_manifest(app: &tauri::AppHandle) -> Result<models::Manifest, String> {
-    models::Manifest::load(&manifest_path_for(app, models::MANIFEST_FILE)?)
+    load_manifest_prefer_macos_mlx(app, models::MACOS_MLX_MANIFEST_FILE, models::MANIFEST_FILE)
 }
 
 fn load_h3_manifest(app: &tauri::AppHandle) -> Result<models::Manifest, String> {
-    models::Manifest::load(&manifest_path_for(app, models::H3_MANIFEST_FILE)?)
+    load_manifest_prefer_macos_mlx(app, models::MACOS_MLX_H3_MANIFEST_FILE, models::H3_MANIFEST_FILE)
+}
+
+fn load_wearact_manifest(app: &tauri::AppHandle) -> Result<models::Manifest, String> {
+    load_manifest_prefer_macos_mlx(app, models::MACOS_MLX_WEARACT_MANIFEST_FILE, models::WEARACT_MANIFEST_FILE)
+}
+
+fn load_loxi_manifest(app: &tauri::AppHandle) -> Result<models::Manifest, String> {
+    load_manifest_prefer_macos_mlx(app, models::MACOS_MLX_LOXI_MANIFEST_FILE, models::LOXI_MANIFEST_FILE)
 }
 
 fn load_wearact_manifest(app: &tauri::AppHandle) -> Result<models::Manifest, String> {
@@ -436,47 +476,77 @@ fn h3_models_manifest(app: tauri::AppHandle) -> Result<models::Manifest, String>
     load_h3_manifest(&app)
 }
 
-fn h3_engine_binary_path(app: &tauri::AppHandle, root: &Path) -> PathBuf {
-    let executable = if cfg!(target_os = "windows") {
-        "h3_stream_daemon.exe"
-    } else {
-        "h3_stream_daemon"
-    };
+#[cfg(target_os = "macos")]
+fn macos_swift_mlx_binary(app: &tauri::AppHandle, root: &Path) -> Option<PathBuf> {
     if let Ok(resources) = app.path().resource_dir() {
-        let candidates = if is_amd_package(app) {
-            [
-                resources.join("resources").join("win-amd").join(executable),
-                resources.join("resources").join("win-nvidia").join(executable),
-                resources.join("engine").join(executable),
-            ]
-        } else {
-            [
-                resources.join("resources").join("win-nvidia").join(executable),
-                resources.join("resources").join("win-amd").join(executable),
-                resources.join("engine").join(executable),
-            ]
-        };
-        for candidate in candidates {
+        for candidate in [
+            resources.join("resources").join("macos-mlx").join("locavatar-mlx"),
+            resources.join("macos-mlx").join("locavatar-mlx"),
+            resources.join("engine").join("locavatar-mlx"),
+        ] {
             if candidate.is_file() {
-                return candidate;
+                return Some(candidate);
             }
         }
     }
     for candidate in [
-        root.join("build-win").join("bin").join(executable),
-        root.join("build").join("windows-amd").join("bin").join(executable),
-        root.join("build-sm120-h3").join("bin").join(executable),
-        root.join("build-sm89-h3").join("bin").join(executable),
-        root.join("build").join("bin").join(executable),
-        root.join("build").join(executable),
+        root.join("build-swift-mlx").join("bin").join("locavatar-mlx"),
+        root.join("engines")
+            .join("swift-mlx")
+            .join(".build")
+            .join("arm64-apple-macosx")
+            .join("release")
+            .join("locavatar-mlx"),
     ] {
         if candidate.is_file() {
-            return candidate;
+            return Some(candidate);
         }
     }
-    root.join(if cfg!(target_os = "windows") { "build-win" } else { "build" })
-        .join("bin")
-        .join(executable)
+    None
+}
+
+fn h3_engine_binary_path(app: &tauri::AppHandle, root: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(swift_bin) = macos_swift_mlx_binary(app, root) {
+            return swift_bin;
+        }
+        return root.join("build-swift-mlx").join("bin").join("locavatar-mlx");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let executable = if cfg!(target_os = "windows") {
+            "h3_stream_daemon.exe"
+        } else {
+            "h3_stream_daemon"
+        };
+        if let Ok(resources) = app.path().resource_dir() {
+            for candidate in [
+                resources.join("resources").join("win-amd").join(executable),
+                resources.join("resources").join("win-nvidia").join(executable),
+                resources.join("engine").join(executable),
+            ] {
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        for candidate in [
+            root.join("build").join("windows-amd").join("bin").join(executable),
+            root.join("build-win").join("bin").join(executable),
+            root.join("build-sm120-h3").join("bin").join(executable),
+            root.join("build-sm89-h3").join("bin").join(executable),
+            root.join("build").join("bin").join(executable),
+            root.join("build").join(executable),
+        ] {
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        root.join(if cfg!(target_os = "windows") { "build/windows-amd" } else { "build" })
+            .join("bin")
+            .join(executable)
+    }
 }
 
 fn h3_worker_script_path(app: &tauri::AppHandle, root: &Path) -> Option<PathBuf> {
@@ -521,107 +591,137 @@ fn h3_worker_script_path(app: &tauri::AppHandle, root: &Path) -> Option<PathBuf>
 }
 
 fn wearact_engine_binary_path(app: &tauri::AppHandle, root: &Path) -> PathBuf {
-    let executable = if cfg!(target_os = "windows") { "wearact_native.exe" } else { "wearact_native" };
-    if let Ok(resources) = app.path().resource_dir() {
-        let candidates = if is_amd_package(app) {
-            [
-                resources.join("resources").join("win-amd").join(executable),
-                resources.join("resources").join("win-nvidia").join(executable),
-                resources.join("engine").join(executable),
-            ]
-        } else {
-            [
-                resources.join("resources").join("win-nvidia").join(executable),
-                resources.join("resources").join("win-amd").join(executable),
-                resources.join("engine").join(executable),
-            ]
-        };
-        for candidate in candidates {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(swift_bin) = macos_swift_mlx_binary(app, root) {
+            return swift_bin;
+        }
+        return root.join("build-swift-mlx").join("bin").join("locavatar-mlx");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let executable = if cfg!(target_os = "windows") { "wearact_native.exe" } else { "wearact_native" };
+        if let Ok(resources) = app.path().resource_dir() {
+            let candidates = if is_amd_package(app) {
+                [
+                    resources.join("resources").join("win-amd").join(executable),
+                    resources.join("resources").join("win-nvidia").join(executable),
+                    resources.join("engine").join(executable),
+                ]
+            } else {
+                [
+                    resources.join("resources").join("win-nvidia").join(executable),
+                    resources.join("resources").join("win-amd").join(executable),
+                    resources.join("engine").join(executable),
+                ]
+            };
+            for candidate in candidates {
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        for candidate in [
+            root.join("build-win").join("bin").join(executable),
+            root.join("build").join("windows-amd").join("bin").join(executable),
+            root.join("build-wearact").join("bin").join(executable),
+            root.join("build").join("bin").join(executable),
+        ] {
             if candidate.is_file() {
                 return candidate;
             }
         }
+        root.join("build-win").join("bin").join(executable)
     }
-    for candidate in [
-        root.join("build-win").join("bin").join(executable),
-        root.join("build").join("windows-amd").join("bin").join(executable),
-        root.join("build-wearact").join("bin").join(executable),
-        root.join("build").join("bin").join(executable),
-    ] {
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    root.join("build-win").join("bin").join(executable)
 }
 
 fn loxi_engine_binary_path(app: &tauri::AppHandle, root: &Path) -> PathBuf {
-    let executable = if cfg!(target_os = "windows") { "loxi_native.exe" } else { "loxi_native" };
-    if let Ok(resources) = app.path().resource_dir() {
-        let candidates = if is_amd_package(app) {
-            [
-                resources.join("resources").join("win-amd").join(executable),
-                resources.join("resources").join("win-nvidia").join(executable),
-                resources.join("engine").join(executable),
-            ]
-        } else {
-            [
-                resources.join("resources").join("win-nvidia").join(executable),
-                resources.join("resources").join("win-amd").join(executable),
-                resources.join("engine").join(executable),
-            ]
-        };
-        for candidate in candidates {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(swift_bin) = macos_swift_mlx_binary(app, root) {
+            return swift_bin;
+        }
+        return root.join("build-swift-mlx").join("bin").join("locavatar-mlx");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let executable = if cfg!(target_os = "windows") { "loxi_native.exe" } else { "loxi_native" };
+        if let Ok(resources) = app.path().resource_dir() {
+            let candidates = if is_amd_package(app) {
+                [
+                    resources.join("resources").join("win-amd").join(executable),
+                    resources.join("resources").join("win-nvidia").join(executable),
+                    resources.join("engine").join(executable),
+                ]
+            } else {
+                [
+                    resources.join("resources").join("win-nvidia").join(executable),
+                    resources.join("resources").join("win-amd").join(executable),
+                    resources.join("engine").join(executable),
+                ]
+            };
+            for candidate in candidates {
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        for candidate in [
+            root.join("build-win").join("bin").join(executable),
+            root.join("build").join("windows-amd").join("bin").join(executable),
+            root.join("build-loxi").join("bin").join(executable),
+            root.join("build").join("bin").join(executable),
+        ] {
             if candidate.is_file() {
                 return candidate;
             }
         }
+        root.join("build-win").join("bin").join(executable)
     }
-    for candidate in [
-        root.join("build-win").join("bin").join(executable),
-        root.join("build").join("windows-amd").join("bin").join(executable),
-        root.join("build-loxi").join("bin").join(executable),
-        root.join("build").join("bin").join(executable),
-    ] {
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    root.join("build-win").join("bin").join(executable)
 }
 
 fn nanovsr_binary_path(app: &tauri::AppHandle, root: &Path) -> PathBuf {
-    let executable = if cfg!(target_os = "windows") { "nanovsr_upscale.exe" } else { "nanovsr_upscale" };
-    if let Ok(resources) = app.path().resource_dir() {
-        let candidates = if is_amd_package(app) {
-            [
-                resources.join("resources").join("win-amd").join(executable),
-                resources.join("resources").join("win-nvidia").join(executable),
-                resources.join("engine").join(executable),
-            ]
-        } else {
-            [
-                resources.join("resources").join("win-nvidia").join(executable),
-                resources.join("resources").join("win-amd").join(executable),
-                resources.join("engine").join(executable),
-            ]
-        };
-        for candidate in candidates {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(swift_bin) = macos_swift_mlx_binary(app, root) {
+            return swift_bin;
+        }
+        return root.join("build-swift-mlx").join("bin").join("locavatar-mlx");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let executable = if cfg!(target_os = "windows") { "nanovsr_upscale.exe" } else { "nanovsr_upscale" };
+        if let Ok(resources) = app.path().resource_dir() {
+            let candidates = if is_amd_package(app) {
+                [
+                    resources.join("resources").join("win-amd").join(executable),
+                    resources.join("resources").join("win-nvidia").join(executable),
+                    resources.join("engine").join(executable),
+                ]
+            } else {
+                [
+                    resources.join("resources").join("win-nvidia").join(executable),
+                    resources.join("resources").join("win-amd").join(executable),
+                    resources.join("engine").join(executable),
+                ]
+            };
+            for candidate in candidates {
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        for candidate in [
+            root.join("build-win").join("bin").join(executable),
+            root.join("build").join("windows-amd").join("bin").join(executable),
+            root.join("build").join("bin").join(executable),
+        ] {
             if candidate.is_file() {
                 return candidate;
             }
         }
+        root.join("build-win").join("bin").join(executable)
     }
-    for candidate in [
-        root.join("build-win").join("bin").join(executable),
-        root.join("build").join("windows-amd").join("bin").join(executable),
-        root.join("build").join("bin").join(executable),
-    ] {
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    root.join("build-win").join("bin").join(executable)
 }
 
 fn resolve_wearact_model_root(
@@ -682,6 +782,120 @@ fn resolve_loxi_model_root(
     Ok(base.join("Loxi-Edit-FP8"))
 }
 
+fn resolve_wearact_model_root(
+    app: &tauri::AppHandle,
+    model_root: Option<&str>,
+    wearact_model_root: Option<&str>,
+) -> Result<PathBuf, String> {
+    if let Some(explicit) = wearact_model_root.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(explicit);
+        return Ok(if p.is_absolute() { p } else { find_project_root().join(p) });
+    }
+    if let Some(env_dir) = std::env::var_os("LOCAVATAR_WEARACT_MODELS").filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(env_dir);
+        if p.is_absolute() {
+            return Ok(p);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for mac_wa in [
+            PathBuf::from("/Volumes/BANQ/Workspace/locraft/models/WearAct-480p"),
+            PathBuf::from("/Volumes/BANQ/Workspace/locraft/models/wearact-480p-fp8"),
+        ] {
+            if mac_wa.is_dir() {
+                return Ok(mac_wa);
+            }
+        }
+        if Path::new("/Volumes/BANQ/Workspace/locraft").is_dir() {
+            return Ok(PathBuf::from("/Volumes/BANQ/Workspace/locraft/models/WearAct-480p"));
+        }
+    }
+    let project_dir = find_project_root().join("models").join("wearact-480p-fp8");
+    if project_dir.is_dir() {
+        return Ok(project_dir);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for mac_h3 in [
+            PathBuf::from("/Volumes/BANQ/Workspace/locraft/models/H3-Realita"),
+            PathBuf::from("/Users/amadeuzou/Workspace/locraft/models/MiniMax-H3"),
+        ] {
+            if mac_h3.is_dir() && models::h3_core_ready(&mac_h3) {
+                return Ok(mac_h3);
+            }
+        }
+        if Path::new("/Volumes/BANQ/Workspace/locraft").is_dir() {
+            return Ok(PathBuf::from("/Volumes/BANQ/Workspace/locraft/models/H3-Realita"));
+        }
+    }
+    let base = match model_root.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let p = PathBuf::from(raw);
+            if p.is_absolute() { p } else { find_project_root().join(p) }
+        }
+        None => selected_model_root(app, None)?.path,
+    };
+    Ok(base.join("wearact-480p-fp8"))
+}
+
+fn resolve_loxi_model_root(
+    app: &tauri::AppHandle,
+    model_root: Option<&str>,
+    loxi_model_root: Option<&str>,
+) -> Result<PathBuf, String> {
+    if let Some(explicit) = loxi_model_root.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(explicit);
+        return Ok(if p.is_absolute() { p } else { find_project_root().join(p) });
+    }
+    if let Some(env_dir) = std::env::var_os("LOCAVATAR_LOXI_MODELS").filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(env_dir);
+        if p.is_absolute() {
+            return Ok(p);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for mac_lx in [
+            PathBuf::from("/Volumes/BANQ/Workspace/locraft/models/Loxi-Edit"),
+            PathBuf::from("/Volumes/BANQ/Workspace/locraft/models/Loxi-Edit-FP8"),
+        ] {
+            if mac_lx.is_dir() {
+                return Ok(mac_lx);
+            }
+        }
+        if Path::new("/Volumes/BANQ/Workspace/locraft").is_dir() {
+            return Ok(PathBuf::from("/Volumes/BANQ/Workspace/locraft/models/Loxi-Edit"));
+        }
+    }
+    let project_dir = find_project_root().join("models").join("Loxi-Edit-FP8");
+    if project_dir.is_dir() {
+        return Ok(project_dir);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for mac_h3 in [
+            PathBuf::from("/Volumes/BANQ/Workspace/locraft/models/H3-Realita"),
+            PathBuf::from("/Users/amadeuzou/Workspace/locraft/models/MiniMax-H3"),
+        ] {
+            if mac_h3.is_dir() && models::h3_core_ready(&mac_h3) {
+                return Ok(mac_h3);
+            }
+        }
+        if Path::new("/Volumes/BANQ/Workspace/locraft").is_dir() {
+            return Ok(PathBuf::from("/Volumes/BANQ/Workspace/locraft/models/H3-Realita"));
+        }
+    }
+    let base = match model_root.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let p = PathBuf::from(raw);
+            if p.is_absolute() { p } else { find_project_root().join(p) }
+        }
+        None => selected_model_root(app, None)?.path,
+    };
+    Ok(base.join("Loxi-Edit-FP8"))
+}
+
 fn resolve_h3_model_root(
     app: &tauri::AppHandle,
     model_root: Option<&str>,
@@ -699,6 +913,20 @@ fn resolve_h3_model_root(
         let p = PathBuf::from(env_dir);
         if p.is_absolute() {
             return Ok(p);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for mac_h3 in [
+            PathBuf::from("/Volumes/BANQ/Workspace/locraft/models/H3-Realita"),
+            PathBuf::from("/Users/amadeuzou/Workspace/locraft/models/MiniMax-H3"),
+        ] {
+            if mac_h3.is_dir() && models::h3_core_ready(&mac_h3) {
+                return Ok(mac_h3);
+            }
+        }
+        if Path::new("/Volumes/BANQ/Workspace/locraft").is_dir() {
+            return Ok(PathBuf::from("/Volumes/BANQ/Workspace/locraft/models/H3-Realita"));
         }
     }
     let base = match model_root.map(str::trim).filter(|s| !s.is_empty()) {
@@ -729,48 +957,59 @@ fn resolve_h3_model_root(
 
 /// Use the same engine resolution for provisioning and for backend launch.
 fn engine_binary_path(app: &tauri::AppHandle, root: &Path) -> PathBuf {
-    if is_nvidia_package(app) {
-        return app
-            .path()
-            .resource_dir()
-            .unwrap_or_else(|_| root.join(".locavatar"))
-            .join("resources")
-            .join("win-nvidia")
-            .join("vidu_generate.exe");
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(swift_bin) = macos_swift_mlx_binary(app, root) {
+            return swift_bin;
+        }
+        return root.join("build-swift-mlx").join("bin").join("locavatar-mlx");
     }
 
-    let executable = if cfg!(target_os = "windows") { "vidu_generate.exe" } else { "vidu_generate" };
-    if let Ok(resources) = app.path().resource_dir() {
-        for bundled in [
-            resources.join("resources").join("win-amd").join(executable),
-            resources.join("engine").join(executable),
-        ] {
-            if bundled.is_file() {
-                return bundled;
+    #[cfg(not(target_os = "macos"))]
+    {
+        if is_nvidia_package(app) {
+            return app
+                .path()
+                .resource_dir()
+                .unwrap_or_else(|_| root.join(".locavatar"))
+                .join("resources")
+                .join("win-nvidia")
+                .join("vidu_generate.exe");
+        }
+
+        let executable = if cfg!(target_os = "windows") { "vidu_generate.exe" } else { "vidu_generate" };
+        if let Ok(resources) = app.path().resource_dir() {
+            for bundled in [
+                resources.join("resources").join("win-amd").join(executable),
+                resources.join("engine").join(executable),
+            ] {
+                if bundled.is_file() {
+                    return bundled;
+                }
             }
         }
-    }
 
-    if cfg!(target_os = "windows") {
-        let amd_native = root.join("build").join("windows-amd").join("bin");
-        if amd_native.join(executable).is_file() {
-            return amd_native.join(executable);
+        if cfg!(target_os = "windows") {
+            let amd_native = root.join("build").join("windows-amd").join("bin");
+            if amd_native.join(executable).is_file() {
+                return amd_native.join(executable);
+            }
+            let native = root.join("build-win").join("bin");
+            if native.join(executable).is_file()
+                && native.join("vidu_worker.dll").is_file()
+                && native.join("vidu-tokenizer.exe").is_file()
+            {
+                return native.join(executable);
+            }
+            return root.join("build").join(executable);
         }
-        let native = root.join("build-win").join("bin");
-        if native.join(executable).is_file()
-            && native.join("vidu_worker.dll").is_file()
-            && native.join("vidu-tokenizer.exe").is_file()
-        {
-            return native.join(executable);
-        }
-        return root.join("build").join(executable);
-    }
 
-    let built = root.join("build").join(executable);
-    if built.is_file() {
-        built
-    } else {
-        root.join("build-sm75").join(executable)
+        let built = root.join("build").join(executable);
+        if built.is_file() {
+            built
+        } else {
+            root.join("build-sm75").join(executable)
+        }
     }
 }
 
@@ -782,6 +1021,26 @@ fn models_status(
     let manifest = load_manifest(&app)?;
     let selection = selected_model_root(&app, model_root.as_deref())?;
     let mut report = models::status(&manifest, &selection.path);
+    // On macOS MLX, recognize local folded MLX Q4/Q8 Vidu-S3 layout as ready for `core_video`.
+    if models::vidu_s3_mlx_core_ready(&selection.path) {
+        let mlx_bytes = dir_size(&selection.path.join("avatar-mini"))
+            + dir_size(&selection.path.join("refiner"))
+            + dir_size(&selection.path.join("local"))
+            + dir_size(&selection.path.join("lightvae"))
+            + dir_size(&selection.path.join("audio_vae"));
+        if let Some(cv) = report.components.iter_mut().find(|c| c.id == "core_video") {
+            if !cv.ready {
+                cv.label = "Video core · MLX Q4/Q8 (Apple Silicon)".to_string();
+                cv.size_bytes = mlx_bytes.max(1);
+                cv.present_bytes = mlx_bytes.max(1);
+                cv.files_done = cv.files_total;
+                cv.ready = true;
+            }
+        }
+        report.ready = report.components.iter().filter(|c| c.required).all(|c| c.ready);
+        report.present_bytes = report.components.iter().map(|c| c.present_bytes).sum();
+        report.total_bytes = report.components.iter().map(|c| c.size_bytes).sum();
+    }
     report.can_download = selection.can_download;
     report.engine_available = engine_binary_path(&app, &find_project_root()).is_file();
     Ok(report)
@@ -832,20 +1091,74 @@ fn h3_models_status(
     let manifest = load_h3_manifest(&app)?;
     let root = resolve_h3_model_root(&app, model_root.as_deref(), h3_model_root.as_deref())?;
     let mut report = models::status(&manifest, &root);
-    // Support local AMD/INT8 Qwen3-VL text encoder variant alongside NVFP4.
-    let int8_te = root.join("text_encoders").join("qwen3vl_32b_minimax_h3_int8_convrot.safetensors");
+    let mut patched = false;
+
+    // Support macOS MLX Q4/Q8 Realita H3 DiT alongside NVFP4.
+    for dit_rel in [
+        "diffusion_models/minimax_h3_sensenova_realita_v1_mlx_int4.safetensors",
+        "diffusion_models/minimax_h3_sensenova_realita_v1_mlx_int8.safetensors",
+    ] {
+        let p = root.join(dit_rel);
+        if p.is_file() {
+            if let Some(dit) = report.components.iter_mut().find(|c| c.id == "h3_dit_nvfp4") {
+                if !dit.ready {
+                    let sz = p.metadata().map(|m| m.len()).unwrap_or(0);
+                    dit.label = "Realita H3 DiT · MLX Q4/Q8 (Apple Silicon)".to_string();
+                    dit.size_bytes = sz;
+                    dit.present_bytes = sz;
+                    dit.files_done = dit.files_total;
+                    dit.ready = true;
+                    patched = true;
+                }
+            }
+            break;
+        }
+    }
+
+    // Support local MLX INT4 & AMD INT8 Qwen3-VL text encoder variants alongside NVFP4.
     let tok_json = root.join("tokenizer").join("tokenizer.json");
-    if int8_te.is_file() && tok_json.is_file() {
-        if let Some(te) = report.components.iter_mut().find(|c| c.id == "h3_text_encoder") {
-            if !te.ready {
-                let sz = int8_te.metadata().map(|m| m.len()).unwrap_or(0)
-                    + tok_json.metadata().map(|m| m.len()).unwrap_or(0);
-                te.size_bytes = sz;
-                te.present_bytes = sz;
-                te.files_done = te.files_total;
-                te.ready = true;
+    for te_rel in [
+        "text_encoders/qwen3vl_32b_minimax_h3_mlx_int4.safetensors",
+        "text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors",
+        "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+    ] {
+        let te_p = root.join(te_rel);
+        if te_p.is_file() && tok_json.is_file() {
+            if let Some(te) = report.components.iter_mut().find(|c| c.id == "h3_text_encoder") {
+                if !te.ready {
+                    let sz = te_p.metadata().map(|m| m.len()).unwrap_or(0)
+                        + tok_json.metadata().map(|m| m.len()).unwrap_or(0);
+                    te.size_bytes = sz;
+                    te.present_bytes = sz;
+                    te.files_done = te.files_total;
+                    te.ready = true;
+                    patched = true;
+                }
+            }
+            break;
+        }
+    }
+
+    // Support macOS MLX H3 VAE core layout (minimax_h3_video_vae_fast8_bf16 + audio_vae_bf16).
+    let cond_vae = root.join("vae/minimax_h3_video_vae_fp16.safetensors");
+    let fast8_mlx = root.join("vae/minimax_h3_video_vae_fast8_bf16.safetensors");
+    let audio_bf16 = root.join("vae/minimax_h3_audio_vae_bf16.safetensors");
+    if cond_vae.is_file() && fast8_mlx.is_file() && audio_bf16.is_file() {
+        if let Some(vc) = report.components.iter_mut().find(|c| c.id == "h3_vae_core") {
+            if !vc.ready {
+                let sz = cond_vae.metadata().map(|m| m.len()).unwrap_or(0)
+                    + fast8_mlx.metadata().map(|m| m.len()).unwrap_or(0)
+                    + audio_bf16.metadata().map(|m| m.len()).unwrap_or(0);
+                vc.size_bytes = sz;
+                vc.present_bytes = sz;
+                vc.files_done = vc.files_total;
+                vc.ready = true;
+                patched = true;
             }
         }
+    }
+
+    if patched {
         report.ready = report.components.iter().filter(|c| c.required).all(|c| c.ready);
         report.present_bytes = report.components.iter().map(|c| c.present_bytes).sum();
         report.total_bytes = report.components.iter().map(|c| c.size_bytes).sum();
@@ -905,6 +1218,20 @@ fn wearact_models_status(
     let manifest = load_wearact_manifest(&app)?;
     let root = resolve_wearact_model_root(&app, model_root.as_deref(), wearact_model_root.as_deref())?;
     let mut report = models::status(&manifest, &root);
+    if models::wearact_core_ready(&root) {
+        if let Some(c) = report.components.iter_mut().find(|c| c.id == "wearact_core") {
+            if !c.ready {
+                let sz = dir_size(&root);
+                c.size_bytes = sz;
+                c.present_bytes = sz;
+                c.files_done = c.files_total;
+                c.ready = true;
+            }
+        }
+        report.ready = true;
+        report.present_bytes = report.components.iter().map(|c| c.present_bytes).sum();
+        report.total_bytes = report.components.iter().map(|c| c.size_bytes).sum();
+    }
     report.can_download = isolated_data_root().is_none();
     report.engine_available = wearact_engine_binary_path(&app, &find_project_root()).is_file();
     Ok(report)
@@ -959,6 +1286,20 @@ fn loxi_models_status(
     let manifest = load_loxi_manifest(&app)?;
     let root = resolve_loxi_model_root(&app, model_root.as_deref(), loxi_model_root.as_deref())?;
     let mut report = models::status(&manifest, &root);
+    if models::loxi_core_ready(&root) {
+        if let Some(c) = report.components.iter_mut().find(|c| c.id == "loxi_core") {
+            if !c.ready {
+                let sz = dir_size(&root);
+                c.size_bytes = sz;
+                c.present_bytes = sz;
+                c.files_done = c.files_total;
+                c.ready = true;
+            }
+        }
+        report.ready = true;
+        report.present_bytes = report.components.iter().map(|c| c.present_bytes).sum();
+        report.total_bytes = report.components.iter().map(|c| c.size_bytes).sum();
+    }
     report.can_download = isolated_data_root().is_none();
     report.engine_available = loxi_engine_binary_path(&app, &find_project_root()).is_file();
     Ok(report)
@@ -1163,10 +1504,38 @@ fn inspect_models_grouped(
         .unwrap_or_else(|_| root.join("wearact-480p-fp8"));
     let loxi_root = resolve_loxi_model_root(&app, Some(&model_root), loxi_model_root.as_deref())
         .unwrap_or_else(|_| root.join("Loxi-Edit-FP8"));
-    let h3_te_rel = if h3_root.join("text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors").is_file() {
+    let h3_dit_rel = if h3_root.join("diffusion_models/minimax_h3_sensenova_realita_v1_mlx_int4.safetensors").is_file() {
+        "diffusion_models/minimax_h3_sensenova_realita_v1_mlx_int4.safetensors"
+    } else if h3_root.join("diffusion_models/minimax_h3_sensenova_realita_v1_mlx_int8.safetensors").is_file() {
+        "diffusion_models/minimax_h3_sensenova_realita_v1_mlx_int8.safetensors"
+    } else {
+        "diffusion_models/minimax_h3_sensenova_realita_v1_pruned_nvfp4_convrot.safetensors"
+    };
+    let h3_te_rel = if h3_root.join("text_encoders/qwen3vl_32b_minimax_h3_mlx_int4.safetensors").is_file() {
+        "text_encoders/qwen3vl_32b_minimax_h3_mlx_int4.safetensors"
+    } else if h3_root.join("text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors").is_file() {
         "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
     } else {
         "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_convrot.safetensors"
+    };
+    let s3_is_mlx = models::vidu_s3_mlx_core_ready(&root);
+    let s3_diff_rel = if s3_is_mlx { "avatar-mini" } else { "diffusion_models" };
+    let s3_vae_rel = if s3_is_mlx { "lightvae" } else { "vae" };
+    let s3_te_rel = if s3_is_mlx { "local/t5gemma-9b-9b-prefixlm-it-encoder-mlx-int4-g64" } else { "text_encoders" };
+    let s3_audio_rel = if s3_is_mlx { "local/wav2vec" } else { "audio_encoders" };
+    let wa_dit_rel = if wearact_root.join("wearact-480p-mlx-int4-g64.safetensors").is_file() {
+        "wearact-480p-mlx-int4-g64.safetensors"
+    } else if wearact_root.join("wearact-480p-mlx-int8-g64.safetensors").is_file() {
+        "wearact-480p-mlx-int8-g64.safetensors"
+    } else {
+        "wearact-480p-fp8-e4m3.safetensors"
+    };
+    let lx_dit_rel = if loxi_root.join("loxi_high_mlx_int8_g64.safetensors").is_file() {
+        "loxi_high_mlx_int8_g64.safetensors"
+    } else if loxi_root.join("loxi_high_mlx_int4_g64.safetensors").is_file() {
+        "loxi_high_mlx_int4_g64.safetensors"
+    } else {
+        "loxi_high_fp8_e4m3.safetensors"
     };
 
     vec![
@@ -1185,25 +1554,37 @@ fn inspect_models_grouped(
                     "Current real-time audio-driven avatar video architecture (INT4 Backbone + Refiner + LightVAE)",
                     "active",
                     &[
-                        ("vidu-s3-diffusion", "Diffusion Backbone & Refiner", "Backbone", "diffusion_models"),
-                        ("vidu-s3-vae", "Video & Audio VAE", "VAE", "vae"),
-                        ("vidu-s3-text", "Text Encoders (T5-Gemma 9B INT4)", "Text Encoder", "text_encoders"),
-                        ("vidu-s3-audio", "Audio Encoders (Wav2Vec2)", "Audio Encoder", "audio_encoders"),
+                        ("vidu-s3-diffusion", "Diffusion Backbone & Refiner", "Backbone", s3_diff_rel),
+                        ("vidu-s3-vae", "Video & Audio VAE", "VAE", s3_vae_rel),
+                        ("vidu-s3-text", "Text Encoders (T5-Gemma 9B INT4)", "Text Encoder", s3_te_rel),
+                        ("vidu-s3-audio", "Audio Encoders (Wav2Vec2)", "Audio Encoder", s3_audio_rel),
                     ],
                 ),
                 build_family(
                     &h3_root,
                     "realita-h3",
                     "SenseNova-Realita V1.0 (H3)",
-                    "新一代 MiniMax-H3 实时交互数字人架构（NVFP4 DiT + Qwen3-VL-32B + FAST8 / Sol-24L VAE）",
-                    "SenseNova-Realita V1.0 (MiniMax-H3) real-time avatar suite (NVFP4 DiT + Qwen3-VL-32B + FAST8 / Sol-24L VAE)",
+                    if cfg!(target_os = "macos") {
+                        "新一代 MiniMax-H3 实时交互数字人架构（MLX Q4 DiT + Qwen3-VL-32B Q4 + FAST8 VAE）"
+                    } else {
+                        "新一代 MiniMax-H3 实时交互数字人架构（NVFP4 DiT + Qwen3-VL-32B + FAST8 / Sol-24L VAE）"
+                    },
+                    if cfg!(target_os = "macos") {
+                        "SenseNova-Realita V1.0 (MiniMax-H3) real-time avatar suite (MLX Q4 DiT + Qwen3-VL-32B Q4 + FAST8 VAE)"
+                    } else {
+                        "SenseNova-Realita V1.0 (MiniMax-H3) real-time avatar suite (NVFP4 DiT + Qwen3-VL-32B + FAST8 / Sol-24L VAE)"
+                    },
                     "active",
                     &[
                         (
                             "h3_dit_nvfp4",
-                            "Realita H3 DiT · NVFP4 (AMD ROCm / SM89)",
-                            "DiT (NVFP4)",
-                            "diffusion_models/minimax_h3_sensenova_realita_v1_pruned_nvfp4_convrot.safetensors",
+                            if cfg!(target_os = "macos") {
+                                "Realita H3 DiT · MLX Q4/Q8 (Apple Silicon)"
+                            } else {
+                                "Realita H3 DiT · NVFP4 (AMD ROCm / SM89)"
+                            },
+                            if cfg!(target_os = "macos") { "DiT (MLX Q4)" } else { "DiT (NVFP4)" },
+                            h3_dit_rel,
                         ),
                         (
                             "h3_dit_svdquant",
@@ -1213,7 +1594,7 @@ fn inspect_models_grouped(
                         ),
                         (
                             "h3_text_encoder",
-                            "Qwen3-VL-32B (INT8 / NVFP4) & Tokenizer",
+                            "Qwen3-VL-32B (MLX INT4 / INT8 / NVFP4) & Tokenizer",
                             "Text Encoder",
                             h3_te_rel,
                         ),
@@ -1237,12 +1618,16 @@ fn inspect_models_grouped(
             id: "video-edit".to_string(),
             name_zh: "实时视频编辑 (换衣 / 换人)".to_string(),
             name_en: "Live Video Editing (Try-On / Swap)".to_string(),
-            subtitle_zh: if is_amd_package(&app) {
+            subtitle_zh: if cfg!(target_os = "macos") {
+                "纯 MLX Metal 实时视频换衣 (WearAct-480p) 与零提示词实时换人 (Loxi-Edit)".to_string()
+            } else if is_amd_package(&app) {
                 "纯原生 C++/HIP FP8 实时视频换衣 (WearAct-480p) 与零提示词实时换人 (Loxi-Edit)".to_string()
             } else {
                 "纯原生 C++/CUDA FP8 实时视频换衣 (WearAct-480p) 与零提示词实时换人 (Loxi-Edit)".to_string()
             },
-            subtitle_en: if is_amd_package(&app) {
+            subtitle_en: if cfg!(target_os = "macos") {
+                "Native MLX Metal real-time virtual try-on (WearAct-480p) and zero-prompt character swap (Loxi-Edit)".to_string()
+            } else if is_amd_package(&app) {
                 "Native C++/HIP FP8 real-time virtual try-on (WearAct-480p) and zero-prompt character swap (Loxi-Edit)".to_string()
             } else {
                 "Native C++/CUDA FP8 real-time virtual try-on (WearAct-480p) and zero-prompt character swap (Loxi-Edit)".to_string()
@@ -1251,12 +1636,16 @@ fn inspect_models_grouped(
                 build_family(
                     &wearact_root,
                     "wearact-480p",
-                    "WearAct-480p (FP8 + LightVAE)",
-                    "实时视频换衣模型（FP8 E4M3 5B DiT + Wan2.2 Causal VAE Encoder + LightVAE 64-ch Decoder）",
-                    "Real-time video virtual try-on (FP8 E4M3 5B DiT + Wan2.2 Causal VAE Encoder + LightVAE 64-ch Decoder)",
+                    if cfg!(target_os = "macos") {
+                        "WearAct-480p (MLX Q4/FP8 + LightVAE)"
+                    } else {
+                        "WearAct-480p (FP8 + LightVAE)"
+                    },
+                    "实时视频换衣模型（5B DiT + Wan2.2 Causal VAE Encoder + LightVAE 64-ch Decoder）",
+                    "Real-time video virtual try-on (5B DiT + Wan2.2 Causal VAE Encoder + LightVAE 64-ch Decoder)",
                     "active",
                     &[
-                        ("wearact_dit", "WearAct-480p FP8 E4M3 DiT (5.66 GB)", "DiT (FP8)", "wearact-480p-fp8-e4m3.safetensors"),
+                        ("wearact_dit", "WearAct-480p DiT (MLX Q4 / FP8)", "DiT", wa_dit_rel),
                         ("wearact_vae_enc", "Wan2.2 Causal VAE Encoder BF16", "VAE Enc", "wan22_vae_encoder_bf16.safetensors"),
                         ("wearact_vae_dec", "LightVAE Wan2.2 64-ch Decoder", "VAE Dec", "lightvae_wan22_64ch_decoder.safetensors"),
                     ],
@@ -1264,12 +1653,16 @@ fn inspect_models_grouped(
                 build_family(
                     &loxi_root,
                     "loxi-edit",
-                    "Loxi-Edit (FP8 + Wan2.1 VAE)",
-                    "零提示词实时视频换人模型（High/Low FP8 DiT + Wan2.1 Full / LightVAE 24-ch）",
-                    "Zero-prompt real-time video character swap (High/Low FP8 DiT + Wan2.1 Full / LightVAE 24-ch)",
+                    if cfg!(target_os = "macos") {
+                        "Loxi-Edit (MLX Q8/FP8 + Wan2.1 VAE)"
+                    } else {
+                        "Loxi-Edit (FP8 + Wan2.1 VAE)"
+                    },
+                    "零提示词实时视频换人模型（High/Low DiT + Wan2.1 Full / LightVAE 24-ch）",
+                    "Zero-prompt real-time video character swap (High/Low DiT + Wan2.1 Full / LightVAE 24-ch)",
                     "active",
                     &[
-                        ("loxi_dit", "Loxi-Edit High + Low FP8 DiT (2.77 GB)", "DiT (FP8)", "loxi_high_fp8_e4m3.safetensors"),
+                        ("loxi_dit", "Loxi-Edit High + Low DiT (MLX Q8 / FP8)", "DiT", lx_dit_rel),
                         ("loxi_vae_full", "Wan2.1 Full 96-ch VAE BF16", "VAE Full", "wan21_vae_bf16.safetensors"),
                         ("loxi_vae_light", "LightVAE Wan2.1 24-ch Fast VAE", "VAE Fast", "lightvaew2_1_bf16.safetensors"),
                     ],
@@ -1709,12 +2102,21 @@ async fn start_backend(app: tauri::AppHandle, state: State<'_, SharedHost>, args
     }
 
     let project_root = find_project_root();
+    let engine_path = {
+        let req = PathBuf::from(args.engine_path.trim());
+        if !args.engine_path.trim().is_empty() && req.is_file() {
+            req
+        } else {
+            engine_binary_path(&app, &project_root)
+        }
+    };
     let h3_engine_path = args
         .h3_engine_path
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+        .filter(|p| p.is_file())
         .or_else(|| {
             let detected = h3_engine_binary_path(&app, &project_root);
             detected.is_file().then_some(detected)
@@ -1730,6 +2132,7 @@ async fn start_backend(app: tauri::AppHandle, state: State<'_, SharedHost>, args
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+        .filter(|p| p.is_file())
         .or_else(|| {
             let detected = wearact_engine_binary_path(&app, &project_root);
             detected.is_file().then_some(detected)
@@ -1745,6 +2148,7 @@ async fn start_backend(app: tauri::AppHandle, state: State<'_, SharedHost>, args
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+        .filter(|p| p.is_file())
         .or_else(|| {
             let detected = loxi_engine_binary_path(&app, &project_root);
             detected.is_file().then_some(detected)
@@ -1790,7 +2194,7 @@ async fn start_backend(app: tauri::AppHandle, state: State<'_, SharedHost>, args
         .to_string();
 
     let paths = EnginePaths {
-        engine_path: PathBuf::from(&args.engine_path),
+        engine_path,
         h3_engine_path,
         h3_worker_script: h3_worker_script_path(&app, &project_root),
         h3_model_root,

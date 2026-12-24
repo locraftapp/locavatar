@@ -1,0 +1,64 @@
+{
+  "schema": 1,
+  "repo": "locraftapp/h3-realtime-mlx",
+  "revision": "9b5563be910606635d05cc92ad30f34daf29a4b2",
+  "generated_at": "2026-12-24T01:14:31.618844+00:00",
+  "variant": "realita-v1-mlx-int4",
+  "total_bytes": 35599562005,
+  "components": [
+    {
+      "id": "h3_dit_nvfp4",
+      "label": "Realita H3 DiT \u00b7 Swift MLX Q4 (Apple Silicon)",
+      "required": true,
+      "size_bytes": 12528612002,
+      "files": [
+        {
+          "path": "diffusion_models/minimax_h3_sensenova_realita_v1_mlx_int4.safetensors",
+          "size": 12528612002,
+          "sha256": "cd44a37678e97f94e24315da497952c57ad070d2084bfad38551f729310e043a"
+        }
+      ]
+    },
+    {
+      "id": "h3_text_encoder",
+      "label": "Qwen3-VL-32B (Swift MLX Q4) & Tokenizer",
+      "required": true,
+      "size_bytes": 16473419667,
+      "files": [
+        {
+          "path": "text_encoders/qwen3vl_32b_minimax_h3_mlx_int4.safetensors",
+          "size": 16466387264,
+          "sha256": "9a059b9dc83307f3caed3af31f4a33c78b4147194bdc3dc5adeb797caea1a25d"
+        },
+        {
+          "path": "tokenizer/tokenizer.json",
+          "size": 7032403,
+          "sha256": "a5d85b6dcc535e6b93115a9ef287e6132fdbf30270da6218194ba742261173c7"
+        }
+      ]
+    },
+    {
+      "id": "h3_vae_core",
+      "label": "H3 Video VAE (FP16) + FAST8 + Audio VAE",
+      "required": true,
+      "size_bytes": 6597530336,
+      "files": [
+        {
+          "path": "vae/minimax_h3_video_vae_fp16.safetensors",
+          "size": 5207808496,
+          "sha256": "7c1f131492e7eddacaac9069a61b81bdd39de5cc96561e677c5eab1cdce5e522"
+        },
+        {
+          "path": "vae/minimax_h3_video_vae_fast8_bf16.safetensors",
+          "size": 1087032512,
+          "sha256": "61339d52ab067c44d8565b7612af7ac185b7bc0f7da54cdda59e25f8b3ec10d7"
+        },
+        {
+          "path": "vae/minimax_h3_audio_vae_bf16.safetensors",
+          "size": 302689328,
+          "sha256": "2ec585d5930aad4fe7a923eb70e01914eccacc2c8d4bcef9fa010f39410ce196"
+        }
+      ]
+    }
+  ]
+}

@@ -792,7 +792,17 @@ pub fn decode_audio_to_stereo_48k(bytes: &[u8]) -> Result<Vec<f32>, String> {
             }
             None
         })
-        .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+        .unwrap_or_else(|| {
+            #[cfg(target_os = "macos")]
+            {
+                for cand in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+                    if Path::new(cand).is_file() {
+                        return PathBuf::from(cand);
+                    }
+                }
+            }
+            PathBuf::from("ffmpeg")
+        });
     let mut cmd = std::process::Command::new(ffmpeg_bin);
     cmd.args([
         "-hide_banner",
