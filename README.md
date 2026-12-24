@@ -240,7 +240,11 @@ On **macOS 14+ (Apple Silicon M-series)**, **LocAvatar (`LocAvatar_1.0.0_aarch64
    xattr -cr /Applications/LocAvatar.app
    open /Applications/LocAvatar.app
    ```
-3. Open **Settings → Models** inside `LocAvatar.app` to download or point to your local MLX model directory (recommended: **24 GB+ Unified Memory**; 16 GB works with Vidu-S3 Q4 at `288×480` and WearAct-480p INT4).
+3. Open **Settings → Models** inside `LocAvatar.app` to download our pre-quantized Apple Silicon MLX packs directly from Hugging Face (SHA-256 verified, resumable) or point to an existing local MLX directory (recommended: **24 GB+ Unified Memory**; 16 GB works with Vidu-S3 Q4 at `288×480` and WearAct-480p INT4):
+   - **Vidu S3 Avatar Mini MLX (`21.35 GB`)**: [`locraftapp/vidu-s3-avatar-mini-mlx`](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-mlx)
+   - **SenseNova-Realita H3 MLX (`35.60 GB`)**: [`locraftapp/h3-realtime-mlx`](https://huggingface.co/locraftapp/h3-realtime-mlx)
+   - **WearAct-480p MLX (`4.34 GB`)**: [`locraftapp/wearact-480p-mlx`](https://huggingface.co/locraftapp/wearact-480p-mlx)
+   - **Loxi-Edit MLX (`3.19 GB`)**: [`locraftapp/loxi-edit-mlx`](https://huggingface.co/locraftapp/loxi-edit-mlx)
 
 ### macOS Apple Silicon App Live Screenshots (English)
 

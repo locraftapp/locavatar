@@ -240,7 +240,11 @@ npm run tauri dev
    xattr -cr /Applications/LocAvatar.app
    open /Applications/LocAvatar.app
    ```
-3. 启动后在 **`设置 → 模型管理`** 中下载模型或指定已有本地 MLX 模型目录即可开始体验（推荐 **24 GB+ 统一内存**；16 GB 机型可流畅运行 Vidu-S3 Q4 `288×480` 与 WearAct-480p INT4）。
+3. 启动后在 **`设置 → 模型管理`** 中直接一键下载我们预量化的 Apple Silicon MLX 专用权重仓库（支持断点续传与 SHA-256 校验），或指定已有本地 MLX 目录（推荐 **24 GB+ 统一内存**；16 GB 机型可流畅运行 Vidu-S3 Q4 `288×480` 与 WearAct-480p INT4）：
+   - **Vidu S3 Avatar Mini MLX（`21.35 GB`）**：[`locraftapp/vidu-s3-avatar-mini-mlx`](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-mlx)
+   - **SenseNova-Realita H3 MLX（`35.60 GB`）**：[`locraftapp/h3-realtime-mlx`](https://huggingface.co/locraftapp/h3-realtime-mlx)
+   - **WearAct-480p MLX（`4.34 GB`）**：[`locraftapp/wearact-480p-mlx`](https://huggingface.co/locraftapp/wearact-480p-mlx)
+   - **Loxi-Edit MLX（`3.19 GB`）**：[`locraftapp/loxi-edit-mlx`](https://huggingface.co/locraftapp/loxi-edit-mlx)
 
 ### macOS Apple Silicon 桌面应用实测截图（中文界面）
 

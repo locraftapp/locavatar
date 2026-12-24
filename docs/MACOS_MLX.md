@@ -46,7 +46,18 @@ CLI symlinks in `build-swift-mlx/bin/` (all pointing to `locavatar-mlx`):
 | **WearAct-480p** | `wearact_native` (`dance_01`, INT4 `g64`) | `480×832` (`21 f`) | **1.43 fps** steady (`1.13 fps` e2e) | **8.67 GiB** |
 | **Loxi-Edit** | `loxi_native` (`05_fashion_walk`, INT8 `g64`, `cas=0.38`) | `384×672 → 480×832` (`21 f`) | **1.33 fps** steady (`0.97 fps` e2e) | **14.15 GiB** |
 
-## Model Preparation & Offline Conversion
+## Model Preparation & Pre-Quantized HF MLX Repositories
+
+`LocAvatar.app` on macOS ships SHA-256 pinned manifests (`apps/desktop/src-tauri/resources/*-macos-mlx.json`) pointing directly to the 4 dedicated Apple Silicon MLX Hugging Face repositories under `locraftapp`:
+
+| Model | Hugging Face MLX Repository | Quantization | Total Size |
+| --- | --- | --- | ---: |
+| **Vidu-S3 Avatar Mini** | [`locraftapp/vidu-s3-avatar-mini-mlx`](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-mlx) | MLX INT4 (`g64`) Folded + T5Gemma Q4 + LightVAE + MOSS-TTS / ASR / VAD / NanoVSR | `21.35 GB` |
+| **SenseNova-Realita H3** | [`locraftapp/h3-realtime-mlx`](https://huggingface.co/locraftapp/h3-realtime-mlx) | MLX INT4 (`g64`) DiT + Qwen3-VL 32B Q4 + FP16/FAST8 Video VAE + Audio VAE | `35.60 GB` |
+| **WearAct-480p** | [`locraftapp/wearact-480p-mlx`](https://huggingface.co/locraftapp/wearact-480p-mlx) | MLX INT4 (`g64`) DiT + Wan2.2 VAE Enc + LightVAE 64-ch Dec | `4.34 GB` |
+| **Loxi-Edit** | [`locraftapp/loxi-edit-mlx`](https://huggingface.co/locraftapp/loxi-edit-mlx) | MLX INT8 (`g64`) High/Low DiT + Wan2.1 VAE / LightVAE 24-ch | `3.19 GB` |
+
+### Offline Conversion (Optional)
 
 ### 1. Vidu-S3 Avatar Mini
 

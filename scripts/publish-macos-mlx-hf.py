@@ -21,7 +21,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from huggingface_hub import HfApi
+from huggingface_hub import CommitOperationAdd, HfApi
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RES_DIR = REPO_ROOT / "apps/desktop/src-tauri/resources"
@@ -54,7 +54,10 @@ def collect_files(base: Path, rel_paths: list[str]) -> list[tuple[Path, str]]:
             out.append((p.resolve(), rel))
         else:
             for child in sorted(p.rglob("*")):
-                if child.is_file() and not child.name.startswith("."):
+                if child.is_file():
+                    rel_parts = child.relative_to(base).parts
+                    if any(part.startswith(".") for part in rel_parts):
+                        continue
                     child_rel = child.relative_to(base).as_posix()
                     out.append((child.resolve(), child_rel))
     return out
@@ -116,21 +119,69 @@ def build_component(comp_id: str, label: str, required: bool, base: Path, rel_pa
     }
 
 
-def upload_repo(api: HfApi, repo_id: str, stage_root: Path, dry_run: bool) -> str:
+def upload_repo(
+    api: HfApi,
+    repo_id: str,
+    files: list[tuple[Path, str]],
+    readme_text: str,
+    sha_map: dict[str, str],
+    dry_run: bool,
+) -> str:
     if dry_run:
-        print(f"[DRY RUN] Would create & upload {repo_id} from {stage_root}")
+        print(f"[DRY RUN] Would create & upload {repo_id} ({len(files)} files)")
         return "main"
     api.create_repo(repo_id=repo_id, repo_type="model", exist_ok=True)
-    # Materialize real files into upload via upload_large_folder / upload_folder
-    commit = api.upload_folder(
-        folder_path=str(stage_root),
-        repo_id=repo_id,
-        repo_type="model",
-        commit_message="Upload Apple Silicon Swift MLX quantized weights",
-    )
+
+    # Check already-uploaded files for idempotent resume
+    existing: dict[str, tuple[int, str | None]] = {}
+    try:
+        for item in api.list_repo_tree(repo_id=repo_id, recursive=True, repo_type="model"):
+            if getattr(item, "type", None) == "file" or hasattr(item, "size"):
+                lfs = getattr(item, "lfs", None)
+                lfs_sha = getattr(lfs, "sha256", None) if lfs is not None else None
+                existing[item.path] = (getattr(item, "size", -1), lfs_sha)
+    except Exception:
+        pass
+
+    small_ops: list[CommitOperationAdd] = []
+    large_files: list[tuple[Path, str]] = []
+    for src, rel in files:
+        sz = src.stat().st_size
+        want_sha = sha_map.get(rel)
+        prev = existing.get(rel)
+        if prev is not None and prev[0] == sz and (prev[1] is None or want_sha is None or prev[1] == want_sha):
+            print(f"  [skip existing] {rel} ({sz / 1e6:.1f} MB)", flush=True)
+            continue
+        if sz >= 500 * 1024 * 1024:
+            large_files.append((src, rel))
+        else:
+            small_ops.append(CommitOperationAdd(path_in_repo=rel, path_or_fileobj=str(src)))
+
+    # Always ensure README.md is up to date
+    small_ops.append(CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=readme_text.encode("utf-8")))
+
+    if small_ops:
+        print(f"  [upload batch] {len(small_ops)} small/medium files -> {repo_id}...", flush=True)
+        api.create_commit(
+            repo_id=repo_id,
+            repo_type="model",
+            operations=small_ops,
+            commit_message="Upload Apple Silicon Swift MLX metadata & small weights",
+        )
+
+    for idx, (src, rel) in enumerate(large_files, 1):
+        sz_gb = src.stat().st_size / 1e9
+        print(f"  [upload {idx}/{len(large_files)}] {rel} ({sz_gb:.2f} GB) -> {repo_id}...", flush=True)
+        api.create_commit(
+            repo_id=repo_id,
+            repo_type="model",
+            operations=[CommitOperationAdd(path_in_repo=rel, path_or_fileobj=str(src))],
+            commit_message=f"Upload {rel}",
+        )
+
     info = api.repo_info(repo_id=repo_id, repo_type="model")
-    rev = info.sha or (commit.oid if hasattr(commit, "oid") else "main")
-    print(f"Uploaded {repo_id} -> revision {rev}")
+    rev = info.sha or "main"
+    print(f"Uploaded {repo_id} -> revision {rev}", flush=True)
     return rev
 
 
@@ -138,13 +189,14 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--org", default="locraftapp")
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--only", nargs="*", choices=["s3", "h3", "wearact", "loxi"], default=["s3", "h3", "wearact", "loxi"])
+    parser.add_argument("--only", nargs="*", choices=["s3", "h3", "wearact", "loxi"], default=["loxi", "wearact", "s3", "h3"])
     args = parser.parse_args()
 
-    api = HfApi()
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HG_TOKEN") or None
+    api = HfApi(token=token)
     if not args.dry_run:
         me = api.whoami()
-        print(f"Authenticated on HF as: {me.get('name')}")
+        print(f"Authenticated on HF as: {me.get('name')}", flush=True)
 
     # 1. Vidu-S3 Avatar Mini MLX
     if "s3" in args.only:
@@ -179,9 +231,8 @@ def main() -> None:
             "# Vidu-S3 Avatar Mini (Apple Silicon Swift MLX Q4)\n\n"
             "Pre-quantized MLX affine INT4 (`g64`) AdaLN-folded weights + T5Gemma-9B Q4 + LightVAE + DAC + Wav2Vec2 + NanoVSR + MOSS-TTS Nano / SenseVoice / Silero VAD for [LocAvatar macOS](https://github.com/locraftapp/locavatar).\n"
         )
-        with tempfile.TemporaryDirectory(prefix="hf-stage-s3-") as td:
-            stage_tree(all_files, Path(td), readme)
-            rev = upload_repo(api, repo_id, Path(td), args.dry_run)
+        sha_map = {f["path"]: f["sha256"] for c in comps for f in c["files"]}
+        rev = upload_repo(api, repo_id, all_files, readme, sha_map, args.dry_run)
         write_manifest(RES_DIR / "model-manifest-macos-mlx.json", repo=repo_id, revision=rev, variant="mlx-int4-folded", components=comps, dry_run=args.dry_run)
 
     # 2. SenseNova-Realita H3 MLX
@@ -215,9 +266,8 @@ def main() -> None:
             "# SenseNova-Realita V1.0 H3 (Apple Silicon Swift MLX Q4)\n\n"
             "Pre-quantized MLX affine INT4 (`g64`) DiT + Qwen3-VL-32B MLX Q4 + FAST8 8L ViT Video VAE + 32 kHz Audio VAE for [LocAvatar macOS](https://github.com/locraftapp/locavatar).\n"
         )
-        with tempfile.TemporaryDirectory(prefix="hf-stage-h3-") as td:
-            stage_tree(all_files, Path(td), readme)
-            rev = upload_repo(api, repo_id, Path(td), args.dry_run)
+        sha_map = {f["path"]: f["sha256"] for c in comps for f in c["files"]}
+        rev = upload_repo(api, repo_id, all_files, readme, sha_map, args.dry_run)
         write_manifest(RES_DIR / "h3-model-manifest-macos-mlx.json", repo=repo_id, revision=rev, variant="realita-v1-mlx-int4", components=comps, dry_run=args.dry_run)
 
     # 3. WearAct-480p MLX
@@ -239,9 +289,8 @@ def main() -> None:
             "# WearAct-480p (Apple Silicon Swift MLX INT4)\n\n"
             "Pre-quantized MLX affine INT4 (`g64`, 3.50 GiB) 5B Causal DiT + Wan2.2 VAE Encoder + LightVAE 64-ch Decoder for [LocAvatar macOS](https://github.com/locraftapp/locavatar).\n"
         )
-        with tempfile.TemporaryDirectory(prefix="hf-stage-wa-") as td:
-            stage_tree(all_files, Path(td), readme)
-            rev = upload_repo(api, repo_id, Path(td), args.dry_run)
+        sha_map = {f["path"]: f["sha256"] for c in comps for f in c["files"]}
+        rev = upload_repo(api, repo_id, all_files, readme, sha_map, args.dry_run)
         write_manifest(RES_DIR / "wearact-model-manifest-macos-mlx.json", repo=repo_id, revision=rev, variant="mlx-int4-g64", components=comps, dry_run=args.dry_run)
 
     # 4. Loxi-Edit MLX
@@ -265,9 +314,8 @@ def main() -> None:
             "# Loxi-Edit (Apple Silicon Swift MLX INT8)\n\n"
             "Pre-quantized MLX affine INT8 (`g64`) High/Low Dual-Expert DiTs + Wan2.1 Full & 24-ch LightVAE for [LocAvatar macOS](https://github.com/locraftapp/locavatar).\n"
         )
-        with tempfile.TemporaryDirectory(prefix="hf-stage-lx-") as td:
-            stage_tree(all_files, Path(td), readme)
-            rev = upload_repo(api, repo_id, Path(td), args.dry_run)
+        sha_map = {f["path"]: f["sha256"] for c in comps for f in c["files"]}
+        rev = upload_repo(api, repo_id, all_files, readme, sha_map, args.dry_run)
         write_manifest(RES_DIR / "loxi-model-manifest-macos-mlx.json", repo=repo_id, revision=rev, variant="mlx-int8-g64", components=comps, dry_run=args.dry_run)
 
 
