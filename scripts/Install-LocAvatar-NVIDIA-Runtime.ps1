@@ -1,24 +1,24 @@
 [CmdletBinding()]
 param(
-    [string]$InstallDirectory = (Join-Path $env:LOCALAPPDATA 'LocAvatar NVIDIA Beta'),
-    [string]$Archive = (Join-Path $PSScriptRoot 'LocAvatar-NVIDIA-Runtime-cu124.zip'),
-    [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ArchiveSha256
+    [string]$InstallDirectory = (Join-Path $env:LOCALAPPDATA 'LocAvatar NVIDIA'),
+    [string]$Archive = (Join-Path $PSScriptRoot 'LocAvatar-NVIDIA-Runtime-v1.0.0-cu124.zip'),
+    [string]$ArchiveSha256 = ''
 )
 $ErrorActionPreference = 'Stop'
 $dir = Join-Path ([IO.Path]::GetFullPath($InstallDirectory)) 'resources\win-nvidia'
 foreach ($marker in @('vidu_generate.exe','vidu_worker.dll','vidu-tokenizer.exe','Verify-LocAvatar-Models.ps1')) {
-    if (!(Test-Path -LiteralPath (Join-Path $dir $marker) -PathType Leaf)) { throw 'Install LocAvatar NVIDIA Beta first; this is not a recognized Beta installation.' }
+    if (!(Test-Path -LiteralPath (Join-Path $dir $marker) -PathType Leaf)) { throw 'Install LocAvatar NVIDIA first; this is not a recognized installation.' }
 }
 for ($folder = Get-Item -LiteralPath $dir; $folder; $folder = $folder.Parent) {
     if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing to update a redirected install directory.' }
 }
 # Do not leave a mix of two runtimes while an app/engine is running.
-if (Get-Process -Name 'locavatar-desktop','vidu_generate' -ErrorAction SilentlyContinue |
+if (Get-Process -Name 'locavatar-desktop','vidu_generate','h3_stream_daemon','wearact_native','loxi_native' -ErrorAction SilentlyContinue |
     Where-Object { $_.Path -and $_.Path.StartsWith([IO.Path]::GetFullPath($InstallDirectory).TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase) }) {
-    throw 'Close LocAvatar NVIDIA Beta and its engine before installing the runtime.'
+    throw 'Close LocAvatar NVIDIA and its engines before installing the runtime.'
 }
-if ((Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash -ne $ArchiveSha256) {
-    throw 'Runtime archive SHA-256 does not match the locally recorded release checksum.'
+if ($ArchiveSha256 -and (Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash -ne $ArchiveSha256) {
+    throw 'Runtime archive SHA-256 does not match the recorded release checksum.'
 }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $Archive).Path)
@@ -31,7 +31,7 @@ try {
     $allowText = @('ffmpeg-GPL.txt','ffmpeg-build.txt','runtime-provenance.txt')
     $names = @($files | ForEach-Object { $_.name })
     if (@($names | Sort-Object -Unique).Count -ne $names.Count) { throw 'Duplicate runtime filenames.' }
-    foreach ($required in @('torch_cpu.dll','torch_cuda.dll','cudart64_12.dll','cudnn64_9.dll','ffmpeg.exe','ffprobe.exe')) {
+    foreach ($required in @('torch_cpu.dll','torch_cuda.dll','cudart64_12.dll','cudnn64_9.dll')) {
         if ($names -notcontains $required) { throw "Runtime archive is missing $required." }
     }
     New-Item -Path $tmp -ItemType Directory | Out-Null

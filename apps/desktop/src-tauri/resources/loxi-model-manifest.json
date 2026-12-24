@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "repo": "locraftapp/loxi-edit-fp8",
+  "revision": "935b1a16458dce5d2e0b8218564d54d4243d42fc",
+  "variant": "fp8-e4m3",
+  "total_bytes": 3035698004,
+  "components": [
+    {
+      "id": "loxi_core",
+      "label": "Loxi-Edit FP8 + Wan2.1 VAE / LightVAE",
+      "required": true,
+      "size_bytes": 3035698004,
+      "files": [
+        {
+          "path": "LICENSE",
+          "size": 11357,
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+        },
+        {
+          "path": "README.md",
+          "size": 10413,
+          "sha256": "2b6df0e39074fe0bf9f91c412212d54b453923e9998037d029a862ec8e5fe507"
+        },
+        {
+          "path": "THIRD_PARTY_NOTICES.md",
+          "size": 1006,
+          "sha256": "45853214c65ba14e5f694a509a53fadfca08a544f885a81e92aa2a6ad2243a57"
+        },
+        {
+          "path": "lightvaew2_1_bf16.safetensors",
+          "size": 16090518,
+          "sha256": "b0684f7e4099d2c0f4799502230737596d290631c2f5a7d8491149fea0532f7c"
+        },
+        {
+          "path": "loxi_high_fp8_e4m3.safetensors",
+          "size": 1382889232,
+          "sha256": "bb6ceffe264add181ef95ad4eba6d3141b00974f49397c3e21c9de9c8a74c2ae"
+        },
+        {
+          "path": "loxi_low_fp8_e4m3.safetensors",
+          "size": 1382889232,
+          "sha256": "0849186a5757755d0c994845afc6209b50cb5f4ef5abc2443e1e8f367e670e88"
+        },
+        {
+          "path": "wan21_vae_bf16.safetensors",
+          "size": 253806246,
+          "sha256": "a506bb08599a262f843f9c13c9a8c17e4ebdb07cc0e3612e19f79f29f9db1669"
+        }
+      ]
+    }
+  ]
+}

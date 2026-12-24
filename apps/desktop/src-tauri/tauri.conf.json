@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "LocAvatar",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "identifier": "app.locraft.locavatar",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -29,7 +29,14 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "resources": ["resources/model-manifest.json", "resources/h3-model-manifest.json", "resources/portrait.png"],
+    "resources": [
+      "resources/model-manifest.json",
+      "resources/h3-model-manifest.json",
+      "resources/wearact-model-manifest.json",
+      "resources/loxi-model-manifest.json",
+      "resources/portrait.png",
+      "resources/presets/**/*"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

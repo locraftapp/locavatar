@@ -26,17 +26,22 @@ void blas_check(cublasStatus_t status) {
 struct Handle {
     cublasHandle_t value = nullptr;
     cudaStream_t bound_stream = nullptr;
-    Handle() { blas_check(cublasCreate(&value)); }
+    Handle() = default;
     ~Handle() { if (value) cublasDestroy(value); }
+    cublasHandle_t get() {
+        if (!value) blas_check(cublasCreate(&value));
+        return value;
+    }
     void bind_stream(cudaStream_t s) {
+        auto h = get();
         if (bound_stream != s) {
-            blas_check(cublasSetStream(value, s));
+            blas_check(cublasSetStream(h, s));
             bound_stream = s;
         }
     }
 };
-// Native work uses one host thread and the default stream. Retain each
-// thread's attention/ConvRot handle; callers still set the required math mode.
+// Lazy-initialized per thread so Windows MSVC never calls cublasCreate under
+// the process loader lock during TLS startup callbacks.
 thread_local Handle persistent_handle;
 // Kernel launches on the legacy default stream are already ordered.  The
 // previous unconditional synchronize after every small op serialized the
@@ -375,6 +380,7 @@ static Tensor attend_heads(const Tensor& q, const Tensor& k, const Tensor& v, bo
     Tensor scores({accelerated?head_count:1,tile,tokens}, DataType::FP32, Backend::CUDA);
     const auto stream = static_cast<cudaStream_t>(current_cuda_stream());
     auto& handle = persistent_handle;
+    handle.get();
     handle.bind_stream(stream);
     blas_check(cublasSetMathMode(handle.value, accelerated?CUBLAS_TF32_TENSOR_OP_MATH:CUBLAS_PEDANTIC_MATH));
     const float scale = 1 / std::sqrt(float(head_dim)), zero = 0, one = 1;
@@ -616,10 +622,13 @@ __global__ void int32_dequant_scale_bias(const int32_t* y_i32, const float* x_sc
 namespace {
 struct ConvRotLtHandle {
     cublasLtHandle_t value = nullptr;
-    ConvRotLtHandle() {
-        if (cublasLtCreate(&value) != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("ConvRot cuBLASLt create failed");
-    }
+    ConvRotLtHandle() = default;
     ~ConvRotLtHandle() { if (value) cublasLtDestroy(value); }
+    cublasLtHandle_t get() {
+        if (!value && cublasLtCreate(&value) != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("ConvRot cuBLASLt create failed");
+        return value;
+    }
 };
 thread_local ConvRotLtHandle convrot_lt;
 
@@ -661,7 +670,7 @@ Int8LtPlan& get_int8_lt_plan(int m_pad, int k, int n) {
         cublasLtMatmulPreferenceSetAttribute(plan->pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes)) != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error("INT8 ConvRot cuBLASLt layout failed");
     int count = 0;
-    const auto st = cublasLtMatmulAlgoGetHeuristic(convrot_lt.value, plan->op, plan->la, plan->lb,
+    const auto st = cublasLtMatmulAlgoGetHeuristic(convrot_lt.get(), plan->op, plan->la, plan->lb,
                                                     plan->lc, plan->lc, plan->pref, 1, &plan->algo, &count);
     if (st != CUBLAS_STATUS_SUCCESS || !count)
         throw std::runtime_error("No INT8 Tensor Core algorithm for " + std::to_string(m_pad) + "x" + std::to_string(k) + "x" + std::to_string(n));
@@ -706,7 +715,7 @@ Tensor convrot_linear(const Tensor& input, const Tensor& weight, const Tensor& s
         if (!int8_lt_workspace.data()) int8_lt_workspace = Tensor({int64_t(ws_bytes)}, DataType::UINT8, Backend::CUDA);
         Int8LtPlan& plan = get_int8_lt_plan(m_pad, k, n);
         const int32_t alpha = 1, beta = 0;
-        if (cublasLtMatmul(convrot_lt.value, plan.op, &alpha, weight.data(), plan.la, x_q.data(), plan.lb,
+        if (cublasLtMatmul(convrot_lt.get(), plan.op, &alpha, weight.data(), plan.la, x_q.data(), plan.lb,
                            &beta, y_i32.data(), plan.lc, y_i32.data(), plan.lc, &plan.algo.algo,
                            int8_lt_workspace.data(), ws_bytes, nullptr) != CUBLAS_STATUS_SUCCESS)
             throw std::runtime_error("INT8 ConvRot Tensor Core GEMM failed");
@@ -726,6 +735,7 @@ Tensor convrot_linear(const Tensor& input, const Tensor& weight, const Tensor& s
     check(cudaGetLastError());
     Tensor out({m, n}, DataType::FP32, Backend::CUDA);
     auto& handle = persistent_handle;
+    handle.get();
     blas_check(cublasSetMathMode(handle.value, CUBLAS_PEDANTIC_MATH));
     const float one = 1, zero = 0;
     if(mode!="fp32"&&m>=16) {
@@ -992,7 +1002,7 @@ Nvfp4Fp8LtPlan& get_nvfp4_fp8_plan(int m_pad, int k, int n) {
         cublasLtMatmulPreferenceSetAttribute(plan->pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes)) == CUBLAS_STATUS_SUCCESS;
     int count = 0;
     if (ok) {
-        ok = cublasLtMatmulAlgoGetHeuristic(convrot_lt.value, plan->op, plan->la, plan->lb,
+        ok = cublasLtMatmulAlgoGetHeuristic(convrot_lt.get(), plan->op, plan->la, plan->lb,
                                             plan->lc, plan->lc, plan->pref, 1, &plan->algo, &count) == CUBLAS_STATUS_SUCCESS && count > 0;
     }
     plan->supported = ok;
@@ -1132,9 +1142,9 @@ Tensor convrot_linear_nvfp4(const Tensor& input, const Tensor& packed_weight,
             cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS &&
             cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes)) == CUBLAS_STATUS_SUCCESS;
         int found = 0;
-        if (ok) ok = cublasLtMatmulAlgoGetHeuristic(convrot_lt.value, op, la, lb, lc, lc, pref, 1, &algo, &found) == CUBLAS_STATUS_SUCCESS && found > 0;
+        if (ok) ok = cublasLtMatmulAlgoGetHeuristic(convrot_lt.get(), op, la, lb, lc, lc, pref, 1, &algo, &found) == CUBLAS_STATUS_SUCCESS && found > 0;
         const float alpha = global_scale * act_global_scale, beta = 0.0f;
-        if (ok) ok = cublasLtMatmul(convrot_lt.value, op, &alpha, packed_weight.data(), la, x_fp4.data(), lb, &beta,
+        if (ok) ok = cublasLtMatmul(convrot_lt.get(), op, &alpha, packed_weight.data(), la, x_fp4.data(), lb, &beta,
                                     out.data(), lc, out.data(), lc, &algo.algo, int8_lt_workspace.data(), ws_bytes, nullptr) == CUBLAS_STATUS_SUCCESS;
         if (pref) cublasLtMatmulPreferenceDestroy(pref);
         if (lc) cublasLtMatrixLayoutDestroy(lc);
@@ -1226,7 +1236,7 @@ Tensor convrot_linear_nvfp4(const Tensor& input, const Tensor& packed_weight,
             }
             constexpr size_t ws_bytes = size_t(32) << 20;
             const float one = 1.0f, zero = 0.0f;
-            if (cublasLtMatmul(convrot_lt.value, plan.op, &one,
+            if (cublasLtMatmul(convrot_lt.get(), plan.op, &one,
                                nvfp4_fp8_ws.w_fp8.data(), plan.la,
                                nvfp4_fp8_ws.x_fp8.data(), plan.lb,
                                &zero, dst_ptr, plan.lc, dst_ptr, plan.lc,
@@ -1266,6 +1276,7 @@ Tensor convrot_linear_nvfp4(const Tensor& input, const Tensor& packed_weight,
 
         Tensor out({m, n}, DataType::FP32, Backend::CUDA);
         auto& handle = persistent_handle;
+    handle.get();
         const float one = 1.0f, zero = 0.0f;
         blas_check(cublasGemmEx(handle.value, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &one,
                                 nvfp4_bf16_scratch.data(), CUDA_R_16BF, k,
@@ -1293,6 +1304,7 @@ Tensor convrot_linear_nvfp4(const Tensor& input, const Tensor& packed_weight,
     check(cudaGetLastError());
     Tensor out({m, n}, DataType::FP32, Backend::CUDA);
     auto& handle = persistent_handle;
+    handle.get();
     blas_check(cublasSetMathMode(handle.value, CUBLAS_PEDANTIC_MATH));
     const float one = 1.0f, zero = 0.0f;
     blas_check(cublasSgemm(handle.value, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &one,
@@ -1881,7 +1893,7 @@ void h3_bf16_gemm_into(const Tensor& x_bf16, const Tensor& w_bf16, Tensor& out_b
     const int n = static_cast<int>(w_bf16.size(0));
     const float one = 1.0f, zero = 0.0f;
     persistent_handle.bind_stream(static_cast<cudaStream_t>(current_cuda_stream()));
-    blas_check(cublasGemmEx(persistent_handle.value, CUBLAS_OP_T, CUBLAS_OP_N,
+    blas_check(cublasGemmEx(persistent_handle.get(), CUBLAS_OP_T, CUBLAS_OP_N,
                             n, m, k, &one,
                             w_bf16.data(), CUDA_R_16BF, k,
                             x_bf16.data(), CUDA_R_16BF, k,
@@ -1988,7 +2000,7 @@ VaeFp8LtPlan& get_vae_fp8_plan(int m_pad, int k, int n) {
         cublasLtMatmulPreferenceSetAttribute(plan->pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes)) == CUBLAS_STATUS_SUCCESS;
     int count = 0;
     if (ok) {
-        ok = cublasLtMatmulAlgoGetHeuristic(convrot_lt.value, plan->op, plan->la, plan->lb,
+        ok = cublasLtMatmulAlgoGetHeuristic(convrot_lt.get(), plan->op, plan->la, plan->lb,
                                             plan->lc, plan->lc, plan->pref, 1, &plan->algo, &count) == CUBLAS_STATUS_SUCCESS && count > 0;
     }
     plan->supported = ok;
@@ -2070,7 +2082,7 @@ void h3_bf16_x_fp8_gemm_into(const Tensor& x_bf16, const Tensor& w_fp8, float w_
     }
     constexpr size_t ws_bytes = size_t(32) << 20;
     const float one = 1.0f, zero = 0.0f;
-    if (cublasLtMatmul(convrot_lt.value, plan.op, &one,
+    if (cublasLtMatmul(convrot_lt.get(), plan.op, &one,
                        w_fp8.data(), plan.la,
                        vae_fp8_ws.x_fp8.data(), plan.lb,
                        &zero, dst_ptr, plan.lc, dst_ptr, plan.lc,

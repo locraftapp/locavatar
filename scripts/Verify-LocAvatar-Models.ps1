@@ -1,6 +1,6 @@
 # Verifies local model assets without writing or executing any model file.
 param(
-    [string]$ModelRoot = $(if ($env:LOCAVATAR_MODEL_ROOT) {$env:LOCAVATAR_MODEL_ROOT} else {Join-Path $env:APPDATA 'LocAvatar NVIDIA Beta\models'}),
+    [string]$ModelRoot = $(if ($env:LOCAVATAR_MODEL_ROOT) {$env:LOCAVATAR_MODEL_ROOT} else {Join-Path $env:APPDATA 'LocAvatar NVIDIA\models'}),
     [string]$Manifest = (Join-Path (Split-Path -Parent $PSScriptRoot) 'model-manifest.json'),
     [switch]$Voice, [switch]$Upscale
 )

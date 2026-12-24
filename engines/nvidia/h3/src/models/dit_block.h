@@ -5,6 +5,7 @@
 #include "core/ops.h"
 #include "attention.h"
 #include <memory>
+#include <string>
 
 namespace h3 {
 

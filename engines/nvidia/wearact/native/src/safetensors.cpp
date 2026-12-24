@@ -3,10 +3,15 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <cstring>
 #include <nlohmann/json.hpp>
@@ -37,6 +42,20 @@ inline void cuda_check(cudaError_t err, const char* what) {
 SafetensorsFile::~SafetensorsFile() { close(); }
 
 void SafetensorsFile::close() {
+#ifdef _WIN32
+    if (mapped_) {
+        UnmapViewOfFile(mapped_);
+        mapped_ = nullptr;
+    }
+    if (map_handle_) {
+        CloseHandle(static_cast<HANDLE>(map_handle_));
+        map_handle_ = nullptr;
+    }
+    if (file_handle_) {
+        CloseHandle(static_cast<HANDLE>(file_handle_));
+        file_handle_ = nullptr;
+    }
+#else
     if (mapped_ && mapped_ != MAP_FAILED) {
         munmap(const_cast<uint8_t*>(mapped_), file_size_);
     }
@@ -45,6 +64,7 @@ void SafetensorsFile::close() {
         ::close(fd_);
         fd_ = -1;
     }
+#endif
     file_size_ = 0;
     tensors_.clear();
     metadata_.clear();
@@ -52,6 +72,35 @@ void SafetensorsFile::close() {
 
 bool SafetensorsFile::open(const std::string& path) {
     close();
+#ifdef _WIN32
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    if (wlen <= 0) return false;
+    std::wstring wpath(static_cast<size_t>(wlen - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), wlen);
+    HANDLE hf = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER fsz{};
+    if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart < 8) {
+        CloseHandle(hf);
+        return false;
+    }
+    file_size_ = static_cast<size_t>(fsz.QuadPart);
+    HANDLE hm = CreateFileMappingW(hf, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!hm) {
+        CloseHandle(hf);
+        return false;
+    }
+    void* ptr = MapViewOfFile(hm, FILE_MAP_READ, 0, 0, file_size_);
+    if (!ptr) {
+        CloseHandle(hm);
+        CloseHandle(hf);
+        return false;
+    }
+    file_handle_ = hf;
+    map_handle_ = hm;
+    mapped_ = static_cast<const uint8_t*>(ptr);
+#else
     fd_ = ::open(path.c_str(), O_RDONLY);
     if (fd_ < 0) return false;
 
@@ -68,6 +117,7 @@ bool SafetensorsFile::open(const std::string& path) {
     }
     mapped_ = static_cast<const uint8_t*>(ptr);
     madvise(const_cast<uint8_t*>(mapped_), file_size_, MADV_SEQUENTIAL);
+#endif
 
     uint64_t header_len = 0;
     std::memcpy(&header_len, mapped_, sizeof(uint64_t));

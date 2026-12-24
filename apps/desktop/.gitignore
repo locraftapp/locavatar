@@ -4,3 +4,4 @@ src-tauri/target/
 src-tauri/gen/
 
 src-tauri/resources/win-nvidia/
+src-tauri/resources/win-amd/

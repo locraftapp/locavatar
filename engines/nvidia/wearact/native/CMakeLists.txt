@@ -21,20 +21,36 @@ if(NOT LOCAVATAR_CUDNN_INCLUDE OR NOT LOCAVATAR_CUDNN_LIBRARIES)
     set(LOCAVATAR_CUDNN_ROOT "" CACHE PATH "cuDNN 9 installation root")
     if(LOCAVATAR_CUDNN_ROOT)
         find_path(LOCAVATAR_CUDNN_INCLUDE cudnn.h PATHS "${LOCAVATAR_CUDNN_ROOT}" PATH_SUFFIXES include NO_DEFAULT_PATH)
-        find_library(LOCAVATAR_CUDNN_LIBRARY NAMES libcudnn.so.9 cudnn PATHS "${LOCAVATAR_CUDNN_ROOT}" PATH_SUFFIXES lib lib64 NO_DEFAULT_PATH)
+        if(WIN32)
+            find_library(LOCAVATAR_CUDNN_LIBRARY NAMES cudnn64_9 cudnn cudnn64 PATHS "${LOCAVATAR_CUDNN_ROOT}" PATH_SUFFIXES lib lib/x64 NO_DEFAULT_PATH)
+        else()
+            find_library(LOCAVATAR_CUDNN_LIBRARY NAMES libcudnn.so.9 cudnn PATHS "${LOCAVATAR_CUDNN_ROOT}" PATH_SUFFIXES lib lib64 NO_DEFAULT_PATH)
+        endif()
     endif()
     find_path(LOCAVATAR_CUDNN_INCLUDE cudnn.h HINTS "${LOCAVATAR_CUDNN_ROOT}" PATH_SUFFIXES include)
-    find_library(LOCAVATAR_CUDNN_LIBRARY NAMES libcudnn.so.9 cudnn HINTS "${LOCAVATAR_CUDNN_ROOT}" PATH_SUFFIXES lib lib64)
+    if(WIN32)
+        find_library(LOCAVATAR_CUDNN_LIBRARY NAMES cudnn64_9 cudnn cudnn64 HINTS "${LOCAVATAR_CUDNN_ROOT}" PATH_SUFFIXES lib lib/x64)
+    else()
+        find_library(LOCAVATAR_CUDNN_LIBRARY NAMES libcudnn.so.9 cudnn HINTS "${LOCAVATAR_CUDNN_ROOT}" PATH_SUFFIXES lib lib64)
+    endif()
     if(NOT LOCAVATAR_CUDNN_INCLUDE OR NOT LOCAVATAR_CUDNN_LIBRARY)
         message(FATAL_ERROR "cuDNN headers and library are required. Pass -DLOCAVATAR_CUDNN_ROOT=/path/to/cudnn.")
     endif()
     set(LOCAVATAR_CUDNN_LIBRARIES "${LOCAVATAR_CUDNN_LIBRARY}")
     get_filename_component(_wa_cudnn_dir "${LOCAVATAR_CUDNN_LIBRARY}" DIRECTORY)
-    foreach(_sub libcudnn_ops.so.9 libcudnn_cnn.so.9 libcudnn_graph.so.9 libcudnn_engines_precompiled.so.9)
-        if(EXISTS "${_wa_cudnn_dir}/${_sub}")
-            list(APPEND LOCAVATAR_CUDNN_LIBRARIES "${_wa_cudnn_dir}/${_sub}")
-        endif()
-    endforeach()
+    if(WIN32)
+        foreach(_sub cudnn_ops64_9 cudnn_cnn64_9 cudnn_heuristic64_9 cudnn_graph64_9 cudnn_engines_precompiled64_9 cudnn_engines_runtime_compiled64_9)
+            if(EXISTS "${_wa_cudnn_dir}/${_sub}.lib")
+                list(APPEND LOCAVATAR_CUDNN_LIBRARIES "${_wa_cudnn_dir}/${_sub}.lib")
+            endif()
+        endforeach()
+    else()
+        foreach(_sub libcudnn_ops.so.9 libcudnn_cnn.so.9 libcudnn_graph.so.9 libcudnn_engines_precompiled.so.9)
+            if(EXISTS "${_wa_cudnn_dir}/${_sub}")
+                list(APPEND LOCAVATAR_CUDNN_LIBRARIES "${_wa_cudnn_dir}/${_sub}")
+            endif()
+        endforeach()
+    endif()
 endif()
 
 set(WEARACT_THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../vidu-s3/third_party")
@@ -66,8 +82,8 @@ set_source_files_properties(
 target_include_directories(wearact_native_lib
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
-    PRIVATE
         "${LOCAVATAR_CUDNN_INCLUDE}"
+    PRIVATE
         "${WEARACT_THIRD_PARTY_DIR}/nlohmann/include"
         "${WEARACT_THIRD_PARTY_DIR}/flash-attn"
         "${WEARACT_THIRD_PARTY_DIR}/cutlass/include"

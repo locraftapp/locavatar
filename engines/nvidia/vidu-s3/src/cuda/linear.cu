@@ -56,21 +56,28 @@ __global__ void to_fp16(const void* src, __half* dst, int64_t count, DataType dt
 }
 struct BlasHandle {
     cublasHandle_t value = nullptr;
-    BlasHandle() {
-        if (cublasCreate(&value) != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("cuBLAS create failed");
-    }
+    BlasHandle() = default;
     ~BlasHandle() { if (value) cublasDestroy(value); }
+    cublasHandle_t get() {
+        if (!value && cublasCreate(&value) != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("cuBLAS create failed");
+        return value;
+    }
 };
 
-// All native generation work is issued from one host thread on the default
-// CUDA stream. Reusing the handle avoids creating and destroying a cuBLAS
-// context for every projection while preserving the existing stream order.
+// Lazy-initialized per thread so Windows MSVC never calls cublasCreate under
+// the process loader lock during TLS startup callbacks.
 thread_local BlasHandle persistent_blas;
 
 struct LtHandle {
     cublasLtHandle_t value = nullptr;
-    LtHandle() { if (cublasLtCreate(&value) != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("cuBLASLt create failed"); }
+    LtHandle() = default;
     ~LtHandle() { if (value) cublasLtDestroy(value); }
+    cublasLtHandle_t get() {
+        if (!value && cublasLtCreate(&value) != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("cuBLASLt create failed");
+        return value;
+    }
 };
 thread_local LtHandle persistent_lt;
 
@@ -175,7 +182,7 @@ Fp8Plan& get_fp8_plan(int m, int k, int n, bool comfy, bool bias, const void* bi
             sizeof(workspace_bytes)) != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error("FP8 matmul preference failed");
     int count = 0;
-    const auto heuristic_status = cublasLtMatmulAlgoGetHeuristic(persistent_lt.value, plan->op, plan->la, plan->lb,
+    const auto heuristic_status = cublasLtMatmulAlgoGetHeuristic(persistent_lt.get(), plan->op, plan->la, plan->lb,
             plan->lc, plan->lc, plan->preference, 1, &plan->algo, &count);
     if (heuristic_status != CUBLAS_STATUS_SUCCESS || !count) {
         throw std::runtime_error("No FP8 Tensor Core algorithm available for " +
@@ -290,7 +297,7 @@ void linear_cuda(const Tensor& input, const Tensor& weight, const Tensor& bias, 
         constexpr size_t workspace_bytes = size_t(4) << 20;
         Tensor& workspace = fp8_workspace.matmul;
         const float alpha = 1.f, beta = 0.f;
-        if (cublasLtMatmul(persistent_lt.value, plan.op, &alpha, weight.data(), plan.la, x8.data(), plan.lb,
+        if (cublasLtMatmul(persistent_lt.get(), plan.op, &alpha, weight.data(), plan.la, x8.data(), plan.lb,
                 &beta, output.data(), plan.lc, output.data(), plan.lc, &plan.algo.algo,
                 workspace.data(), workspace_bytes, nullptr) != CUBLAS_STATUS_SUCCESS)
             throw std::runtime_error("FP8 Tensor Core GEMM failed");
@@ -318,6 +325,7 @@ void linear_cuda(const Tensor& input, const Tensor& weight, const Tensor& bias, 
         }
         check(cudaGetLastError());
         auto& handle = persistent_blas;
+    handle.get();
         const float alpha = 1, beta = 0;
         if (cublasGemmEx(handle.value, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &alpha,
                          w.data(), fp16 ? CUDA_R_16F : CUDA_R_16BF, k,
@@ -338,6 +346,7 @@ void linear_cuda(const Tensor& input, const Tensor& weight, const Tensor& bias, 
         w = static_cast<const float*>(decoded.data());
     }
     auto& handle = persistent_blas;
+    handle.get();
     // Disable TF32 so this path can serve as a numerical reference.
     if (cublasSetMathMode(handle.value, tensor_core ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH) != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error("cuBLAS math mode failed");
@@ -372,6 +381,7 @@ void linear_cuda_into(const Tensor& input, const Tensor& weight, float scale,
         w = static_cast<const float*>(decoded.data());
     }
     auto& handle = persistent_blas;
+    handle.get();
     if (cublasSetMathMode(handle.value, tensor_core ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH) != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error("cuBLAS math mode failed");
     const float beta = accumulate ? 1.f : 0.f;

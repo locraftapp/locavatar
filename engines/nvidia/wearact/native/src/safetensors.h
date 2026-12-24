@@ -64,7 +64,12 @@ public:
     void* upload_cuda_raw(const std::string& name) const;
 
 private:
+#ifdef _WIN32
+    void* file_handle_ = nullptr;
+    void* map_handle_ = nullptr;
+#else
     int fd_ = -1;
+#endif
     const uint8_t* mapped_ = nullptr;
     size_t file_size_ = 0;
     std::unordered_map<std::string, TensorMeta> tensors_;

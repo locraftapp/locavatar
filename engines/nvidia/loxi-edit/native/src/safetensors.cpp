@@ -1,9 +1,14 @@
 #include "safetensors.h"
 
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <cstring>
 #include <stdexcept>
@@ -37,6 +42,35 @@ inline uint16_t f32_to_bf16_bits(float f) {
 }  // namespace
 
 SafetensorsFile::SafetensorsFile(const std::string& path) : path_(path) {
+#ifdef _WIN32
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    if (wlen <= 0) throw std::runtime_error("Cannot convert safetensors path to UTF-16: " + path);
+    std::wstring wpath(static_cast<size_t>(wlen - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), wlen);
+    HANDLE hf = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) throw std::runtime_error("Failed to open safetensors file: " + path);
+    LARGE_INTEGER fsz{};
+    if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart < 16) {
+        CloseHandle(hf);
+        throw std::runtime_error("Safetensors file too small or unreadable: " + path);
+    }
+    file_size_ = static_cast<size_t>(fsz.QuadPart);
+    HANDLE hm = CreateFileMappingW(hf, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!hm) {
+        CloseHandle(hf);
+        throw std::runtime_error("CreateFileMappingW failed: " + path);
+    }
+    void* ptr = MapViewOfFile(hm, FILE_MAP_READ, 0, 0, file_size_);
+    if (!ptr) {
+        CloseHandle(hm);
+        CloseHandle(hf);
+        throw std::runtime_error("MapViewOfFile failed: " + path);
+    }
+    file_handle_ = hf;
+    map_handle_ = hm;
+    mapped_ = static_cast<const uint8_t*>(ptr);
+#else
     fd_ = ::open(path.c_str(), O_RDONLY);
     if (fd_ < 0) throw std::runtime_error("Failed to open safetensors file: " + path);
     struct stat st{};
@@ -58,6 +92,7 @@ SafetensorsFile::SafetensorsFile(const std::string& path) : path_(path) {
         throw std::runtime_error("mmap failed: " + path);
     }
     mapped_ = static_cast<const uint8_t*>(ptr);
+#endif
 
     uint64_t header_len = 0;
     std::memcpy(&header_len, mapped_, sizeof(uint64_t));
@@ -84,12 +119,22 @@ SafetensorsFile::~SafetensorsFile() { close(); }
 
 SafetensorsFile::SafetensorsFile(SafetensorsFile&& other) noexcept
     : path_(std::move(other.path_)),
+#ifdef _WIN32
+      file_handle_(other.file_handle_),
+      map_handle_(other.map_handle_),
+#else
       fd_(other.fd_),
+#endif
       mapped_(other.mapped_),
       file_size_(other.file_size_),
       data_base_(other.data_base_),
       metas_(std::move(other.metas_)) {
+#ifdef _WIN32
+    other.file_handle_ = nullptr;
+    other.map_handle_ = nullptr;
+#else
     other.fd_ = -1;
+#endif
     other.mapped_ = nullptr;
     other.file_size_ = 0;
 }
@@ -98,12 +143,22 @@ SafetensorsFile& SafetensorsFile::operator=(SafetensorsFile&& other) noexcept {
     if (this != &other) {
         close();
         path_ = std::move(other.path_);
+#ifdef _WIN32
+        file_handle_ = other.file_handle_;
+        map_handle_ = other.map_handle_;
+#else
         fd_ = other.fd_;
+#endif
         mapped_ = other.mapped_;
         file_size_ = other.file_size_;
         data_base_ = other.data_base_;
         metas_ = std::move(other.metas_);
+#ifdef _WIN32
+        other.file_handle_ = nullptr;
+        other.map_handle_ = nullptr;
+#else
         other.fd_ = -1;
+#endif
         other.mapped_ = nullptr;
         other.file_size_ = 0;
     }
@@ -111,6 +166,20 @@ SafetensorsFile& SafetensorsFile::operator=(SafetensorsFile&& other) noexcept {
 }
 
 void SafetensorsFile::close() {
+#ifdef _WIN32
+    if (mapped_ != nullptr) {
+        UnmapViewOfFile(mapped_);
+        mapped_ = nullptr;
+    }
+    if (map_handle_ != nullptr) {
+        CloseHandle(static_cast<HANDLE>(map_handle_));
+        map_handle_ = nullptr;
+    }
+    if (file_handle_ != nullptr) {
+        CloseHandle(static_cast<HANDLE>(file_handle_));
+        file_handle_ = nullptr;
+    }
+#else
     if (mapped_ != nullptr) {
         ::munmap(const_cast<uint8_t*>(mapped_), file_size_);
         mapped_ = nullptr;
@@ -119,6 +188,7 @@ void SafetensorsFile::close() {
         ::close(fd_);
         fd_ = -1;
     }
+#endif
 }
 
 bool SafetensorsFile::has(const std::string& name) const {

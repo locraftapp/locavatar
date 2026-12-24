@@ -7,10 +7,15 @@
 #include <limits>
 #include <algorithm>
 #include <nlohmann/json.hpp>
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#else
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
+#endif
 #include <cuda_runtime.h>
 
 namespace h3 {
@@ -28,13 +33,13 @@ struct SafetensorsLoader::Impl {
     std::string file_path;
     size_t total_size = 0;
     uint64_t data_start = 0;
-    void* mapping = MAP_FAILED;
+    void* mapping = nullptr;
     size_t mapping_bytes = 0;
     std::shared_ptr<const void> mapping_owner;
 
     bool load_from_file(const std::string& path, bool validate_payload) {
         mapping_owner.reset();
-        mapping = MAP_FAILED; mapping_bytes = 0;
+        mapping = nullptr; mapping_bytes = 0;
         tensors.clear();
         metadata.clear();
         file_path.clear();
@@ -147,7 +152,38 @@ bool SafetensorsLoader::load(const std::string& file_path, bool validate_payload
 }
 
 void SafetensorsLoader::enable_mmap_cuda() {
-    if (impl_->mapping != MAP_FAILED) return;
+    if (impl_->mapping != nullptr) return;
+#ifdef _WIN32
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, impl_->file_path.c_str(), -1, nullptr, 0);
+    if (wlen <= 0) throw std::runtime_error("Cannot convert safetensors path to UTF-16");
+    std::wstring wpath(static_cast<size_t>(wlen - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, impl_->file_path.c_str(), -1, wpath.data(), wlen);
+    HANDLE file = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot open safetensors mapping");
+    LARGE_INTEGER fsize{};
+    if (!GetFileSizeEx(file, &fsize) || static_cast<uint64_t>(fsize.QuadPart) != impl_->total_size) {
+        CloseHandle(file);
+        throw std::runtime_error("Safetensors mapping size changed");
+    }
+    HANDLE hmap = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!hmap) {
+        CloseHandle(file);
+        throw std::runtime_error("Safetensors mapping failed");
+    }
+    void* mapping = MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, impl_->total_size);
+    if (!mapping) {
+        CloseHandle(hmap);
+        CloseHandle(file);
+        throw std::runtime_error("Safetensors mapping view failed");
+    }
+    impl_->mapping_owner = std::shared_ptr<const void>(mapping, [hmap, file](const void* address) {
+        UnmapViewOfFile(address);
+        CloseHandle(hmap);
+        CloseHandle(file);
+    });
+    impl_->mapping = mapping; impl_->mapping_bytes = impl_->total_size;
+#else
     const int fd = open(impl_->file_path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) throw std::runtime_error("Cannot open safetensors mapping");
     struct stat info{};
@@ -161,6 +197,7 @@ void SafetensorsLoader::enable_mmap_cuda() {
         munmap(const_cast<void*>(address), bytes);
     });
     impl_->mapping = mapping; impl_->mapping_bytes = impl_->total_size;
+#endif
 }
 
 SafetensorsLoader::MappedPages SafetensorsLoader::mapped_tensor_pages(const std::string& name, size_t budget_bytes) {
@@ -169,9 +206,16 @@ SafetensorsLoader::MappedPages SafetensorsLoader::mapped_tensor_pages(const std:
     const auto& info = it->second;
     MappedPages view;
     if (!budget_bytes || info.begin == info.end) return view;
+#ifdef _WIN32
+    SYSTEM_INFO sys_info{};
+    GetSystemInfo(&sys_info);
+    const size_t page = static_cast<size_t>(sys_info.dwPageSize);
+    if (page == 0) return view;
+#else
     const long page_size = sysconf(_SC_PAGESIZE);
     if (page_size <= 0) return view;
     const size_t page = static_cast<size_t>(page_size);
+#endif
     const size_t start = impl_->data_start + info.begin;
     const size_t end = impl_->data_start + info.end;
     const size_t span = end - (start / page * page);
@@ -198,7 +242,7 @@ uint64_t SafetensorsLoader::MappedPages::prefault() const {
 }
 
 Tensor SafetensorsLoader::get_tensor_cuda(const std::string& name) {
-    if (impl_->mapping == MAP_FAILED) return get_tensor(name).to_cuda();
+    if (impl_->mapping == nullptr) return get_tensor(name).to_cuda();
     const auto it = impl_->tensors.find(name);
     if (it == impl_->tensors.end()) throw std::runtime_error("Tensor not found: " + name);
     const auto& info = it->second;

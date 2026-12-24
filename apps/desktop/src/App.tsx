@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Minus, Moon, Settings, Square, Sun, X } from "lucide-react";
+import { AlertTriangle, Minus, Moon, Settings, Square, Sun, X } from "lucide-react";
 import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
 import { LogoMark } from "./design/LogoMark";
 import { fetchStatus, LlmModelConfig, ServerStatus, switchVoice, VoiceEntry } from "./lib/api";
@@ -57,6 +57,12 @@ export function App() {
   const [h3ModelRoot, setH3ModelRoot] = useState<string>(() => {
     return localStorage.getItem("locavatar.h3ModelRoot")?.trim() || "";
   });
+  const [wearactModelRoot, setWearactModelRoot] = useState<string>(() => {
+    return localStorage.getItem("locavatar.wearactModelRoot")?.trim() || "";
+  });
+  const [loxiModelRoot, setLoxiModelRoot] = useState<string>(() => {
+    return localStorage.getItem("locavatar.loxiModelRoot")?.trim() || "";
+  });
   const [launcher, setLauncher] = useState<LauncherConfig>(() => {
     try {
       const saved = localStorage.getItem("locavatar.launcher");
@@ -92,6 +98,7 @@ export function App() {
   const [startingEngine, setStartingEngine] = useState(false);
   const [engineStartError, setEngineStartError] = useState<string | null>(null);
   const [retryAttempt, setRetryAttempt] = useState(0);
+  const [hwBannerDismissed, setHwBannerDismissed] = useState(false);
 
   const [mossCatalog, setMossCatalog] = useState<MossVoiceCatalog | null>(null);
   const [activeVoice, setActiveVoice] = useState<string>(() => {
@@ -122,6 +129,16 @@ export function App() {
   }, [h3ModelRoot]);
 
   useEffect(() => {
+    if (wearactModelRoot.trim()) localStorage.setItem("locavatar.wearactModelRoot", wearactModelRoot.trim());
+    else localStorage.removeItem("locavatar.wearactModelRoot");
+  }, [wearactModelRoot]);
+
+  useEffect(() => {
+    if (loxiModelRoot.trim()) localStorage.setItem("locavatar.loxiModelRoot", loxiModelRoot.trim());
+    else localStorage.removeItem("locavatar.loxiModelRoot");
+  }, [loxiModelRoot]);
+
+  useEffect(() => {
     localStorage.setItem("locavatar.launcher", JSON.stringify(launcher));
   }, [launcher]);
 
@@ -143,28 +160,40 @@ export function App() {
     void getPlatformInfo().then(setPlatform);
     void getDefaultPaths().then((defaults) => {
       if (!defaults) return;
+      const stripUnc = (v?: string) => (v ? v.replace(/^\\\\\?\\/, "") : "");
       setModelRoot((cur) => {
-        if (!cur || cur === LEGACY_LINUX_MODEL_ROOT) {
+        const clean = stripUnc(cur);
+        if (!clean || clean === LEGACY_LINUX_MODEL_ROOT) {
           return defaults.model_root;
         }
-        return cur;
+        return clean;
       });
-      setH3ModelRoot((cur) => cur || defaults.h3_model_root);
-      setLauncher((cur) => ({
-        enginePath:
-          !cur.enginePath || cur.enginePath === DEFAULT_LAUNCHER.enginePath
-            ? defaults.engine_path
-            : cur.enginePath,
-        h3EnginePath: cur.h3EnginePath?.trim() ? cur.h3EnginePath : defaults.h3_engine_path,
-        workDir:
-          !cur.workDir || cur.workDir === DEFAULT_LAUNCHER.workDir
-            ? defaults.work_dir
-            : cur.workDir,
-        imagePath:
-          !cur.imagePath || cur.imagePath === DEFAULT_LAUNCHER.imagePath
-            ? defaults.image_path
-            : cur.imagePath,
-      }));
+      setH3ModelRoot((cur) => stripUnc(cur) || defaults.h3_model_root);
+      setWearactModelRoot((cur) => stripUnc(cur) || defaults.wearact_model_root || "");
+      setLoxiModelRoot((cur) => stripUnc(cur) || defaults.loxi_model_root || "");
+      setLauncher((cur) => {
+        const cleanEngine = stripUnc(cur.enginePath);
+        const cleanH3 = stripUnc(cur.h3EnginePath);
+        const cleanWa = stripUnc(cur.wearactEnginePath);
+        const cleanLx = stripUnc(cur.loxiEnginePath);
+        return {
+          enginePath:
+            !cleanEngine || cleanEngine === DEFAULT_LAUNCHER.enginePath
+              ? defaults.engine_path
+              : cleanEngine,
+          h3EnginePath: cleanH3.trim() ? cleanH3 : defaults.h3_engine_path,
+          wearactEnginePath: cleanWa.trim() ? cleanWa : (defaults.wearact_engine_path || ""),
+          loxiEnginePath: cleanLx.trim() ? cleanLx : (defaults.loxi_engine_path || ""),
+          workDir:
+            !cur.workDir || cur.workDir === DEFAULT_LAUNCHER.workDir
+              ? defaults.work_dir
+              : stripUnc(cur.workDir),
+          imagePath:
+            !cur.imagePath || cur.imagePath === DEFAULT_LAUNCHER.imagePath
+              ? defaults.image_path
+              : stripUnc(cur.imagePath),
+        };
+      });
     });
   }, []);
 
@@ -239,8 +268,12 @@ export function App() {
               ? defaults?.engine_path ?? launcher.enginePath
               : launcher.enginePath,
           h3_engine_path: launcher.h3EnginePath?.trim() || defaults?.h3_engine_path || undefined,
+          wearact_engine_path: launcher.wearactEnginePath?.trim() || defaults?.wearact_engine_path || undefined,
+          loxi_engine_path: launcher.loxiEnginePath?.trim() || defaults?.loxi_engine_path || undefined,
           model_root: modelRoot.trim(),
           h3_model_root: h3ModelRoot.trim() || defaults?.h3_model_root || undefined,
+          wearact_model_root: wearactModelRoot.trim() || defaults?.wearact_model_root || undefined,
+          loxi_model_root: loxiModelRoot.trim() || defaults?.loxi_model_root || undefined,
           // Absolute paths: the raw defaults are relative to the repo root and
           // do not resolve once the app runs from another working directory.
           image_path: defaults?.image_path ?? launcher.imagePath,
@@ -466,6 +499,32 @@ export function App() {
         )}
       </header>
 
+      {/* Startup AMD Hardware / VRAM Compatibility Warning Banner */}
+      {!hwBannerDismissed &&
+        (platform.hardware_status === "unsupported" ||
+          platform.hardware_status === "limited_vram") &&
+        (locale === "zh" ? platform.hardware_warning_zh : platform.hardware_warning_en) && (
+          <div
+            className={`hw-compat-banner ${
+              platform.hardware_status === "unsupported" ? "is-danger" : "is-warn"
+            }`}
+            role="alert"
+          >
+            <AlertTriangle size={15} className="hw-compat-icon" />
+            <span className="hw-compat-text">
+              {locale === "zh" ? platform.hardware_warning_zh : platform.hardware_warning_en}
+            </span>
+            <button
+              type="button"
+              className="hw-compat-close"
+              aria-label={locale === "zh" ? "关闭提示" : "Dismiss warning"}
+              onClick={() => setHwBannerDismissed(true)}
+            >
+              <X size={13} />
+            </button>
+          </div>
+        )}
+
       {/* Main Active Workspace */}
       <main className="demo-main">
         {workspaceTab === "avatar" ? (
@@ -524,6 +583,10 @@ export function App() {
           onChangeModelRoot={setModelRoot}
           h3ModelRoot={h3ModelRoot}
           onChangeH3ModelRoot={setH3ModelRoot}
+          wearactModelRoot={wearactModelRoot}
+          onChangeWearactModelRoot={setWearactModelRoot}
+          loxiModelRoot={loxiModelRoot}
+          onChangeLoxiModelRoot={setLoxiModelRoot}
           onModelsChanged={() => {
             void refreshStatus();
             void refreshLocalVoices();

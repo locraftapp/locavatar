@@ -171,51 +171,91 @@ Open [Live Swap · Loxi-Edit](http://127.0.0.1:8894/?mode=swap), upload the driv
 
 ## Windows Desktop App
 
-LocAvatar now natively supports **Windows 10/11 (x64)** via a dedicated desktop application (`apps/desktop`, built with **Tauri 2 + Rust + React**, zero Python required for the local speech stack and Vidu S3 CUDA inference). The top navigation integrates **Live Avatar** (with **Vidu S3 / SenseNova-Realita H3** model switching), **Live Try-On (`WearAct-480p`)**, and **Live Swap (`Loxi-Edit`)** — featuring instant **EN / ZH** localization, video upload & live webcam preview, output size & NanoVSR super-resolution selectors, and resumable SHA-256 verified model downloads inside **Settings → Models**.
+### NVIDIA CUDA Windows Desktop App (`v1.0.0` · Zero-Python Installer)
 
-### Interface Showcase (English)
+On **Windows 10/11 (x64) with NVIDIA RTX 30 / 40 / 50 series GPUs**, **LocAvatar NVIDIA (`v1.0.0`)** ships as a **zero-Python NSIS installer ([`LocAvatar NVIDIA_1.0.0_x64-setup.exe`](https://github.com/locraftapp/locavatar/releases/tag/v1.0.0), 407.0 MB)** paired with a verified CUDA 12.4 / cuDNN 9 / LibTorch runtime pack ([`LocAvatar-NVIDIA-Runtime-v1.0.0-cu124.zip`](https://github.com/locraftapp/locavatar/releases/tag/v1.0.0), 1,988.3 MB) — running all 4 core models **100% locally with zero Python, zero CUDA Toolkit, and zero FFmpeg setup** on target machines:
 
-| Live Avatar (Vidu S3 / Realita H3) | Live Try-On (WearAct-480p) | Live Swap (Loxi-Edit) |
-| :---: | :---: | :---: |
-| <img src="docs/images/desktop-win-avatar-en.png" alt="Windows Desktop App - Live Avatar (EN)" width="320" /> | <img src="docs/images/desktop-win-tryon-en.png" alt="Windows Desktop App - Live Try-On (EN)" width="320" /> | <img src="docs/images/desktop-win-swap-en.png" alt="Windows Desktop App - Live Swap (EN)" width="320" /> |
+- **All 4 Models Native on NVIDIA CUDA (Zero Python)**: **Vidu S3** (`vidu_generate.exe` + `vidu_worker.dll`), **SenseNova-Realita H3** (pure-Rust `h3_native` + `h3_stream_daemon.exe`, **zero Python**), **WearAct-480p** (`wearact_native.exe`), **Loxi-Edit** (`loxi_native.exe`), plus **NanoVSR 2×/4×** super-resolution and offline local speech (**MOSS-TTS**, **SenseVoice ASR**, **Silero VAD**).
+- **Multi-Architecture CUDA Fat Binaries (`sm_80;sm_86;sm_89` + `compute_89` PTX)**: Single build supports **Ampere (`sm_80`/`sm_86`, RTX 3090/3080)**, **Ada Lovelace (`sm_89`, RTX 4090/4080/4070)**, and forward-JITs cleanly to **Hopper (`sm_90`)** and **Blackwell (`sm_120`, RTX 5090/5080)** via bundled PTX, with static `ffmpeg.exe`/`ffprobe.exe`, WebView2 offline installer, and VC++ x64 runtimes included.
+- **Startup Hardware & Runtime Probe (`nv_gpu_probe.exe`)**: Automatically detects GPU model, compute capability (`sm_XX`), VRAM, NVIDIA driver version (CUDA 12.4+ / R550+), and companion runtime readiness on startup — showing graded bilingual warnings for low VRAM (< 16 GB), Ampere FP8 limits, missing companion runtime pack, outdated drivers, or unsupported non-NVIDIA / pre-Ampere GPUs.
+- **Built-in Higgsfield Demo Presets**: Ships with ready-to-run **WearAct (`01_higgsfield_black_tee` + `dance_01`)** and **Loxi-Edit (`05_fashion_walk`)** presets so you can test real-time virtual try-on and character swap immediately after linking or downloading model weights.
+
+#### NVIDIA Windows App Live Screenshots (English)
+
+| Live Avatar · Vidu S3 (`384×672 → 768×1344`, 2× SR) | Live Avatar · Realita H3 (Zero-Python Native Rust) |
+| :---: | :---: |
+| <img src="docs/images/desktop-win-avatar-en.png" alt="LocAvatar NVIDIA Windows App - Live Avatar Vidu S3 (EN)" width="440" /> | <img src="docs/images/desktop-win-h3-en.png" alt="LocAvatar NVIDIA Windows App - Live Avatar Realita H3 (EN)" width="440" /> |
+| **Live Try-On (`WearAct-480p` · Higgsfield Preset · RTX 4090)** | **Live Swap (`Loxi-Edit` · Higgsfield Preset · RTX 4090)** |
+| <img src="docs/images/desktop-win-tryon-en.png" alt="LocAvatar NVIDIA Windows App - Live Try-On WearAct (EN)" width="440" /> | <img src="docs/images/desktop-win-swap-en.png" alt="LocAvatar NVIDIA Windows App - Live Swap Loxi-Edit (EN)" width="440" /> |
+
+| Model Management & NVIDIA GPU Detection (`Settings → Models`) |
+| :---: |
+| <img src="docs/images/desktop-win-models-en.png" alt="LocAvatar NVIDIA Windows App - Model Management and GPU Detection (EN)" width="580" /> |
 
 <details>
-<summary><strong>View Chinese UI Screenshots (实时数字人 / 实时换衣 / 实时换人)</strong></summary>
+<summary><strong>View Chinese UI Screenshots (NVIDIA Windows 桌面应用中文实测界面)</strong></summary>
 
-| 实时数字人（Vidu S3 / Realita H3） | 实时换衣（WearAct-480p） | 实时换人（Loxi-Edit） |
-| :---: | :---: | :---: |
-| <img src="docs/images/desktop-win-avatar-zh.png" alt="Windows Desktop App - Live Avatar (ZH)" width="320" /> | <img src="docs/images/desktop-win-tryon-zh.png" alt="Windows Desktop App - Live Try-On (ZH)" width="320" /> | <img src="docs/images/desktop-win-swap-zh.png" alt="Windows Desktop App - Live Swap (ZH)" width="320" /> |
+| 实时数字人 · Vidu S3（`384×672 → 768×1344`，2× 超分） | 实时数字人 · Realita H3（纯 Rust 零 Python 原生引擎） |
+| :---: | :---: |
+| <img src="docs/images/desktop-win-avatar-zh.png" alt="LocAvatar NVIDIA Windows 桌面应用 - 实时数字人 Vidu S3（中文）" width="440" /> | <img src="docs/images/desktop-win-h3-zh.png" alt="LocAvatar NVIDIA Windows 桌面应用 - 实时数字人 Realita H3（中文）" width="440" /> |
+| **实时换衣（`WearAct-480p` · Higgsfield 内置示例 · RTX 4090 实测）** | **实时换人（`Loxi-Edit` · Higgsfield 内置示例 · RTX 4090 实测）** |
+| <img src="docs/images/desktop-win-tryon-zh.png" alt="LocAvatar NVIDIA Windows 桌面应用 - 实时换衣 WearAct（中文）" width="440" /> | <img src="docs/images/desktop-win-swap-zh.png" alt="LocAvatar NVIDIA Windows 桌面应用 - 实时换人 Loxi-Edit（中文）" width="440" /> |
+
+| 模型管理与 NVIDIA 显卡架构检测（`设置 → 模型管理`） |
+| :---: |
+| <img src="docs/images/desktop-win-models-zh.png" alt="LocAvatar NVIDIA Windows 桌面应用 - 模型管理与显卡检测（中文）" width="580" /> |
 
 </details>
 
-### Prerequisites to Launch the Windows App
+#### How to Install & Use (NVIDIA Windows `v1.0.0`)
+
+1. **Install the NVIDIA Driver**: Ensure Windows 10/11 (x64) has an official **NVIDIA Game Ready or Studio Driver 550+** (CUDA 12.4+; **570+** for RTX 50 series). No Python, CUDA Toolkit, or FFmpeg installation is required.
+2. **Download Release Assets**: From [GitHub Release `v1.0.0`](https://github.com/locraftapp/locavatar/releases/tag/v1.0.0), download both files into the same folder:
+   - `LocAvatar NVIDIA_1.0.0_x64-setup.exe` (`407.0 MB`, SHA-256: `89E60508196FED4AD73BF8CFFA01C2C16A36E2F7F3C8E4F4C5BC297C4A547F22`)
+   - `LocAvatar-NVIDIA-Runtime-v1.0.0-cu124.zip` (`1,988.3 MB`, SHA-256: `80C7EF8C2B6217CAFF1586ECB0961BF8033EF7E2898A9689423B6EEDC4B43814`)
+3. **Install App + Companion Runtime** (unsigned direct build — if Windows SmartScreen prompts, verify SHA-256 and click **More info → Run anyway**):
+   - **Option A — One-command verified install (PowerShell)** using [`scripts/Install-LocAvatar-NVIDIA.ps1`](scripts/Install-LocAvatar-NVIDIA.ps1) and [`scripts/Install-LocAvatar-NVIDIA-Runtime.ps1`](scripts/Install-LocAvatar-NVIDIA-Runtime.ps1) in the download folder:
+     ```powershell
+     .\Install-LocAvatar-NVIDIA.ps1 `
+       -InstallerSha256 '89E60508196FED4AD73BF8CFFA01C2C16A36E2F7F3C8E4F4C5BC297C4A547F22' `
+       -RuntimeSha256 '80C7EF8C2B6217CAFF1586ECB0961BF8033EF7E2898A9689423B6EEDC4B43814'
+     ```
+   - **Option B — GUI installer + runtime extraction**: Double-click `LocAvatar NVIDIA_1.0.0_x64-setup.exe` (installs to `%LOCALAPPDATA%\LocAvatar NVIDIA` without touching system `PATH`), then extract the runtime pack into `%LOCALAPPDATA%\LocAvatar NVIDIA\resources\win-nvidia\` via `.\Install-LocAvatar-NVIDIA-Runtime.ps1`.
+4. **Launch & Provision Models**: Open **LocAvatar NVIDIA** from the Start Menu (uses local port `18894` and `%APPDATA%\LocAvatar NVIDIA`).
+   - Startup automatically checks your NVIDIA GPU, compute capability, VRAM, driver, and runtime pack.
+   - First-time users can download weights directly from the startup dialog or **Settings → Models** (resumable SHA-256 verified downloads).
+   - If you already downloaded weights locally, click **Later** and point **Settings → Models** to your existing `avatar-mini-int4`, `SenseNova-Realita-V1.0-Comfyui`, `wearact-480p-fp8`, and `Loxi-Edit-FP8` folders.
+5. **Run All 4 Workspaces**:
+   - **Live Avatar**: Switch freely between **Vidu S3 Avatar Mini** and **SenseNova-Realita (H3)**, upload any vertical portrait, select resolution (`288`/`384`/`480`/`640` + optional `2× SR` NanoVSR), and chat in **Text** or **Voice** mode (with 10 built-in EN/ZH MOSS-TTS voices + zero-shot voice cloning).
+   - **Live Try-On (`WearAct-480p`)**: Click the built-in **Higgsfield · Lounge Black Graphic Tee** (or **Studio Dance**) preset — or upload your own MP4/MOV video and garment image — and click **Start Try-On** (~24–27 fps steady on RTX 4090 at `480×832`).
+   - **Live Swap (`Loxi-Edit`)**: Click the built-in **Higgsfield · Urban Style Walk** preset — or upload any driving video and target character portrait — and click **Start Swap** (~24–28 fps steady on RTX 4090 at `480×832`).
+
+### Prerequisites & Requirements
 
 | Category | Requirements & Notes |
 | --- | --- |
-| **Operating System** | Windows 10 / Windows 11 (64-bit x64) with Microsoft WebView2 Runtime (pre-installed on Win10/11; bundled offline in the NSIS installer) and Visual C++ x64 Redistributable. |
-| **GPU & Driver** | For local native CUDA inference, **NVIDIA RTX 4090 (24 GB, `sm_89`)** or newer with an up-to-date official NVIDIA driver is recommended. Without a local NVIDIA GPU, you can still run text/MOSS-TTS audio mode or point **Settings → Engine** to a remote Linux GPU server. |
-| **Disk Space** | Core bundle (Vidu S3 Avatar Mini INT4 + MOSS-TTS) requires **~42.5 GB** free space; optional SenseVoice ASR + Silero VAD requires ~242 MB; optional **SenseNova-Realita H3** core weights downloaded via **Settings → Models** require an additional **~36 GB**. |
-| **Dev Launch Toolchain** | Running from source (`npm run tauri dev`) requires **Node.js 18+** (LTS 20/22 recommended), **Rust / Cargo 1.77+**, and **Visual Studio 2022 C++ Build Tools** (*Desktop development with C++*). Building/running the local CUDA engine (`build-win\bin\vidu_generate.exe`) also requires **CUDA Toolkit 12.4+**, **LibTorch 2.5.1+cu124**, **cuDNN 9**, **CMake 3.25+**, **Ninja**, and **FFmpeg**. |
-| **Devices & Optional Services** | Text mode works out of the box without a microphone or external LLM (built-in replies + local MOSS-TTS). Voice mode requires a microphone plus SenseVoice + Silero VAD. Live Try-On & Live Swap support video file upload and webcam preview locally, and connect to a configured `WearAct` / `Loxi-Edit` GPU endpoint for rendering. |
+| **Operating System** | Windows 10 / Windows 11 (64-bit x64). WebView2 Evergreen offline installer and VC++ x64 runtime DLLs are bundled in the NSIS setup. |
+| **GPU & Driver** | **NVIDIA RTX 4090 (24 GB, `sm_89`)** or **RTX 5090 (32 GB, `sm_120`)** recommended; **RTX 4070/4080 (12–16 GB)** and **RTX 3090 (`sm_86`)** are supported with startup advisories (WearAct/Loxi-Edit require hardware FP8 on `sm_89+`). Requires official NVIDIA driver **550+** (CUDA 12.4+; 570+ for RTX 50 series). |
+| **Disk Space** | Vidu S3 Avatar Mini INT4 + MOSS-TTS requires **~42.5 GB**; optional SenseVoice ASR + Silero VAD (~242 MB); optional **SenseNova-Realita H3** (~36 GB); **WearAct-480p FP8** (~6.2 GB); **Loxi-Edit FP8** (~2.8 GB). |
+| **Zero-Python Packaged App** | End users installing `v1.0.0` need **no Python, no CUDA Toolkit, no LibTorch, and no FFmpeg**. |
+| **Building from Source** | Building installers from source (`.\scripts\build-windows-nvidia-desktop.ps1 -BundleNsis`) requires **Node.js 20/22**, **Rust / Cargo 1.77+**, **VS 2022 C++ Build Tools**, **CUDA Toolkit 12.4+**, **LibTorch 2.5.1+cu124**, **cuDNN 9**, **CMake 3.25+**, **Ninja**, and static **FFmpeg/FFprobe**. |
 
 <details>
-<summary><strong>Quick Start — Launch Windows Desktop App (PowerShell)</strong></summary>
+<summary><strong>Build from Source — NVIDIA Windows Desktop App & Installer (PowerShell)</strong></summary>
 
 ```powershell
-# 1. Build the local Windows CUDA engine into build-win\bin\ (see docs/windows-nvidia-engine.md)
-#    Expected files: vidu_generate.exe, vidu_worker.dll, vidu-tokenizer.exe
+# One-command multi-arch native CUDA build + Vite frontend + NSIS v1.0.0 installer + companion runtime ZIP
+.\scripts\build-windows-nvidia-desktop.ps1 -BundleNsis
 
-# 2. Add CUDA & LibTorch DLL paths; optionally point LOCAVATAR_MODEL_ROOT to an existing model cache
+# Or run in dev mode against locally built engines in build-win\bin\
 $env:PATH = "D:\path\to\libtorch\lib;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4\bin;$env:PATH"
 $env:LOCAVATAR_MODEL_ROOT = "D:\path\to\models\avatar-mini-int4"
-
-# 3. Install frontend dependencies and launch the Windows desktop window
 cd apps\desktop
 npm install
 npm run tauri dev
 ```
 
-For building the Windows NSIS installer and runtime bundle, see [docs/windows-nvidia-installer.md](docs/windows-nvidia-installer.md) and [apps/desktop/README.md](apps/desktop/README.md).
+For detailed packaging steps, verification gates, and uninstall instructions, see [docs/windows-nvidia-installer.md](docs/windows-nvidia-installer.md), [AGENTS.md](AGENTS.md), and [apps/desktop/README.md](apps/desktop/README.md).
 
 </details>
 
