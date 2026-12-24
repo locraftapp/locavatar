@@ -669,6 +669,6 @@ LocAvatar 基于并借鉴了以下优秀的开源模型、推理引擎与量化�
 
 ## 交流群
 
-<p align="center">
-  <img src="assets/demo/locavatar%E4%BA%A4%E6%B5%81%E7%BE%A4.JPG" width="240" alt="扫码加入 LocAvatar 微信交流群" />
-</p>
+| 微信交流群 | Discord 社区（[`discord.gg/Y45E2aj72m`](https://discord.gg/Y45E2aj72m)） |
+| :---: | :---: |
+| <img src="assets/demo/locavatar%E4%BA%A4%E6%B5%81%E7%BE%A4.JPG" width="240" alt="扫码加入 LocAvatar 微信交流群" /> | <a href="https://discord.gg/Y45E2aj72m"><img src="assets/demo/discord%E4%BA%A4%E6%B5%81%E7%BE%A4.png" width="240" alt="扫码或点击加入 LocAvatar Discord 社区" /></a><br /><a href="https://discord.gg/Y45E2aj72m"><strong>点击加入 LocAvatar Discord →</strong></a> |

@@ -670,6 +670,6 @@ See [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for co
 
 ## Community
 
-<p align="center">
-  <img src="assets/demo/locavatar%E4%BA%A4%E6%B5%81%E7%BE%A4.JPG" width="240" alt="Scan to join the LocAvatar WeChat community group" />
-</p>
+| WeChat Group (微信交流群) | Discord ([`discord.gg/Y45E2aj72m`](https://discord.gg/Y45E2aj72m)) |
+| :---: | :---: |
+| <img src="assets/demo/locavatar%E4%BA%A4%E6%B5%81%E7%BE%A4.JPG" width="240" alt="Scan to join the LocAvatar WeChat community group" /> | <a href="https://discord.gg/Y45E2aj72m"><img src="assets/demo/discord%E4%BA%A4%E6%B5%81%E7%BE%A4.png" width="240" alt="Scan or click to join the LocAvatar Discord server" /></a><br /><a href="https://discord.gg/Y45E2aj72m"><strong>Join LocAvatar Discord →</strong></a> |
