@@ -261,10 +261,44 @@ details.live-log > summary .headline { margin-left: auto; color: var(--lc-text-s
 }
 .tryon-garment-pip img { width: 100%; height: 100%; object-fit: contain; display: block; }
 
+/* ---- Live Video Edit (Vidu-S3 Editing-Mini / JoyAI-Video-Edit 1.1) ---- */
+.edit-model-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.edit-model-chip {
+  text-align: left; padding: 7px 9px; border-radius: var(--lc-radius-sm);
+  border: 1px solid var(--lc-stroke); background: var(--lc-surface-muted); cursor: pointer;
+  transition: border-color var(--lc-motion-quick), background var(--lc-motion-quick);
+}
+.edit-model-chip:hover { border-color: var(--lc-accent-stroke); }
+.edit-model-chip[data-active='true'] { border-color: var(--lc-accent); background: var(--lc-accent-soft); }
+.edit-model-chip b { display: block; font: var(--lc-font-caption); font-weight: 600; color: var(--lc-text); }
+.edit-model-chip span { display: block; font-size: 11px; color: var(--lc-text-secondary); margin-top: 2px; }
+.edit-preset-thumb {
+  width: 52px !important; height: 34px !important; object-fit: cover !important;
+  background: #11131a !important;
+}
+.edit-preset-chip { grid-template-columns: 52px 1fr; }
+.edit-stage-grid { display: grid; gap: 10px; width: 100%; }
+.edit-stage-grid.cols-1 { grid-template-columns: 1fr; }
+.edit-stage-grid.cols-2 { grid-template-columns: 1fr 1fr; }
+.edit-stage-grid.cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.edit-video-card {
+  position: relative; border-radius: var(--lc-radius-lg); overflow: hidden;
+  background: #11131a; border: 1px solid var(--lc-stroke);
+  min-height: 240px; max-height: 520px; display: flex; align-items: center; justify-content: center;
+}
+.edit-video-card.main { border-color: var(--lc-accent-stroke); box-shadow: 0 8px 28px rgb(79 70 229 / 0.14); }
+.edit-video-card video { width: 100%; height: 100%; max-height: 520px; object-fit: contain; display: block; }
+.edit-ref-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 6px; }
+.edit-ref-thumb {
+  width: 52px; height: 52px; border-radius: var(--lc-radius-sm); overflow: hidden;
+  border: 1px solid var(--lc-stroke); background: var(--lc-surface-muted);
+}
+.edit-ref-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+
 @media (max-width: 940px) {
   .live-layout, .tryon-layout { grid-template-columns: minmax(0, 1fr); padding: var(--lc-space-md); }
   .live-preview { position: static; order: -1; }
   .live-stage { max-width: 320px; }
-  .tryon-stage-dual { grid-template-columns: 1fr; }
+  .tryon-stage-dual, .edit-stage-grid.cols-2, .edit-stage-grid.cols-3 { grid-template-columns: 1fr; }
   .repo-pill { display: none; }
 }

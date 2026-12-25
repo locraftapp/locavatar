@@ -1,5 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
-import { Columns2, ExternalLink, Film, Gauge, Play, Sparkles, Upload, Wand2 } from 'lucide-react';
+import {
+  ChevronRight,
+  Columns2,
+  ExternalLink,
+  Film,
+  Gauge,
+  ImagePlus,
+  Play,
+  Sparkles,
+  Upload,
+  Wand2,
+} from 'lucide-react';
 
 type Language = 'zh' | 'en';
 type EditModelId = 'vidu_s3_editing' | 'joyai_edit_1_1';
@@ -35,6 +46,7 @@ export type EditPreset = {
   title_en: string;
   prompt: string;
   prompt_vidu: string;
+  thumb_url?: string;
   input_url: string;
   official_output_url: string;
   ref_urls: string[];
@@ -57,63 +69,77 @@ export type EditStatus = {
 
 const copy = {
   zh: {
-    modelTitle: '实时编辑模型切换',
     sourceTitle: '源视频与官方示例',
     uploadVideo: '上传源视频',
-    promptTitle: '编辑指令（Prompt）',
+    modelTitle: '编辑模型与指令',
+    promptLabel: '编辑指令（Prompt）',
     promptPlaceholder: '输入视频编辑描述，例如：Turn the video into a watercolor wash style.',
-    refTitle: '参考图（可选 · 支持换装/换人/换背景）',
-    uploadRef1: '上传参考图 1',
-    uploadRef2: '上传参考图 2',
-    clearRefs: '清空参考图',
+    refLabel: '参考图（可选 · 换人/换装/换背景）',
+    uploadRef1: '参考图 1',
+    uploadRef2: '参考图 2',
+    clearRefs: '清空',
     resLabel: '输出分辨率档位',
-    durLabel: '生成时长（秒）',
-    runBtn: '开始实时编辑',
-    running: '正在实时推理生成…',
-    compareToggle: '原片对比',
-    officialToggle: '显示官方结果',
-    sourceLabel: '源视频',
-    officialLabel: '官方结果',
-    resultLabel: '实测生成结果',
+    durLabel: '生成时长',
+    runLive: '运行实时编辑',
+    running: '正在实时编辑推理…',
+    notReady: '实时编辑引擎或权重尚未就绪。',
+    engineCardTitle: '实时编辑引擎性能',
     steadyFps: '稳态帧率',
     ttff: '首帧时延',
     vram: '峰值显存',
     inferTime: '推理耗时',
-    reportLink: '查看双模型对比报告 HTML',
-    waitingPrompt: '选择官方示例或上传视频与编辑提示词，切换 Vidu-S3 Editing-Mini / JoyAI-Video-Edit 1.1 运行实时编辑。',
+    compareToggle: '原片对比',
+    officialToggle: '官方结果',
+    syncReplay: '同步重播',
+    sourceLabel: '源视频',
+    officialLabel: '官方成品',
+    liveBadge: (model: EditModelId, fps?: number) => {
+      const tag = model === 'vidu_s3_editing' ? 'Vidu-S3 Editing-Mini' : 'JoyAI-Video-Edit 1.1';
+      return fps ? `${tag} · ${fps.toFixed(1)} fps` : tag;
+    },
+    waitingPrompt: '选择左侧官方示例或上传视频，点击“运行实时编辑”即可预览实时编辑效果。',
+    timingTitle: '实时编辑引擎详细指标',
+    reportLink: '查看双模型 HTML 对照报告',
   },
   en: {
-    modelTitle: 'Live Video Editing Model',
     sourceTitle: 'Source Video & Official Presets',
     uploadVideo: 'Upload Video',
-    promptTitle: 'Edit Instruction (Prompt)',
+    modelTitle: 'Edit Engine & Instruction',
+    promptLabel: 'Edit Prompt',
     promptPlaceholder: 'Describe the edit, e.g., Turn the video into a watercolor wash style.',
-    refTitle: 'Reference Images (Optional · Subject / Outfit / Scene)',
-    uploadRef1: 'Upload Ref 1',
-    uploadRef2: 'Upload Ref 2',
-    clearRefs: 'Clear Refs',
-    resLabel: 'Resolution Preset',
-    durLabel: 'Clip Duration (s)',
-    runBtn: 'Run Live Video Edit',
-    running: 'Generating edited video…',
-    compareToggle: 'Compare Input',
-    officialToggle: 'Show Official',
-    sourceLabel: 'Source Video',
-    officialLabel: 'Official Output',
-    resultLabel: 'Edited Output',
+    refLabel: 'Reference Images (Optional · Subject / Outfit / Scene)',
+    uploadRef1: 'Ref Image 1',
+    uploadRef2: 'Ref Image 2',
+    clearRefs: 'Clear',
+    resLabel: 'Output Resolution',
+    durLabel: 'Clip Duration',
+    runLive: 'Run Live Video Edit',
+    running: 'Running live edit…',
+    notReady: 'Live edit engine or weights are not ready yet.',
+    engineCardTitle: 'Live Edit Engine Telemetry',
     steadyFps: 'Steady FPS',
     ttff: 'TTFF',
     vram: 'Peak VRAM',
     inferTime: 'Infer Time',
-    reportLink: 'Open Dual-Model HTML Comparison',
-    waitingPrompt: 'Pick an official preset or upload a video + prompt, and switch between Vidu-S3 Editing-Mini and JoyAI-Video-Edit 1.1.',
+    compareToggle: 'Compare Input',
+    officialToggle: 'Official Result',
+    syncReplay: 'Sync Replay',
+    sourceLabel: 'Source Video',
+    officialLabel: 'Official Output',
+    liveBadge: (model: EditModelId, fps?: number) => {
+      const tag = model === 'vidu_s3_editing' ? 'Vidu-S3 Editing-Mini' : 'JoyAI-Video-Edit 1.1';
+      return fps ? `${tag} · ${fps.toFixed(1)} fps` : tag;
+    },
+    waitingPrompt: 'Pick a preset or upload a source video and click Run Live Video Edit.',
+    timingTitle: 'Live Edit Detailed Telemetry',
+    reportLink: 'Open Dual-Model HTML Comparison Report',
   },
 };
 
 export function EditPanel({ uiLang }: { uiLang: Language }) {
   const t = copy[uiLang];
   const [status, setStatus] = useState<EditStatus | null>(null);
-  const [modelId, setModelId] = useState<EditModelId>('vidu_s3_editing');
+  const [modelId, setModelId] = useState<EditModelId>('joyai_edit_1_1');
   const [selectedPresetId, setSelectedPresetId] = useState<string>('');
   const [resolution, setResolution] = useState<string>('480p');
   const [duration, setDuration] = useState<number>(4);
@@ -149,7 +175,8 @@ export function EditPanel({ uiLang }: { uiLang: Language }) {
       .then((data: EditStatus) => {
         if (!alive) return;
         setStatus(data);
-        const defModel = data.default_model || 'vidu_s3_editing';
+        const joyReady = data.models.find(m => m.id === 'joyai_edit_1_1')?.available;
+        const defModel: EditModelId = joyReady ? 'joyai_edit_1_1' : (data.default_model || 'vidu_s3_editing');
         setModelId(defModel);
         setResolution(data.default_resolution || '480p');
         if (data.presets.length > 0) {
@@ -230,7 +257,7 @@ export function EditPanel({ uiLang }: { uiLang: Language }) {
         metrics: EditMetrics;
       };
       setActiveInputUrl(data.input_url);
-      setActiveOutputUrl(data.output_url);
+      setActiveOutputUrl(`${data.output_url}?t=${Date.now()}`);
       setMetrics(data.metrics || null);
       setTimeout(syncPlay, 150);
     } catch (e) {
@@ -242,270 +269,338 @@ export function EditPanel({ uiLang }: { uiLang: Language }) {
 
   const displayedRef1 = customRef1Url || (usePresetRefs && selectedPreset?.ref_urls?.[0]) || '';
   const displayedRef2 = customRef2Url || (usePresetRefs && selectedPreset?.ref_urls?.[1]) || '';
+  const fpsVal = metrics?.steady_fps;
+  const ttffVal = metrics?.ttff_s;
+  const vramVal = metrics?.peak_vram_gib;
+  const inferVal = metrics?.infer_total_s;
+  const resText = metrics?.output_size
+    ? `${metrics.output_size[0]} × ${metrics.output_size[1]}`
+    : resolution;
+
+  const visibleCols =
+    (compareMode && activeInputUrl ? 1 : 0) +
+    (showOfficial && activeOfficialUrl ? 1 : 0) +
+    1;
 
   return (
-    <div className="live-layout">
+    <div className="live-layout tryon-layout">
       <div className="live-column">
         <section className="card">
-          <h2><Wand2 size={15} />{t.modelTitle}</h2>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-            {(status?.models || []).map(m => (
-              <button
-                key={m.id}
-                type="button"
-                onClick={() => switchModel(m.id)}
-                style={{
-                  textAlign: 'left',
-                  padding: '10px 12px',
-                  borderRadius: 10,
-                  border: modelId === m.id ? '1.5px solid #38bdf8' : '1px solid rgba(148,163,184,0.22)',
-                  background: modelId === m.id ? 'rgba(56,189,248,0.14)' : 'rgba(15,23,42,0.55)',
-                  color: '#f8fafc',
-                  cursor: 'pointer',
-                }}
-              >
-                <div style={{ fontWeight: 700, fontSize: 13 }}>
-                  {uiLang === 'zh' ? m.name_zh : m.name_en}
-                </div>
-                <div style={{ fontSize: 11, opacity: 0.72, marginTop: 3 }}>{m.params}</div>
-                <div style={{ fontSize: 11, marginTop: 4, color: m.available ? '#4ade80' : '#f87171' }}>
-                  {m.available ? (uiLang === 'zh' ? '● 已就绪' : '● Ready') : (uiLang === 'zh' ? '○ 权重加载中' : '○ Weights Pending')}
-                </div>
-              </button>
-            ))}
-          </div>
-          {status?.compare_report_url && (
-            <a
-              href={status.compare_report_url}
-              target="_blank"
-              rel="noreferrer"
-              style={{
-                display: 'inline-flex', alignItems: 'center', gap: 6, marginTop: 10,
-                fontSize: 12, color: '#38bdf8', textDecoration: 'none',
-              }}
-            >
-              <ExternalLink size={13} />{t.reportLink}
-            </a>
-          )}
-        </section>
-
-        <section className="card">
           <h2>
-            <Film size={15} />{t.sourceTitle}
-            <button type="button" className="mini-btn" style={{ marginLeft: 'auto' }} onClick={() => videoPicker.current?.click()}>
-              <Upload size={12} />{t.uploadVideo}
-            </button>
+            <Film size={15} />
+            {t.sourceTitle}
+            <span className="hint">{resText}</span>
+          </h2>
+          {presets.length > 0 && (
+            <div className="tryon-preset-list">
+              {presets.map(p => {
+                const pm = p.cached_metrics[modelId];
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className="tryon-preset-chip edit-preset-chip"
+                    data-active={selectedPresetId === p.id && !customVideo}
+                    onClick={() => selectPreset(p)}
+                  >
+                    {p.thumb_url ? (
+                      <img src={p.thumb_url} alt={p.id} className="edit-preset-thumb" />
+                    ) : (
+                      <div className="edit-preset-thumb" />
+                    )}
+                    <div>
+                      <b>{uiLang === 'zh' ? p.title_zh : p.title_en}</b>
+                      <span>
+                        {p.source_project}
+                        {pm?.steady_fps ? ` · ${pm.steady_fps.toFixed(1)} fps` : ''}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          <div className="row" style={{ marginTop: 8 }}>
             <input
               ref={videoPicker}
               type="file"
               accept="video/*"
               hidden
               onChange={e => {
-                const f = e.target.files?.[0];
-                if (!f) return;
-                if (customVideoUrl) URL.revokeObjectURL(customVideoUrl);
-                const u = URL.createObjectURL(f);
+                const f = e.target.files?.[0] || null;
                 setCustomVideo(f);
-                setCustomVideoUrl(u);
-                setActiveInputUrl(u);
-                setActiveOfficialUrl('');
                 setActiveOutputUrl('');
+                setActiveOfficialUrl('');
+                setMetrics(null);
+                if (customVideoUrl) URL.revokeObjectURL(customVideoUrl);
+                if (f) {
+                  const u = URL.createObjectURL(f);
+                  setCustomVideoUrl(u);
+                  setActiveInputUrl(u);
+                }
               }}
             />
-          </h2>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 8 }}>
-            {presets.map(p => (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => selectPreset(p)}
-                style={{
-                  textAlign: 'left',
-                  padding: '8px 10px',
-                  borderRadius: 8,
-                  border: selectedPresetId === p.id && !customVideo ? '1.5px solid #38bdf8' : '1px solid rgba(148,163,184,0.2)',
-                  background: selectedPresetId === p.id && !customVideo ? 'rgba(56,189,248,0.12)' : 'rgba(15,23,42,0.45)',
-                  color: '#f1f5f9',
-                  cursor: 'pointer',
-                }}
-              >
-                <div style={{ fontSize: 12, fontWeight: 600 }}>{uiLang === 'zh' ? p.title_zh : p.title_en}</div>
-                <div style={{ fontSize: 10, opacity: 0.65, marginTop: 2 }}>
-                  {p.source_project}{p.ref_urls.length > 0 ? ` · ${p.ref_urls.length} ref` : ''}
-                </div>
-              </button>
-            ))}
+            <button type="button" className="btn btn-quiet" disabled={running} onClick={() => videoPicker.current?.click()}>
+              <Upload size={14} />{t.uploadVideo}
+            </button>
+            {customVideo && <span className="portrait-note">{customVideo.name}</span>}
           </div>
         </section>
 
         <section className="card">
-          <h2><Sparkles size={15} />{t.promptTitle}</h2>
-          <textarea
-            value={prompt}
-            onChange={e => setPrompt(e.target.value)}
-            rows={4}
-            placeholder={t.promptPlaceholder}
-            style={{
-              width: '100%', borderRadius: 8, padding: 10, fontSize: 12.5,
-              background: 'rgba(15,23,42,0.7)', color: '#f8fafc',
-              border: '1px solid rgba(148,163,184,0.25)', resize: 'vertical',
-            }}
-          />
+          <h2>
+            <Wand2 size={15} />
+            {t.modelTitle}
+          </h2>
+          <div className="edit-model-grid">
+            {(status?.models || []).map(m => (
+              <button
+                key={m.id}
+                type="button"
+                className="edit-model-chip"
+                data-active={modelId === m.id}
+                onClick={() => switchModel(m.id)}
+              >
+                <b>{m.id === 'vidu_s3_editing' ? 'Vidu-S3 Editing-Mini' : 'JoyAI-Video-Edit 1.1'}</b>
+                <span>
+                  {m.id === 'vidu_s3_editing'
+                    ? (uiLang === 'zh' ? 'C++ INT4+INT8 · 双参考图' : 'C++ INT4+INT8 · 2 Refs')
+                    : (uiLang === 'zh' ? 'FP8+INT4 4090 · MLLM全能' : 'FP8+INT4 4090 · MLLM')}
+                </span>
+              </button>
+            ))}
+          </div>
 
-          <div style={{ marginTop: 10 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
-              <span style={{ fontSize: 12, opacity: 0.8 }}>{t.refTitle}</span>
-              <button type="button" className="mini-btn" onClick={() => ref1Picker.current?.click()}>{t.uploadRef1}</button>
+          <label className="field" style={{ marginTop: 8 }}>
+            <span>{t.promptLabel}</span>
+            <textarea
+              className="tryon-prompt"
+              rows={3}
+              value={prompt}
+              disabled={running}
+              placeholder={t.promptPlaceholder}
+              onChange={e => setPrompt(e.target.value)}
+            />
+          </label>
+
+          <div className="field" style={{ marginTop: 8 }}>
+            <span>{t.refLabel}</span>
+            <div className="row">
+              <input
+                ref={ref1Picker}
+                type="file"
+                accept="image/*"
+                hidden
+                onChange={e => {
+                  const f = e.target.files?.[0] || null;
+                  setCustomRef1(f);
+                  if (customRef1Url) URL.revokeObjectURL(customRef1Url);
+                  setCustomRef1Url(f ? URL.createObjectURL(f) : '');
+                }}
+              />
+              <input
+                ref={ref2Picker}
+                type="file"
+                accept="image/*"
+                hidden
+                onChange={e => {
+                  const f = e.target.files?.[0] || null;
+                  setCustomRef2(f);
+                  if (customRef2Url) URL.revokeObjectURL(customRef2Url);
+                  setCustomRef2Url(f ? URL.createObjectURL(f) : '');
+                }}
+              />
+              <button type="button" className="btn btn-quiet" disabled={running} onClick={() => ref1Picker.current?.click()}>
+                <ImagePlus size={14} />{t.uploadRef1}
+              </button>
               {modelId === 'vidu_s3_editing' && (
-                <button type="button" className="mini-btn" onClick={() => ref2Picker.current?.click()}>{t.uploadRef2}</button>
+                <button type="button" className="btn btn-quiet" disabled={running} onClick={() => ref2Picker.current?.click()}>
+                  <ImagePlus size={14} />{t.uploadRef2}
+                </button>
               )}
               {(displayedRef1 || displayedRef2) && (
                 <button
                   type="button"
-                  className="mini-btn"
+                  className="btn btn-quiet"
+                  disabled={running}
                   onClick={() => {
-                    setUsePresetRefs(false);
                     setCustomRef1(null); setCustomRef1Url('');
                     setCustomRef2(null); setCustomRef2Url('');
+                    setUsePresetRefs(false);
                   }}
                 >
                   {t.clearRefs}
                 </button>
               )}
-              <input ref={ref1Picker} type="file" accept="image/*" hidden onChange={e => {
-                const f = e.target.files?.[0];
-                if (!f) return;
-                setCustomRef1(f);
-                setCustomRef1Url(URL.createObjectURL(f));
-              }} />
-              <input ref={ref2Picker} type="file" accept="image/*" hidden onChange={e => {
-                const f = e.target.files?.[0];
-                if (!f) return;
-                setCustomRef2(f);
-                setCustomRef2Url(URL.createObjectURL(f));
-              }} />
             </div>
             {(displayedRef1 || displayedRef2) && (
-              <div style={{ display: 'flex', gap: 8 }}>
-                {displayedRef1 && <img src={displayedRef1} alt="ref1" style={{ height: 64, borderRadius: 6, border: '1px solid rgba(255,255,255,0.18)' }} />}
+              <div className="edit-ref-row">
+                {displayedRef1 && <div className="edit-ref-thumb"><img src={displayedRef1} alt="ref1" /></div>}
                 {displayedRef2 && modelId === 'vidu_s3_editing' && (
-                  <img src={displayedRef2} alt="ref2" style={{ height: 64, borderRadius: 6, border: '1px solid rgba(255,255,255,0.18)' }} />
+                  <div className="edit-ref-thumb"><img src={displayedRef2} alt="ref2" /></div>
                 )}
               </div>
             )}
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 110px', gap: 8, marginTop: 12 }}>
-            <div>
-              <label style={{ fontSize: 11, opacity: 0.75, display: 'block', marginBottom: 4 }}>{t.resLabel}</label>
-              <select
-                value={resolution}
-                onChange={e => setResolution(e.target.value)}
-                style={{ width: '100%', padding: '7px 10px', borderRadius: 8, background: 'rgba(15,23,42,0.8)', color: '#f8fafc', border: '1px solid rgba(148,163,184,0.25)' }}
-              >
-                {(status?.resolutions || []).map(r => (
+          <div className="edit-model-grid" style={{ marginTop: 8 }}>
+            <label className="field">
+              <span>{t.resLabel}</span>
+              <select value={resolution} disabled={running} onChange={e => setResolution(e.target.value)}>
+                {(status?.resolutions || [
+                  { id: '480p', label_zh: '480p 均衡实时', label_en: '480p Balanced' },
+                  { id: '384p', label_zh: '384p 极速实时', label_en: '384p Ultra-Fast' },
+                  { id: '512p', label_zh: '512p 高清细节', label_en: '512p High-Detail' },
+                ]).map(r => (
                   <option key={r.id} value={r.id}>{uiLang === 'zh' ? r.label_zh : r.label_en}</option>
                 ))}
               </select>
-            </div>
-            <div>
-              <label style={{ fontSize: 11, opacity: 0.75, display: 'block', marginBottom: 4 }}>{t.durLabel}</label>
-              <input
-                type="number"
-                min={1}
-                max={10}
-                step={0.5}
-                value={duration}
-                onChange={e => setDuration(Number(e.target.value) || 3)}
-                style={{ width: '100%', padding: '7px 10px', borderRadius: 8, background: 'rgba(15,23,42,0.8)', color: '#f8fafc', border: '1px solid rgba(148,163,184,0.25)' }}
-              />
-            </div>
+            </label>
+            <label className="field">
+              <span>{t.durLabel}</span>
+              <select value={duration} disabled={running} onChange={e => setDuration(Number(e.target.value))}>
+                {[2, 3, 4, 6, 8].map(s => (
+                  <option key={s} value={s}>{s} s</option>
+                ))}
+              </select>
+            </label>
           </div>
 
-          <button
-            type="button"
-            className="primary-btn"
-            disabled={running || !activeModelInfo?.available || !prompt.trim()}
-            onClick={runEdit}
-            style={{ width: '100%', marginTop: 12 }}
-          >
-            <Play size={14} />{running ? t.running : `${t.runBtn} · ${modelId === 'vidu_s3_editing' ? 'Vidu-S3' : 'JoyAI 1.1'}`}
-          </button>
-          {error && <div style={{ marginTop: 8, fontSize: 12, color: '#f87171', whiteSpace: 'pre-wrap' }}>{error}</div>}
+          <div className="row" style={{ marginTop: 10 }}>
+            <button
+              type="button"
+              className="btn btn-primary btn-wide"
+              disabled={running || !activeModelInfo?.available || !prompt.trim()}
+              onClick={() => void runEdit()}
+            >
+              <Sparkles size={15} />
+              {running ? t.running : t.runLive}
+            </button>
+          </div>
+          {!status?.available && status !== null && (
+            <p className="live-note error">{t.notReady}</p>
+          )}
+          {error && <p className="live-note error" role="alert">{error}</p>}
+        </section>
+
+        <section className="card tryon-telemetry-card">
+          <h2>
+            <Gauge size={15} />
+            {t.engineCardTitle}
+          </h2>
+          <div className="tryon-engine-pill">
+            {modelId === 'vidu_s3_editing'
+              ? 'Vidu-S3 Editing-Mini · C++/CUDA INT4+INT8'
+              : 'JoyAI-Video-Edit 1.1 · FP8-Img + INT4-Txt'}
+          </div>
+          <div className="tryon-kpi-grid">
+            <div>
+              <span>{t.steadyFps}</span>
+              <b>{fpsVal ? `${fpsVal.toFixed(2)} fps` : '—'}</b>
+            </div>
+            <div>
+              <span>{t.ttff}</span>
+              <b>{ttffVal ? `${ttffVal.toFixed(2)} s` : '—'}</b>
+            </div>
+            <div>
+              <span>{t.vram}</span>
+              <b>{vramVal ? `${vramVal.toFixed(2)} GiB` : '—'}</b>
+            </div>
+            <div>
+              <span>{t.inferTime}</span>
+              <b>{inferVal ? `${inferVal.toFixed(2)} s` : '—'}</b>
+            </div>
+          </div>
+          <div className="tryon-links">
+            <a href={status?.compare_report_url || '/benchmark/live_edit_compare/index.html'} target="_blank" rel="noreferrer">
+              <ExternalLink size={12} /> {t.reportLink}
+            </a>
+            {activeModelInfo?.upstream_url && (
+              <a href={activeModelInfo.upstream_url} target="_blank" rel="noreferrer">
+                <ExternalLink size={12} /> {activeModelInfo.upstream_url.replace(/^https?:\/\//, '')}
+              </a>
+            )}
+          </div>
         </section>
       </div>
 
-      <div className="live-stage">
-        <div className="stage-head">
-          <div className="stage-title">
-            <Gauge size={15} />
-            <span>{activeModelInfo ? (uiLang === 'zh' ? activeModelInfo.name_zh : activeModelInfo.name_en) : 'Live Edit'}</span>
-          </div>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <button type="button" className="mini-btn" onClick={() => setCompareMode(v => !v)}>
-              <Columns2 size={13} />{t.compareToggle}
+      <div className="live-preview">
+        <div className="tryon-stage-toolbar">
+          <button type="button" className="btn btn-quiet" onClick={() => setCompareMode(v => !v)}>
+            <Columns2 size={14} />{t.compareToggle}
+          </button>
+          {activeOfficialUrl && (
+            <button type="button" className="btn btn-quiet" onClick={() => setShowOfficial(v => !v)}>
+              <Columns2 size={14} />{t.officialToggle}
             </button>
-            {activeOfficialUrl && (
-              <button type="button" className="mini-btn" onClick={() => setShowOfficial(v => !v)}>
-                {t.officialToggle}
-              </button>
-            )}
-            <button type="button" className="mini-btn" onClick={syncPlay}>
-              <Play size={13} />Sync
-            </button>
-          </div>
+          )}
+          <button type="button" className="btn btn-quiet" onClick={syncPlay}>
+            <Play size={14} />{t.syncReplay}
+          </button>
+          {selectedPreset && (
+            <span className="tryon-stage-title">
+              {uiLang === 'zh' ? selectedPreset.title_zh : selectedPreset.title_en}
+            </span>
+          )}
         </div>
 
-        <div style={{
-          display: 'grid',
-          gridTemplateColumns: `repeat(${1 + (compareMode && activeInputUrl ? 1 : 0) + (showOfficial && activeOfficialUrl ? 1 : 0)}, minmax(0, 1fr))`,
-          gap: 12,
-          padding: 12,
-        }}>
+        <section className={`edit-stage-grid cols-${visibleCols}`}>
           {compareMode && activeInputUrl && (
-            <div style={{ background: '#020617', borderRadius: 10, overflow: 'hidden', border: '1px solid rgba(148,163,184,0.2)' }}>
-              <div style={{ padding: '6px 10px', fontSize: 11, opacity: 0.75 }}>{t.sourceLabel}</div>
-              <video ref={srcPlayer} src={activeInputUrl} controls loop muted playsInline style={{ width: '100%', display: 'block', maxHeight: 420, objectFit: 'contain' }} />
+            <div className="edit-video-card">
+              <video ref={srcPlayer} src={activeInputUrl} playsInline autoPlay loop muted controls />
+              <div className="live-badge top">{t.sourceLabel}</div>
+              {displayedRef1 && (
+                <div className="tryon-garment-pip">
+                  <img src={displayedRef1} alt="reference" />
+                </div>
+              )}
             </div>
           )}
-          {showOfficial && activeOfficialUrl && (
-            <div style={{ background: '#020617', borderRadius: 10, overflow: 'hidden', border: '1px solid rgba(148,163,184,0.2)' }}>
-              <div style={{ padding: '6px 10px', fontSize: 11, color: '#fbbf24' }}>{t.officialLabel}</div>
-              <video ref={offPlayer} src={activeOfficialUrl} controls loop muted playsInline style={{ width: '100%', display: 'block', maxHeight: 420, objectFit: 'contain' }} />
-            </div>
-          )}
-          <div style={{ background: '#020617', borderRadius: 10, overflow: 'hidden', border: '1.5px solid rgba(56,189,248,0.45)' }}>
-            <div style={{ padding: '6px 10px', fontSize: 11, color: '#38bdf8' }}>
-              {t.resultLabel} · {modelId === 'vidu_s3_editing' ? 'Vidu-S3 Editing-Mini' : 'JoyAI-Video-Edit 1.1'}
-            </div>
-            {activeOutputUrl ? (
-              <video ref={outPlayer} src={activeOutputUrl} controls loop muted playsInline style={{ width: '100%', display: 'block', maxHeight: 420, objectFit: 'contain' }} />
-            ) : (
-              <div style={{ padding: 36, textAlign: 'center', fontSize: 13, opacity: 0.65 }}>{t.waitingPrompt}</div>
-            )}
-          </div>
-        </div>
 
-        {metrics && (
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 10, padding: '0 12px 14px' }}>
-            <div className="metric-box">
-              <div className="metric-label">{t.steadyFps}</div>
-              <div className="metric-val">{metrics.steady_fps ? `${metrics.steady_fps.toFixed(2)} fps` : '—'}</div>
+          {showOfficial && activeOfficialUrl && (
+            <div className="edit-video-card">
+              <video ref={offPlayer} src={activeOfficialUrl} playsInline autoPlay loop muted controls />
+              <div className="live-badge top">{t.officialLabel}</div>
             </div>
-            <div className="metric-box">
-              <div className="metric-label">{t.ttff}</div>
-              <div className="metric-val">{metrics.ttff_s ? `${metrics.ttff_s.toFixed(2)} s` : '—'}</div>
+          )}
+
+          <div className="edit-video-card main">
+            {activeOutputUrl ? (
+              <video ref={outPlayer} src={activeOutputUrl} playsInline autoPlay loop muted controls />
+            ) : (
+              <div className="tryon-placeholder">{t.waitingPrompt}</div>
+            )}
+            <div className="live-badge top">
+              <span className={activeOutputUrl ? 'dot active' : 'dot'} />
+              {t.liveBadge(modelId, fpsVal)}
             </div>
-            <div className="metric-box">
-              <div className="metric-label">{t.vram}</div>
-              <div className="metric-val">{metrics.peak_vram_gib ? `${metrics.peak_vram_gib.toFixed(2)} GiB` : '—'}</div>
-            </div>
-            <div className="metric-box">
-              <div className="metric-label">{t.inferTime}</div>
-              <div className="metric-val">{metrics.infer_total_s ? `${metrics.infer_total_s.toFixed(2)} s` : '—'}</div>
+            <div className="live-badge bottom">
+              {resText}
+              <em>
+                {fpsVal ? `${fpsVal.toFixed(1)} fps` : '—'} · {vramVal ? `${vramVal.toFixed(1)} GiB` : '—'}
+              </em>
             </div>
           </div>
-        )}
+        </section>
+
+        <details className="live-log" open>
+          <summary>
+            <ChevronRight className="caret" size={14} />
+            <Gauge size={14} />{t.timingTitle}
+            <span className="headline">
+              {metrics?.gpu || 'NVIDIA GeForce RTX 4090'} · {fpsVal ? `${fpsVal.toFixed(2)} fps` : '—'}
+            </span>
+          </summary>
+          <dl className="live-metrics">
+            <div><dt>Engine</dt><dd>{metrics?.engine || activeModelInfo?.name_en || modelId}</dd></div>
+            <div><dt>Quantization</dt><dd>{metrics?.quantization || activeModelInfo?.params || '—'}</dd></div>
+            <div><dt>{t.steadyFps}</dt><dd>{fpsVal ? `${fpsVal.toFixed(2)} fps` : '—'}</dd></div>
+            <div><dt>E2E FPS</dt><dd>{metrics?.e2e_infer_fps ? `${metrics.e2e_infer_fps.toFixed(2)} fps` : '—'}</dd></div>
+            <div><dt>{t.ttff}</dt><dd>{ttffVal ? `${ttffVal.toFixed(2)} s` : '—'}</dd></div>
+            <div><dt>{t.vram}</dt><dd>{vramVal ? `${vramVal.toFixed(2)} GiB` : '—'}</dd></div>
+            <div><dt>Frames</dt><dd>{metrics?.frames ?? '—'}</dd></div>
+          </dl>
+        </details>
       </div>
     </div>
   );

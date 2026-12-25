@@ -26,6 +26,7 @@ DEFAULT_STORAGE_ROOT = Path("/mnt/WujieAITeam/private/zgp/locraft/locavatar")
 ALLOWED_PRESET_FILES = {
     "source.mp4",
     "official_output.mp4",
+    "thumb.jpg",
     "ref1.png",
     "ref1.webp",
     "ref2.png",
@@ -37,6 +38,7 @@ EDIT_RESOLUTIONS: dict[str, dict[str, Any]] = {
     "480p": {"label_zh": "480p 均衡实时", "label_en": "480p Balanced", "vidu_preset": "320", "joyai_short": 480},
     "384p": {"label_zh": "384p 极速实时", "label_en": "384p Ultra-Fast", "vidu_preset": "256", "joyai_short": 384},
     "512p": {"label_zh": "512p 高清细节", "label_en": "512p High-Detail", "vidu_preset": "384", "joyai_short": 576},
+    "720p": {"label_zh": "720p 官方画质 (JoyAI)", "label_en": "720p Official Quality", "vidu_preset": "384", "joyai_short": 720},
 }
 
 
@@ -243,6 +245,7 @@ class LiveEditService:
                 "title_en": m.get("title_en", cid),
                 "prompt": m.get("prompt", ""),
                 "prompt_vidu": m.get("prompt_vidu", m.get("prompt", "")),
+                "thumb_url": f"/api/edit/asset/{cid}/thumb.jpg" if (cdir / "thumb.jpg").is_file() else "",
                 "input_url": f"/api/edit/asset/{cid}/source.mp4",
                 "official_output_url": (
                     f"/api/edit/asset/{cid}/official_output.mp4" if (cdir / "official_output.mp4").is_file() else ""
@@ -407,6 +410,7 @@ class LiveEditService:
             self.active_model = model_id
             try:
                 env = dict(os.environ)
+                env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
                 cudnn_dir = _default_cudnn_lib_dir()
                 if cudnn_dir:
                     env["LD_LIBRARY_PATH"] = f"{cudnn_dir}:{env.get('LD_LIBRARY_PATH', '')}"

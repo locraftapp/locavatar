@@ -45,6 +45,26 @@ PROMPT_TEMPLATE_IMAGE = (
     "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n"
 )
 
+PE_SYSTEM_PROMPT = (
+    "You write precise English instructions for video-to-video editing. "
+    "Use the source frame to interpret the user's requested changes. "
+    "Preserve the user's intent and explicit exceptions, and return only the final editing prompt."
+)
+
+PE_V2V_TEMPLATE = (
+    "User request: {user_prompt}\n"
+    "The provided images are sampled SOURCE VIDEO FRAMES showing the video to edit across its shots.\n"
+    "Return ONLY one cohesive English paragraph (55-105 words), starting directly with an action verb (e.g., Transform / Turn / Make / Dress / Remove). "
+    "Never start with 'In the source frame'. No thinking tags, no labels, no lists, no preamble.\n"
+    "Rules:\n"
+    "- Inspect ALL provided frames carefully to ground every visible person, animal, outfit, accessory, and scene detail.\n"
+    "- Never add extra people, animals, or objects that do not exist in the source video; strictly preserve the exact count and positions of all subjects.\n"
+    "- For style/era/scene transformations (e.g. aristocratic castle style), explicitly specify period outfits, hairstyles, and architectural background details while preserving original faces, poses, and framing.\n"
+    "- When adding colorful items (e.g. colorful hats), explicitly name varied colors (such as red, blue, green, purple, yellow) so another edit's color (such as hot pink sunglasses) does not bleed onto them, and keep hats small and perched on top of heads so faces and eyes remain completely visible.\n"
+    "- For attribute/color edits on existing accessories (e.g. turning sunglasses hot pink), ONLY modify the specific subject(s) that visibly wear that accessory in the source frames; keep all other subjects' eyes bare and natural.\n"
+    "- End with one brief clause preserving unedited motion, expressions, and camera framing."
+)
+
 
 def snap_multiple(v: int, m: int = 24) -> int:
     return max(m, int(round(v / m)) * m)
@@ -99,29 +119,64 @@ def encode_prompt_mimo(
     anchor_frame: Image.Image,
     device: torch.device,
     max_seq_len: int = 1024,
-) -> tuple[torch.Tensor, float, float, float]:
-    """Encode (anchor_frame, prompt) via MiMo-VL-7B-RL-2508, return CPU BF16 embeds and unload completely."""
+    enhance_prompt: bool = False,
+    pe_frames: list[Image.Image] | None = None,
+) -> tuple[torch.Tensor, str, float, float, float]:
+    """Optionally enhance prompt and encode (anchor_frame, prompt) via MiMo-VL-7B-RL-2508, then unload completely."""
     t0 = time.perf_counter()
     tokenizer = Qwen2Tokenizer.from_pretrained(str(mimo_dir), local_files_only=True)
     processor = AutoProcessor.from_pretrained(str(mimo_dir), local_files_only=True, use_fast=True)
     model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
         str(mimo_dir),
-        torch_dtype=torch.bfloat16,
+        dtype=torch.bfloat16,
         local_files_only=True,
         attn_implementation="sdpa",
     )
-    model.lm_head = torch.nn.Identity()
     model = model.to(device).eval().requires_grad_(False)
     torch.cuda.synchronize()
     load_s = time.perf_counter() - t0
     peak_vram = current_vram_gib()
 
     t1 = time.perf_counter()
+    effective_prompt = prompt.strip()
+    # Official JoyAI serving runs a VLM Prompt Enhancer (PE) for short user prompts before MLLM encoding.
+    # Reuse the already-loaded MiMo-VL-7B with up to 3 sampled source frames before dropping lm_head.
+    if enhance_prompt and len(effective_prompt.split()) < 45:
+        src_ims = pe_frames if pe_frames else [anchor_frame]
+        pe_ims: list[Image.Image] = []
+        for im in src_ims[:3]:
+            pe_scale = (384 * 384 / max(im.width * im.height, 1)) ** 0.5
+            pe_ims.append(im.resize(
+                (max(1, int(round(im.width * pe_scale))), max(1, int(round(im.height * pe_scale)))),
+                Image.BILINEAR,
+            ))
+        content: list[dict[str, Any]] = [{"type": "image", "image": im} for im in pe_ims]
+        content.append({"type": "text", "text": PE_V2V_TEMPLATE.format(user_prompt=effective_prompt)})
+        msgs = [
+            {"role": "system", "content": PE_SYSTEM_PROMPT},
+            {"role": "user", "content": content},
+        ]
+        pe_text = processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True) + "<think>\n</think>\n"
+        pe_inputs = processor(text=[pe_text], images=pe_ims, return_tensors="pt").to(device)
+        with torch.no_grad():
+            gen = model.generate(**pe_inputs, max_new_tokens=150, do_sample=False)
+        decoded = processor.batch_decode(gen[:, pe_inputs.input_ids.shape[1]:], skip_special_tokens=True)[0].strip()
+        if "</think>" in decoded:
+            decoded = decoded.split("</think>")[-1].strip()
+        paras = [p.strip() for p in decoded.splitlines() if p.strip()]
+        if paras:
+            cand = paras[0]
+            if len(cand.split()) >= 12:
+                effective_prompt = cand
+        del gen, pe_inputs
+        torch.cuda.empty_cache()
+
+    model.lm_head = torch.nn.Identity()
     user_id = tokenizer.convert_tokens_to_ids("user")
     img_prefix = tokenizer(PROMPT_TEMPLATE_IMAGE.split("{}")[0]).input_ids
     drop_idx = img_prefix.index(user_id)
 
-    wrapped = f"<|im_start|>user\n<image>\n{prompt}<|im_end|>\n"
+    wrapped = f"<|im_start|>user\n<image>\n{effective_prompt}<|im_end|>\n"
     wrapped = wrapped.replace("<image>\n", "<|vision_start|><|image_pad|><|vision_end|>")
     formatted = PROMPT_TEMPLATE_MULTI_IMG.format(wrapped)
 
@@ -148,7 +203,7 @@ def encode_prompt_mimo(
     del out, last_hidden, prompt_embeds, inputs, model, processor, tokenizer
     gc.collect()
     torch.cuda.empty_cache()
-    return prompt_embeds_cpu, load_s, enc_s, peak_vram
+    return prompt_embeds_cpu, effective_prompt, load_s, enc_s, peak_vram
 
 
 def frames_to_vae_tensor(frames: list[Image.Image], device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -213,6 +268,8 @@ def main() -> None:
     p.add_argument("--duration", type=float, default=0.0, help="Duration in seconds at 24 fps (overrides frames if > 0)")
     p.add_argument("--steps", type=int, default=2, help="Denoise steps per chunk (default 2)")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--enhance-prompt", action=argparse.BooleanOptionalAction, default=True,
+                   help="Use built-in MiMo-VL-7B Prompt Enhancer for short (<45w) text prompts (default True)")
     p.add_argument("--output", type=Path, required=True)
     args = p.parse_args()
 
@@ -249,8 +306,11 @@ def main() -> None:
     expected_frames = len(source_frames)
 
     # Phase A: Encode prompt + frame 0 via MiMo-VL-7B (then unload completely for 24 GB 4090 headroom!)
-    prompt_embeds_cpu, mimo_load_s, mimo_enc_s, peak_vram = encode_prompt_mimo(
-        args.mimo_dir, prompt_text, source_frames[0], device
+    use_pe = bool(args.enhance_prompt and (args.reference_image is None or not args.reference_image.is_file()))
+    pe_sample_indices = sorted({0, expected_frames // 2, max(0, expected_frames - 1)})
+    pe_frames = [source_frames[i] for i in pe_sample_indices]
+    prompt_embeds_cpu, effective_prompt, mimo_load_s, mimo_enc_s, peak_vram = encode_prompt_mimo(
+        args.mimo_dir, prompt_text, source_frames[0], device, enhance_prompt=use_pe, pe_frames=pe_frames
     )
 
     # Phase B: Load XVAEChunkCausal (~1.43 GiB) + JoyAIDiT4090 (~11.6 GiB)
@@ -372,7 +432,7 @@ def main() -> None:
         if ref_image_kv_prefilled:
             cache_read_ids.append(-1)
 
-        latents = torch.randn((1, latent_c, 1, latent_h, latent_w), generator=generator, device=device, dtype=torch.bfloat16)
+        latents = torch.randn((1, latent_c, 1, latent_h, latent_w), generator=generator, device=device, dtype=torch.float32)
         scheduler.set_timesteps(args.steps, device=device)
 
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
@@ -390,7 +450,8 @@ def main() -> None:
                     kv_cache_pre_rope=True,
                     skip_text_stream=False,
                 )
-                latents = scheduler.step(noise_pred, latents).to(torch.bfloat16)
+                latents = scheduler.step(noise_pred, latents)
+        latents = latents.to(torch.bfloat16)
         torch.cuda.synchronize()
         dit_denoise_s += time.perf_counter() - t1
 
@@ -476,6 +537,7 @@ def main() -> None:
         "steps": args.steps,
         "fps": 24,
         "has_ref_image": ref_image_kv_prefilled,
+        "enhanced_prompt": effective_prompt,
         "steady_fps": steady_fps,
         "e2e_infer_fps": e2e_fps,
         "ttff_s": ttff_s,

@@ -33,6 +33,7 @@ DEFAULT_JOYAI_MIMO = DEFAULT_STORAGE / "JoyAI-Video-Edit" / "MiMo-VL-7B-RL-2508"
 
 def _cudnn_env() -> dict[str, str]:
     env = dict(os.environ)
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     venv_lib = Path(sys.executable).resolve().parent.parent / "lib"
     for p in venv_lib.glob("python*/site-packages/nvidia/cudnn/lib"):
         if p.is_dir():
