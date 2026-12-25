@@ -88,17 +88,47 @@ def _default_vidu_edit_root() -> Path | None:
     return None
 
 
-def _default_joyai_paths() -> tuple[Path | None, Path | None, Path | None]:
+def _default_joyai_native_bin() -> Path | None:
+    env_bin = os.environ.get("JOYAI_EDIT_BIN", "").strip()
+    if env_bin:
+        p = Path(env_bin)
+        return p if p.is_file() else None
+    cands: list[Path] = []
+    arch = _detect_gpu_arch_tag()
+    if arch:
+        cands.append(REPO_ROOT / f"build-joyai-{arch}" / "bin" / "joyai_edit_native")
+    cands.extend([
+        REPO_ROOT / "build-joyai-sm89" / "bin" / "joyai_edit_native",
+        REPO_ROOT / "build-joyai-sm120" / "bin" / "joyai_edit_native",
+        REPO_ROOT / "build-joyai" / "bin" / "joyai_edit_native",
+    ])
+    for p in cands:
+        if p.is_file():
+            return p
+    return None
+
+
+def _default_joyai_paths() -> tuple[Path | None, Path | None, Path | None, Path | None]:
     base = Path(os.environ.get("JOYAI_MODEL_ROOT", str(DEFAULT_STORAGE_ROOT / "JoyAI-Video-Edit")))
     dit = Path(os.environ["JOYAI_DIT_CKPT"]) if os.environ.get("JOYAI_DIT_CKPT") else (
         base / "joyai_video_edit_1101_face++_4090.safetensors"
     )
     vae = Path(os.environ["JOYAI_VAE_DIR"]) if os.environ.get("JOYAI_VAE_DIR") else (base / "raw" / "vae")
     mimo = Path(os.environ["JOYAI_MIMO_DIR"]) if os.environ.get("JOYAI_MIMO_DIR") else (base / "MiMo-VL-7B-RL-2508")
+    mimo_ckpt_env = os.environ.get("JOYAI_MIMO_CKPT", "").strip()
+    if mimo_ckpt_env:
+        mimo_ckpt: Path | None = Path(mimo_ckpt_env)
+    elif (base / "mimo_vl_7b_fp8.safetensors").is_file():
+        mimo_ckpt = base / "mimo_vl_7b_fp8.safetensors"
+    elif (base / "mimo_vl_7b_int4.safetensors").is_file():
+        mimo_ckpt = base / "mimo_vl_7b_int4.safetensors"
+    else:
+        mimo_ckpt = None
     return (
         dit if dit.is_file() else None,
         vae if (vae / "config.json").is_file() else None,
         mimo if (mimo / "config.json").is_file() else None,
+        mimo_ckpt if (mimo_ckpt and mimo_ckpt.is_file()) else None,
     )
 
 
@@ -167,6 +197,7 @@ class LiveEditService:
     ) -> None:
         self.vidu_bin = vidu_bin or _default_vidu_edit_bin()
         self.vidu_root = vidu_root or _default_vidu_edit_root()
+        self.joyai_bin = _default_joyai_native_bin()
         self.joyai_script = REPO_ROOT / "engines" / "nvidia" / "joyai-edit" / "joyai_edit_generate.py"
         self.presets_dir = presets_dir or _default_presets_dir()
         self.work_dir = work_dir or (DEFAULT_STORAGE_ROOT / "web_edit_jobs")
@@ -182,6 +213,8 @@ class LiveEditService:
             self.vidu_bin = _default_vidu_edit_bin()
         if not (self.vidu_root and (self.vidu_root / "editing-mini-int4.json").is_file()):
             self.vidu_root = _default_vidu_edit_root()
+        if not (self.joyai_bin and self.joyai_bin.is_file()):
+            self.joyai_bin = _default_joyai_native_bin()
         if not (self.presets_dir and self.presets_dir.is_dir()):
             self.presets_dir = _default_presets_dir()
 
@@ -189,9 +222,14 @@ class LiveEditService:
         self._refresh_paths()
         return bool(self.vidu_bin and self.vidu_bin.is_file() and self.vidu_root and (self.vidu_root / "editing-mini-int4.json").is_file())
 
+    def joyai_native_ready(self) -> bool:
+        self._refresh_paths()
+        dit, vae, mimo, mimo_ckpt = _default_joyai_paths()
+        return bool(self.joyai_bin and self.joyai_bin.is_file() and dit and vae and mimo and mimo_ckpt)
+
     def joyai_ready(self) -> bool:
-        dit, vae, mimo = _default_joyai_paths()
-        return bool(self.joyai_script.is_file() and dit and vae and mimo)
+        dit, vae, mimo, _ = _default_joyai_paths()
+        return bool((self.joyai_native_ready() or self.joyai_script.is_file()) and dit and vae and mimo)
 
     def list_presets(self) -> list[dict[str, Any]]:
         self._refresh_paths()
@@ -271,10 +309,18 @@ class LiveEditService:
             },
             {
                 "id": "joyai_edit_1_1",
-                "name_zh": "JoyAI-Video-Edit 1.1 face++ (FP8+INT4 4090)",
-                "name_en": "JoyAI-Video-Edit 1.1 face++ (FP8+INT4 4090)",
+                "name_zh": (
+                    "JoyAI-Video-Edit 1.1 face++ (纯 C++/CUDA FP8+INT4)"
+                    if self.joyai_native_ready()
+                    else "JoyAI-Video-Edit 1.1 face++ (FP8+INT4 4090)"
+                ),
+                "name_en": (
+                    "JoyAI-Video-Edit 1.1 face++ (Native C++/CUDA FP8+INT4)"
+                    if self.joyai_native_ready()
+                    else "JoyAI-Video-Edit 1.1 face++ (FP8+INT4 4090)"
+                ),
                 "available": j_ready,
-                "params": "16B Causal MMDiT (FP8-Img + INT4-Txt) + MiMo-VL-7B",
+                "params": "16B Causal MMDiT (FP8-Img + INT4-Txt) + MiMo-VL-7B FP8",
                 "supports_refs": 1,
                 "upstream_url": "https://huggingface.co/jdopensource/JoyAI-Video-Edit",
             },
@@ -431,19 +477,34 @@ class LiveEditService:
                     for rp in refs_used[:2]:
                         cmd.extend(["--reference-image", str(rp)])
                 else:
-                    dit_p, vae_p, mimo_p = _default_joyai_paths()
-                    cmd = [
-                        sys.executable, "-u", str(self.joyai_script),
-                        "--dit-ckpt", str(dit_p),
-                        "--vae-dir", str(vae_p),
-                        "--mimo-dir", str(mimo_p),
-                        "--video", str(in_video),
-                        "--prompt-file", str(prompt_file),
-                        "--short-side", str(res_cfg["joyai_short"]),
-                        "--duration", f"{duration:.2f}",
-                        "--seed", str(seed),
-                        "--output", str(out_mp4),
-                    ]
+                    dit_p, vae_p, mimo_p, mimo_ckpt_p = _default_joyai_paths()
+                    if self.joyai_native_ready():
+                        cmd = [
+                            str(self.joyai_bin),
+                            "--dit-ckpt", str(dit_p),
+                            "--vae-dir", str(vae_p),
+                            "--mimo-dir", str(mimo_p),
+                            "--mimo-ckpt", str(mimo_ckpt_p),
+                            "--video", str(in_video),
+                            "--prompt-file", str(prompt_file),
+                            "--short-side", str(res_cfg["joyai_short"]),
+                            "--duration", f"{duration:.2f}",
+                            "--seed", str(seed),
+                            "--output", str(out_mp4),
+                        ]
+                    else:
+                        cmd = [
+                            sys.executable, "-u", str(self.joyai_script),
+                            "--dit-ckpt", str(dit_p),
+                            "--vae-dir", str(vae_p),
+                            "--mimo-dir", str(mimo_p),
+                            "--video", str(in_video),
+                            "--prompt-file", str(prompt_file),
+                            "--short-side", str(res_cfg["joyai_short"]),
+                            "--duration", f"{duration:.2f}",
+                            "--seed", str(seed),
+                            "--output", str(out_mp4),
+                        ]
                     if refs_used:
                         cmd.extend(["--reference-image", str(refs_used[0])])
 

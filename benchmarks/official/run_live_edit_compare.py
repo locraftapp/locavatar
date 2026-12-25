@@ -25,10 +25,12 @@ DEFAULT_STORAGE = Path("/mnt/WujieAITeam/private/zgp/locraft/locavatar")
 DEFAULT_CASES_DIR = DEFAULT_STORAGE / "live_edit_benchmark" / "cases"
 DEFAULT_VIDU_BIN = REPO_ROOT / "build-sm89" / "bin" / "vidu_edit_generate"
 DEFAULT_VIDU_ROOT = DEFAULT_STORAGE / "vidu-s3-editing-mini" / "editing-mini-int4"
+DEFAULT_JOYAI_BIN = REPO_ROOT / "build-joyai-sm89" / "bin" / "joyai_edit_native"
 DEFAULT_JOYAI_SCRIPT = REPO_ROOT / "engines" / "nvidia" / "joyai-edit" / "joyai_edit_generate.py"
 DEFAULT_JOYAI_DIT = DEFAULT_STORAGE / "JoyAI-Video-Edit" / "joyai_video_edit_1101_face++_4090.safetensors"
 DEFAULT_JOYAI_VAE = DEFAULT_STORAGE / "JoyAI-Video-Edit" / "raw" / "vae"
 DEFAULT_JOYAI_MIMO = DEFAULT_STORAGE / "JoyAI-Video-Edit" / "MiMo-VL-7B-RL-2508"
+DEFAULT_JOYAI_MIMO_CKPT = DEFAULT_STORAGE / "JoyAI-Video-Edit" / "mimo_vl_7b_fp8.safetensors"
 
 
 def _cudnn_env() -> dict[str, str]:
@@ -146,17 +148,32 @@ def run_joyai_case(
     prompt_file = cdir / "_joyai_prompt.txt"
     prompt_file.write_text(case["prompt"], encoding="utf-8")
 
-    cmd = [
-        sys.executable, "-u", str(joyai_script),
-        "--dit-ckpt", str(dit_ckpt),
-        "--vae-dir", str(vae_dir),
-        "--mimo-dir", str(mimo_dir),
-        "--video", str(cdir / "source.mp4"),
-        "--prompt-file", str(prompt_file),
-        "--short-side", str(short_side),
-        "--seed", "42",
-        "--output", str(out_mp4),
-    ]
+    use_native = DEFAULT_JOYAI_BIN.is_file() and DEFAULT_JOYAI_MIMO_CKPT.is_file()
+    if use_native:
+        cmd = [
+            str(DEFAULT_JOYAI_BIN),
+            "--dit-ckpt", str(dit_ckpt),
+            "--vae-dir", str(vae_dir),
+            "--mimo-dir", str(mimo_dir),
+            "--mimo-ckpt", str(DEFAULT_JOYAI_MIMO_CKPT),
+            "--video", str(cdir / "source.mp4"),
+            "--prompt-file", str(prompt_file),
+            "--short-side", str(short_side),
+            "--seed", "42",
+            "--output", str(out_mp4),
+        ]
+    else:
+        cmd = [
+            sys.executable, "-u", str(joyai_script),
+            "--dit-ckpt", str(dit_ckpt),
+            "--vae-dir", str(vae_dir),
+            "--mimo-dir", str(mimo_dir),
+            "--video", str(cdir / "source.mp4"),
+            "--prompt-file", str(prompt_file),
+            "--short-side", str(short_side),
+            "--seed", "42",
+            "--output", str(out_mp4),
+        ]
     if duration > 0:
         cmd.extend(["--duration", f"{duration:.2f}"])
     if (cdir / "ref1.png").is_file():
