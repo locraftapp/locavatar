@@ -24,6 +24,16 @@ private:
     std::unordered_map<std::string, std::filesystem::path> components_;
 };
 
+class EditingMiniBundle {
+public:
+    explicit EditingMiniBundle(const std::filesystem::path& root);
+    const std::filesystem::path& component(const std::string& name) const;
+    static const std::vector<std::string>& component_names();
+
+private:
+    std::unordered_map<std::string, std::filesystem::path> components_;
+};
+
 enum class ProjectionCache { packed, bf16, mxfp8, nvfp4 };
 
 class PackedProjection {
@@ -101,6 +111,32 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+class EditingBackbone {
+public:
+    explicit EditingBackbone(const std::filesystem::path& checkpoint_path, bool split_kv = false,
+                             bool aligned_math = false, ProjectionCache cache = ProjectionCache::packed);
+    ~EditingBackbone();
+    void prefill(const std::vector<Tensor>& references, const Tensor& caption);
+    Tensor infer_chunk(const Tensor& noise_video, const Tensor& source_latent, int height, int width);
+    void reset();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+class EditingRefiner {
+public:
+    explicit EditingRefiner(const std::filesystem::path& checkpoint_path, ProjectionCache cache = ProjectionCache::packed);
+    ~EditingRefiner();
+    Tensor infer(const Tensor& video, const Tensor& reference, int64_t start, int64_t seed);
+    void reset();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 namespace backbone {
 struct KV { Tensor key, value; };
 struct QKV { Tensor query; KV kv; };
@@ -113,9 +149,12 @@ Tensor unpack_rotate_qkv_into(const Tensor& packed, const Tensor& qnorm, const T
                               Tensor& dst_key, Tensor& dst_value, int offset, KV* saved_unrotated = nullptr);
 Rope video_rope(const std::vector<Grid>& grids, int start, bool pinned = false);
 Rope audio_rope(int tokens, int start, float inverse_interpolation);
+Rope segment_rope(int segment_id);
 Tensor rotate(const Tensor& input, const Rope& rope, const Tensor& identity = {});
+Tensor rotate_low_precision(const Tensor& input, const Rope& segment);
 Tensor join_heads(const std::vector<const Tensor*>& parts);
 void euler(Tensor& state, const Tensor& velocity, float delta);
+void euler_fp32(Tensor& state, const Tensor& velocity_bf16, float delta);
 }
 
 namespace kernels {
@@ -131,7 +170,7 @@ void refiner_qkv(const Tensor& packed, const Tensor& qnorm, const Tensor& knorm,
                  int offset, const std::pair<Tensor, Tensor>& rope);
 Tensor to_bf16(const Tensor& input);
 void refiner_noise(Tensor& state, int frame, uint64_t seed);
-void refiner_euler(Tensor& state, const Tensor& velocity);
+void refiner_euler(Tensor& state, const Tensor& velocity, int prefix_frames = 1);
 }
 
 Tensor w4a16(const Tensor& input, const Tensor& weight, const Tensor& scale, const Tensor& bias);

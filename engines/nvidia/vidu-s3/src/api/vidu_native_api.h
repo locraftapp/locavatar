@@ -19,6 +19,7 @@ void* vidu_video_vae_open(const char* path, bool decoder);
 void vidu_video_vae_close(void* model);
 void vidu_video_vae_reset(void* model);
 int vidu_video_vae_encode(void* model, void* input, void* output, int height, int width);
+int vidu_video_vae_encode_video(void* model, void* input, void* output, int frames, int height, int width);
 int vidu_video_vae_decode(void* model, void* input, void* output, int frames, int height, int width, bool bf16);
 void* vidu_noise_open(uint64_t seed);
 void vidu_noise_close(void* generator);

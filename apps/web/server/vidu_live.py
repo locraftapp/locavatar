@@ -34,6 +34,7 @@ import vidu_live_portrait as portraits
 import vidu_live_tts as tts
 import wearact_live
 import loxi_live
+import edit_live
 from vidu_live_llm import DialogueConfig, DialogueError
 
 FPS = 24
@@ -1683,6 +1684,8 @@ def main():
     tryon_service.register_routes(app)
     swap_service = loxi_live.LoxiSwapService()
     swap_service.register_routes(app)
+    edit_service = edit_live.LiveEditService()
+    edit_service.register_routes(app)
     app.router.add_get("/", index)
     app.router.add_get("/avatar-live.html", index)
     app.router.add_static("/assets", config.dist / "assets")

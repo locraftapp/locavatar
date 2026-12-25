@@ -59,6 +59,42 @@ const std::filesystem::path& AvatarMiniBundle::component(const std::string& name
     return components_.at(name);
 }
 
+const std::vector<std::string>& EditingMiniBundle::component_names() {
+    static const std::vector<std::string> names{
+        "backbone", "refiner", "video_vae", "lightvae", "text_encoder"
+    };
+    return names;
+}
+
+EditingMiniBundle::EditingMiniBundle(const std::filesystem::path& root) {
+    const auto manifest = root / "editing-mini-int4.json";
+    std::ifstream file(manifest);
+    if (!file) throw std::runtime_error("Cannot open Editing Mini manifest: " + manifest.string());
+    const auto document = nlohmann::json::parse(file);
+    if (document.at("format") != "vidu-s3-editing-mini-int4-v1")
+        throw std::runtime_error("Unsupported Editing Mini bundle format");
+    const auto& components = document.at("components");
+    if (!components.is_object() || components.size() != component_names().size())
+        throw std::runtime_error("Invalid Editing Mini component map");
+    for (const auto& name : component_names()) {
+        const std::filesystem::path relative = components.at(name).get<std::string>();
+        if (relative.empty() || relative.has_root_path())
+            throw std::runtime_error("Expected a relative Editing Mini component path: " + name);
+        for (const auto& part : relative) {
+            if (part == "..") throw std::runtime_error("Invalid Editing Mini component path: " + name);
+        }
+        const auto path = root / relative;
+        const bool directory = name == "text_encoder";
+        if (directory ? !std::filesystem::is_directory(path) : !std::filesystem::is_regular_file(path))
+            throw std::runtime_error("Missing Editing Mini component: " + path.string());
+        components_.emplace(name, path);
+    }
+}
+
+const std::filesystem::path& EditingMiniBundle::component(const std::string& name) const {
+    return components_.at(name);
+}
+
 namespace {
 Tensor load(h3::SafetensorsLoader& checkpoint, const std::string& name) {
     auto tensor = checkpoint.get_tensor_cuda(name);

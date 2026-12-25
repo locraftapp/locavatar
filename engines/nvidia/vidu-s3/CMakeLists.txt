@@ -120,6 +120,7 @@ set_source_files_properties(src/cuda/vidu_refiner.cu src/cuda/vidu_backbone.cu P
 add_library(vidu_avatar STATIC
     src/models/model_loader.cpp src/models/vidu_avatar.cpp src/cuda/vidu_avatar.cu
     src/models/vidu_refiner.cpp src/cuda/vidu_refiner.cu src/models/vidu_backbone.cpp src/cuda/vidu_backbone.cu
+    src/models/vidu_editing_backbone.cpp src/models/vidu_editing_refiner.cpp
     src/models/vidu_dac.cpp src/cuda/vidu_dac.cu src/models/vidu_backbone_aten.cpp)
 target_compile_definitions(vidu_avatar PRIVATE LOCRAFT_VIDU_USE_ATEN)
 target_include_directories(vidu_avatar SYSTEM PUBLIC third_party/nlohmann/include)
@@ -211,15 +212,23 @@ if(WIN32)
 else()
     add_executable(vidu_generate ${vidu_generate_sources})
     target_link_libraries(vidu_generate PRIVATE vidu_avatar vidu_refiner vidu_conditioning vidu_torch)
+    add_executable(vidu_edit_generate src/api/vidu_edit_generate.cpp src/api/vidu_native_media.cpp src/models/nanovsr.cpp)
+    target_link_libraries(vidu_edit_generate PRIVATE vidu_avatar vidu_refiner vidu_conditioning vidu_torch)
     add_executable(nanovsr_upscale src/api/nanovsr_upscale.cpp src/models/nanovsr.cpp)
     target_link_libraries(nanovsr_upscale PRIVATE vidu_avatar vidu_torch)
 endif()
 add_executable(nv_gpu_probe src/api/nv_gpu_probe.cpp)
 target_link_libraries(nv_gpu_probe PRIVATE CUDA::cudart)
 add_dependencies(vidu_generate vidu_tokenizer_cli)
+if(NOT WIN32)
+    add_dependencies(vidu_edit_generate vidu_tokenizer_cli)
+endif()
 add_executable(vidu_validate src/api/vidu_validate.cpp)
 target_link_libraries(vidu_validate PRIVATE vidu_avatar)
 
 if(EXISTS "${wheel_nvidia}/nccl/lib/libnccl.so.2")
     target_link_libraries(vidu_generate PRIVATE "${wheel_nvidia}/nccl/lib/libnccl.so.2")
+    if(NOT WIN32)
+        target_link_libraries(vidu_edit_generate PRIVATE "${wheel_nvidia}/nccl/lib/libnccl.so.2")
+    endif()
 endif()

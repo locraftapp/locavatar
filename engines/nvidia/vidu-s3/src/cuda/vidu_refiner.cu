@@ -59,9 +59,9 @@ __global__ void mix_noise(float* state, int pixels, int count, int frames, int f
     }
 }
 
-__global__ void euler_step(float* state, const float* velocity, int64_t count, int pixels, int frames) {
+__global__ void euler_step(float* state, const float* velocity, int64_t count, int pixels, int frames, int prefix_frames) {
     const int64_t index = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (index < count && index / pixels % frames != 0) state[index] -= 0.5f * velocity[index];
+    if (index < count && (index / pixels) % frames >= prefix_frames) state[index] -= 0.5f * velocity[index];
 }
 
 __device__ float silu_value(float value) { return __fdiv_rn(value, 1.f + expf(-value)); }
@@ -338,9 +338,9 @@ void refiner_noise(Tensor& state, int frame, uint64_t seed) {
     check_launch();
 }
 
-void refiner_euler(Tensor& state, const Tensor& velocity) {
+void refiner_euler(Tensor& state, const Tensor& velocity, int prefix_frames) {
     euler_step<<<blocks_for(state.numel()), threads>>>(static_cast<float*>(state.data()),
-        static_cast<const float*>(velocity.data()), state.numel(), state.size(3) * state.size(4), state.size(2));
+        static_cast<const float*>(velocity.data()), state.numel(), state.size(3) * state.size(4), state.size(2), prefix_frames);
     check_launch();
 }
 

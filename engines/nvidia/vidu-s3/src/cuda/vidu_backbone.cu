@@ -228,10 +228,44 @@ __global__ void unpack_rotate_into_kernel(const BF16* __restrict__ input, const 
     }
 }
 
+__global__ void build_segment_rope(float2* phases, int segment_id) {
+    const int pair = threadIdx.x;
+    if (pair >= 64) return;
+    // temporal_rotary(start=segment_id, length=1, dim=128, mode="pow", dtype=bf16)
+    // angle = segment_id * 256^(-2*pair/128) = segment_id * exp2(-16*pair/128)
+    const float angle = float(segment_id) * exp2f((-16.f * pair) * (1.f / 128.f));
+    const float c = __bfloat162float(__float2bfloat16_rn(cosf(angle)));
+    const float s = __bfloat162float(__float2bfloat16_rn(sinf(angle)));
+    phases[pair] = make_float2(c, s);
+}
+
+__global__ void apply_segment_rope_lp(const BF16* input, const float2* phases, BF16* output, int64_t count) {
+    const int64_t index = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= count) return;
+    const int channel = index % head_dim;
+    const bool first = channel < 64;
+    const int pair = first ? channel : (channel - 64);
+    const int64_t partner = index + (first ? 64 : -64);
+    const float own = __bfloat162float(input[index]);
+    const float other = __bfloat162float(input[partner]);
+    const float signed_other = first ? -other : other;
+    const float2 phase = phases[pair];
+    // low_precision=True: both products and sum round to BF16
+    const BF16 ct = __float2bfloat16_rn(own * phase.x);
+    const BF16 st = __float2bfloat16_rn(signed_other * phase.y);
+    output[index] = bf16_add(ct, st);
+}
+
 __global__ void update(float* state, const BF16* velocity, int64_t count, float delta) {
     const int64_t index = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index >= count) return;
     state[index] += __bfloat162float(__float2bfloat16_rn(__bfloat162float(velocity[index]) * delta));
+}
+
+__global__ void update_fp32(float* state, const BF16* velocity, int64_t count, float delta) {
+    const int64_t index = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= count) return;
+    state[index] += __bfloat162float(velocity[index]) * delta;
 }
 }
 
@@ -306,11 +340,26 @@ Rope audio_rope(int tokens, int start, float inverse_interpolation) {
     return output;
 }
 
+Rope segment_rope(int segment_id) {
+    Rope output{Tensor({1, 64, 2}, DataType::FP32, Backend::CUDA), {}, true};
+    build_segment_rope<<<1, 64>>>(static_cast<float2*>(output.phases.data()), segment_id);
+    check(cudaGetLastError());
+    return output;
+}
+
 Tensor rotate(const Tensor& input, const Rope& rope, const Tensor& identity) {
     Tensor output(input.shape(), DataType::BF16, Backend::CUDA);
     apply_rope<<<blocks_for(input.numel()), threads>>>(static_cast<const BF16*>(input.data()),
         static_cast<const float2*>(rope.phases.data()), static_cast<const unsigned char*>(rope.identity_ids.data()),
         static_cast<const BF16*>(identity.data()), static_cast<BF16*>(output.data()), input.numel(), input.size(1), rope.video);
+    check(cudaGetLastError());
+    return output;
+}
+
+Tensor rotate_low_precision(const Tensor& input, const Rope& segment) {
+    Tensor output(input.shape(), DataType::BF16, Backend::CUDA);
+    apply_segment_rope_lp<<<blocks_for(input.numel()), threads>>>(static_cast<const BF16*>(input.data()),
+        static_cast<const float2*>(segment.phases.data()), static_cast<BF16*>(output.data()), input.numel());
     check(cudaGetLastError());
     return output;
 }
@@ -335,6 +384,12 @@ Tensor join_heads(const std::vector<const Tensor*>& parts) {
 void euler(Tensor& state, const Tensor& velocity, float delta) {
     update<<<blocks_for(state.numel()), threads>>>(static_cast<float*>(state.data()),
         static_cast<const BF16*>(velocity.data()), state.numel(), delta);
+    check(cudaGetLastError());
+}
+
+void euler_fp32(Tensor& state, const Tensor& velocity_bf16, float delta) {
+    update_fp32<<<blocks_for(state.numel()), threads>>>(static_cast<float*>(state.data()),
+        static_cast<const BF16*>(velocity_bf16.data()), state.numel(), delta);
     check(cudaGetLastError());
 }
 }
