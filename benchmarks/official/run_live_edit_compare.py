@@ -34,11 +34,13 @@ DEFAULT_JOYAI_MIMO = DEFAULT_STORAGE / "JoyAI-Video-Edit" / "MiMo-VL-7B-RL-2508"
 def _cudnn_env() -> dict[str, str]:
     env = dict(os.environ)
     env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-    venv_lib = Path(sys.executable).resolve().parent.parent / "lib"
-    for p in venv_lib.glob("python*/site-packages/nvidia/cudnn/lib"):
-        if p.is_dir():
-            env["LD_LIBRARY_PATH"] = f"{p}:{env.get('LD_LIBRARY_PATH', '')}"
-            break
+    venv_lib = Path(sys.executable).parent.parent / "lib"
+    nvidia_dirs = [str(p) for p in sorted(venv_lib.glob("python*/site-packages/nvidia/*/lib")) if p.is_dir()]
+    if not nvidia_dirs:
+        nvidia_dirs = [str(p) for p in sorted((REPO_ROOT / ".venv" / "lib").glob("python*/site-packages/nvidia/*/lib")) if p.is_dir()]
+    if nvidia_dirs:
+        prefix = ":".join(nvidia_dirs)
+        env["LD_LIBRARY_PATH"] = f"{prefix}:{env.get('LD_LIBRARY_PATH', '')}"
     return env
 
 
@@ -161,7 +163,7 @@ def run_joyai_case(
         cmd.extend(["--reference-image", str(cdir / "ref1.png")])
 
     print(f"[joyai] Running {case['id']} ...", flush=True)
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, env=_cudnn_env(), check=True)
     return json.loads(out_json.read_text(encoding="utf-8"))
 
 

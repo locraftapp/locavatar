@@ -338,7 +338,7 @@ def main() -> None:
         ref_img = resize_ref_image_for_vae(Image.open(args.reference_image), base_size=768)
         ref_t = frames_to_vae_tensor([ref_img], device, torch.bfloat16)
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-            ref_lat = vae.encode(ref_t, normalize=True, deterministic=False)[:, :, :1].to(torch.bfloat16)
+            ref_lat = vae.encode(ref_t, normalize=True, deterministic=True)[:, :, :1].to(torch.bfloat16)
             dit(
                 hidden_states=ref_lat,
                 timestep=torch.zeros((1,), device=device, dtype=torch.bfloat16),

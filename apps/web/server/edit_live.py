@@ -147,11 +147,11 @@ def _format_vidu_editing_prompt(prompt: str, ref_count: int) -> str:
 
 
 def _default_cudnn_lib_dir() -> str:
-    venv_cudnn = Path(sys.executable).resolve().parent.parent / "lib"
-    for p in venv_cudnn.glob("python*/site-packages/nvidia/cudnn/lib"):
-        if p.is_dir():
-            return str(p)
-    return ""
+    venv_lib = Path(sys.executable).parent.parent / "lib"
+    dirs = [str(p) for p in sorted(venv_lib.glob("python*/site-packages/nvidia/*/lib")) if p.is_dir()]
+    if not dirs:
+        dirs = [str(p) for p in sorted((REPO_ROOT / ".venv" / "lib").glob("python*/site-packages/nvidia/*/lib")) if p.is_dir()]
+    return ":".join(dirs)
 
 
 class LiveEditService:
