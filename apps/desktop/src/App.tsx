@@ -176,14 +176,24 @@ export function App() {
         const cleanH3 = stripUnc(cur.h3EnginePath);
         const cleanWa = stripUnc(cur.wearactEnginePath);
         const cleanLx = stripUnc(cur.loxiEnginePath);
+        const isBundled = (p?: string) => !!p && /[\\/]resources[\\/](win-nvidia|win-amd|macos-mlx|engine)[\\/]/i.test(p);
         return {
           enginePath:
-            !cleanEngine || cleanEngine === DEFAULT_LAUNCHER.enginePath
+            isBundled(defaults.engine_path) || !cleanEngine || cleanEngine === DEFAULT_LAUNCHER.enginePath
               ? defaults.engine_path
               : cleanEngine,
-          h3EnginePath: cleanH3.trim() ? cleanH3 : defaults.h3_engine_path,
-          wearactEnginePath: cleanWa.trim() ? cleanWa : (defaults.wearact_engine_path || ""),
-          loxiEnginePath: cleanLx.trim() ? cleanLx : (defaults.loxi_engine_path || ""),
+          h3EnginePath:
+            isBundled(defaults.h3_engine_path) || !cleanH3.trim()
+              ? defaults.h3_engine_path
+              : cleanH3,
+          wearactEnginePath:
+            isBundled(defaults.wearact_engine_path) || !cleanWa.trim()
+              ? (defaults.wearact_engine_path || "")
+              : cleanWa,
+          loxiEnginePath:
+            isBundled(defaults.loxi_engine_path) || !cleanLx.trim()
+              ? (defaults.loxi_engine_path || "")
+              : cleanLx,
           workDir:
             !cur.workDir || cur.workDir === DEFAULT_LAUNCHER.workDir
               ? defaults.work_dir

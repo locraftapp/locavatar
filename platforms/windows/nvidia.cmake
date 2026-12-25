@@ -3,7 +3,7 @@
 # Mirrors platforms/linux/nvidia.cmake: the engine is the same code base, only
 # the toolchain and library naming differ.
 
-set(CMAKE_CUDA_ARCHITECTURES "80-real;86-real;89" CACHE STRING "CUDA architectures (80/86 Ampere, 89 Ada + compute_89 PTX for Hopper/Blackwell; add 120 on CUDA 12.8+)")
+set(CMAKE_CUDA_ARCHITECTURES "80-real;86-real;89-real;90-real;120a-real;120-virtual" CACHE STRING "CUDA architectures (80/86 Ampere, 89 Ada, 90 Hopper, 120a Blackwell + compute_120 PTX on CUDA 12.8+)")
 enable_language(CUDA)
 
 if(CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)120" AND CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.8)

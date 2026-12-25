@@ -5,9 +5,9 @@
 **Local video generation · S3 and H3 voice avatars, WearAct virtual try-on and Loxi-Edit character swap**
 
 [![Product](https://img.shields.io/badge/Website-locraft.app%2Flocavatar-087db7.svg)](https://locraft.app/locavatar/)
-[![Release](https://img.shields.io/badge/Release-App%20v1.0.0%20(Win%20NV%2FAMD%20%26%20Mac)-e11d48.svg)](https://github.com/locraftapp/locavatar/releases/tag/v1.0.0)
-[![Platform](https://img.shields.io/badge/Platform-Linux%20%26%20Windows%20(CUDA%20%2F%20ROCm)%20%26%20macOS%20(MLX)-blue.svg)](#desktop-app-v100)
-[![Windows](https://img.shields.io/badge/Windows-NVIDIA%20%26%20AMD%20v1.0.0-0078d4.svg)](#desktop-app-v100)
+[![Release](https://img.shields.io/badge/Release-Win%20NV%20v1.0.1%20%7C%20AMD%20%26%20Mac%20v1.0.0-e11d48.svg)](https://github.com/locraftapp/locavatar/releases/tag/v1.0.1)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%26%20Windows%20(CUDA%2012.8%20%2F%20ROCm)%20%26%20macOS%20(MLX)-blue.svg)](#desktop-app-v101--v100)
+[![Windows](https://img.shields.io/badge/Windows-NVIDIA%20v1.0.1%20%26%20AMD%20v1.0.0-0078d4.svg)](#desktop-app-v101--v100)
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20v1.0.0-blue.svg)](#macos-apple-silicon-desktop-app-v100--zero-homebrew-swift-mlx-dmg)
 [![Vidu S3](https://img.shields.io/badge/HF-vidu--s3--avatar--mini--int4-yellow.svg)](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)
 [![H3 Realtime](https://img.shields.io/badge/HF-h3--realtime-purple.svg)](https://huggingface.co/locraftapp/h3-realtime)
@@ -171,23 +171,24 @@ Open [Live Swap · Loxi-Edit](http://127.0.0.1:8894/?mode=swap), upload the driv
 
 ---
 
-## Desktop App (`v1.0.0`)
+## Desktop App (`v1.0.1` / `v1.0.0`)
 
-**LocAvatar App `v1.0.0`** ships **zero-Python native desktop installers** for **Windows NVIDIA (CUDA)**, **Windows AMD (ROCm/HIP)**, and **macOS Apple Silicon (Swift MLX)** — all unified in [GitHub Release `v1.0.0` (`LocAvatar APP v1.0.0 for WINDOWS AMD/NVIDIA & MAC`)](https://github.com/locraftapp/locavatar/releases/tag/v1.0.0):
+**LocAvatar Desktop App** ships **zero-Python native desktop installers** for **Windows NVIDIA (CUDA 12.8 · `v1.0.1`)**, **Windows AMD (ROCm/HIP · `v1.0.0`)**, and **macOS Apple Silicon (Swift MLX · `v1.0.0`)**:
 
-| Edition | Platform & Hardware | Package & Size | Download (`v1.0.0`) |
+| Edition | Platform & Hardware | Package & Size | Download |
 | --- | --- | --- | --- |
-| **Windows · NVIDIA CUDA** | Windows 10/11 x64 · RTX 30/40/50 (`sm_80`–`sm_120`, Driver 550+) | Installer `407.0 MB` + CUDA 12.4 Runtime `1,988.3 MB` | [`LocAvatar.NVIDIA_1.0.0_x64-setup.exe`](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar.NVIDIA_1.0.0_x64-setup.exe) · [`Runtime ZIP`](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar-NVIDIA-Runtime-v1.0.0-cu124.zip) · [`Install PS1`](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/Install-LocAvatar-NVIDIA.ps1) |
-| **Windows · AMD ROCm** | Windows 10/11 x64 · RDNA 3 / 3.5 (`gfx1100`–`gfx1151`, Adrenalin) | All-in-one Installer `168.1 MB` | [`LocAvatar.AMD_1.0.0_x64-setup.exe`](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar.AMD_1.0.0_x64-setup.exe) · [SHA-256](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar.AMD_1.0.0_x64-setup.exe.sha256) |
-| **macOS · Apple Silicon** | macOS 14+ `arm64` · M-series (24 GB+ Unified Memory rec.) | Zero-Homebrew DMG `87.2 MB` | [`LocAvatar_1.0.0_aarch64.dmg`](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar_1.0.0_aarch64.dmg) · [SHA-256](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar_1.0.0_aarch64.dmg.sha256) |
+| **Windows · NVIDIA CUDA (`v1.0.1`)** | Windows 10/11 x64 · RTX 30/40/50 (native `sm_80`–`sm_120a`, Driver 570+) | Installer `414.3 MiB` + CUDA 12.8 Runtime (`1,836.8 MiB` + `892.2 MiB`) | [`LocAvatar.NVIDIA_1.0.1_x64-setup.exe`](https://github.com/locraftapp/locavatar/releases/download/v1.0.1/LocAvatar.NVIDIA_1.0.1_x64-setup.exe) · [`CUDA Runtime`](https://github.com/locraftapp/locavatar/releases/download/v1.0.1/LocAvatar-NVIDIA-Runtime-v1.0.1-cu128-cuda.zip) · [`Torch Runtime`](https://github.com/locraftapp/locavatar/releases/download/v1.0.1/LocAvatar-NVIDIA-Runtime-v1.0.1-cu128-torch.zip) · [`Install PS1`](https://github.com/locraftapp/locavatar/releases/download/v1.0.1/Install-LocAvatar-NVIDIA.ps1) |
+| **Windows · AMD ROCm (`v1.0.0`)** | Windows 10/11 x64 · RDNA 3 / 3.5 (`gfx1100`–`gfx1151`, Adrenalin) | All-in-one Installer `168.1 MB` | [`LocAvatar.AMD_1.0.0_x64-setup.exe`](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar.AMD_1.0.0_x64-setup.exe) · [SHA-256](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar.AMD_1.0.0_x64-setup.exe.sha256) |
+| **macOS · Apple Silicon (`v1.0.0`)** | macOS 14+ `arm64` · M-series (24 GB+ Unified Memory rec.) | Zero-Homebrew DMG `87.2 MB` | [`LocAvatar_1.0.0_aarch64.dmg`](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar_1.0.0_aarch64.dmg) · [SHA-256](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar_1.0.0_aarch64.dmg.sha256) |
 
-### NVIDIA CUDA Windows Desktop App (`v1.0.0` · Zero-Python Installer)
+### NVIDIA CUDA Windows Desktop App (`v1.0.1` · CUDA 12.8 · Native RTX 50 Blackwell & Live Streaming)
 
-On **Windows 10/11 (x64) with NVIDIA RTX 30 / 40 / 50 series GPUs**, **LocAvatar NVIDIA (`v1.0.0`)** ships as a **zero-Python NSIS installer ([`LocAvatar.NVIDIA_1.0.0_x64-setup.exe`](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar.NVIDIA_1.0.0_x64-setup.exe), 407.0 MB)** paired with a verified CUDA 12.4 / cuDNN 9 / LibTorch runtime pack ([`LocAvatar-NVIDIA-Runtime-v1.0.0-cu124.zip`](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar-NVIDIA-Runtime-v1.0.0-cu124.zip), 1,988.3 MB) — running all 4 core models **100% locally with zero Python, zero CUDA Toolkit, and zero FFmpeg setup** on target machines:
+On **Windows 10/11 (x64) with NVIDIA RTX 30 / 40 / 50 series GPUs**, **LocAvatar NVIDIA (`v1.0.1`)** ships as a **zero-Python NSIS installer ([`LocAvatar.NVIDIA_1.0.1_x64-setup.exe`](https://github.com/locraftapp/locavatar/releases/download/v1.0.1/LocAvatar.NVIDIA_1.0.1_x64-setup.exe), 414.3 MiB)** paired with a verified **CUDA 12.8.1 / cuDNN 9.10.2.21 / LibTorch 2.7.1+cu128** 2-part runtime pack (`LocAvatar-NVIDIA-Runtime-v1.0.1-cu128-cuda.zip` + `LocAvatar-NVIDIA-Runtime-v1.0.1-cu128-torch.zip`) — running all 4 core models **100% locally with zero Python, zero CUDA Toolkit, and zero FFmpeg setup** on target machines:
 
-- **All 4 Models Native on NVIDIA CUDA (Zero Python)**: **Vidu S3** (`vidu_generate.exe` + `vidu_worker.dll`), **SenseNova-Realita H3** (pure-Rust `h3_native` + `h3_stream_daemon.exe`, **zero Python**), **WearAct-480p** (`wearact_native.exe`), **Loxi-Edit** (`loxi_native.exe`), plus **NanoVSR 2×/4×** super-resolution and offline local speech (**MOSS-TTS**, **SenseVoice ASR**, **Silero VAD**).
-- **Multi-Architecture CUDA Fat Binaries (`sm_80;sm_86;sm_89` + `compute_89` PTX)**: Single build supports **Ampere (`sm_80`/`sm_86`, RTX 3090/3080)**, **Ada Lovelace (`sm_89`, RTX 4090/4080/4070)**, and forward-JITs cleanly to **Hopper (`sm_90`)** and **Blackwell (`sm_120`, RTX 5090/5080)** via bundled PTX, with static `ffmpeg.exe`/`ffprobe.exe`, WebView2 offline installer, and VC++ x64 runtimes included.
-- **Startup Hardware & Runtime Probe (`nv_gpu_probe.exe`)**: Automatically detects GPU model, compute capability (`sm_XX`), VRAM, NVIDIA driver version (CUDA 12.4+ / R550+), and companion runtime readiness on startup — showing graded bilingual warnings for low VRAM (< 16 GB), Ampere FP8 limits, missing companion runtime pack, outdated drivers, or unsupported non-NVIDIA / pre-Ampere GPUs.
+- **All 4 Models Native on NVIDIA CUDA 12.8 (Zero Python)**: **Vidu S3** (`vidu_generate.exe` + `vidu_worker.dll`), **SenseNova-Realita H3** (pure-Rust `h3_native` + `h3_stream_daemon.exe`, **zero Python**), **WearAct-480p** (`wearact_native.exe`), **Loxi-Edit** (`loxi_native.exe`), plus **NanoVSR 2×/4×** super-resolution and offline local speech (**MOSS-TTS**, **SenseVoice ASR**, **Silero VAD**).
+- **Native Multi-Architecture CUDA Fat Binaries (`sm_80;sm_86;sm_89;sm_90;sm_120a` + `compute_120` PTX)**: Single build natively compiles SASS for **Ampere (`sm_80`/`sm_86`, RTX 3090/3080)**, **Ada Lovelace (`sm_89`, RTX 4090/4080/4070)**, **Hopper (`sm_90`)**, and **Blackwell (`sm_120a`, RTX 5090 / 5090 Laptop / 5080 / 5070)** with **LibTorch 2.7.1+cu128** (`sm_120`) and **cuDNN 9.10.2.21** — fixing Blackwell `no kernel image` and cuDNN 9.1 issues from `v1.0.0`.
+- **WearAct Persistent Live Camera Streaming (`--live-worker` + OBS Clean Feed)**: Keeps WearAct-480p resident in VRAM over `/api/tryon/live-ws` (load once ~7.5 s, stream 5+8 frame chunks at ~23.4 fps steady on RTX 4090 at `480×832`), supports **instant in-flight garment hot-swap without reloading weights**, and includes a pop-out **Clean Feed (OBS)** window for low-latency OBS / virtual camera streaming.
+- **Startup Hardware & Runtime Probe (`nv_gpu_probe.exe`)**: Automatically detects GPU model, compute capability (`sm_XX`), VRAM, NVIDIA driver version (CUDA 12.8+ / R570+), and companion runtime compatibility on startup — flagging mismatched `cu124` runtimes on Blackwell `sm_120`, low VRAM (< 16 GB), Ampere FP8 limits, missing runtime packs, outdated drivers, or unsupported GPUs.
 - **Built-in Higgsfield Demo Presets**: Ships with ready-to-run **WearAct (`01_higgsfield_black_tee` + `dance_01`)** and **Loxi-Edit (`05_fashion_walk`)** presets so you can test real-time virtual try-on and character swap immediately after linking or downloading model weights.
 
 #### NVIDIA Windows App Live Screenshots (English)
@@ -217,48 +218,50 @@ On **Windows 10/11 (x64) with NVIDIA RTX 30 / 40 / 50 series GPUs**, **LocAvatar
 
 </details>
 
-#### How to Install & Use (NVIDIA Windows `v1.0.0`)
+#### How to Install & Use (NVIDIA Windows `v1.0.1`)
 
-1. **Install the NVIDIA Driver**: Ensure Windows 10/11 (x64) has an official **NVIDIA Game Ready or Studio Driver 550+** (CUDA 12.4+; **570+** for RTX 50 series). No Python, CUDA Toolkit, or FFmpeg installation is required.
-2. **Download Release Assets**: From [GitHub Release `v1.0.0`](https://github.com/locraftapp/locavatar/releases/tag/v1.0.0), download both files into the same folder:
-   - `LocAvatar.NVIDIA_1.0.0_x64-setup.exe` (`407.0 MB`, SHA-256: `89E60508196FED4AD73BF8CFFA01C2C16A36E2F7F3C8E4F4C5BC297C4A547F22`)
-   - `LocAvatar-NVIDIA-Runtime-v1.0.0-cu124.zip` (`1,988.3 MB`, SHA-256: `80C7EF8C2B6217CAFF1586ECB0961BF8033EF7E2898A9689423B6EEDC4B43814`)
+1. **Install the NVIDIA Driver**: Ensure Windows 10/11 (x64) has an official **NVIDIA Game Ready or Studio Driver 570+** (CUDA 12.8+). No Python, CUDA Toolkit, or FFmpeg installation is required.
+2. **Download Release Assets**: From [GitHub Release `v1.0.1`](https://github.com/locraftapp/locavatar/releases/tag/v1.0.1), download the installer and both runtime archives into the same folder (split into 2 ZIPs to stay under the GitHub 2 GiB asset limit):
+   - `LocAvatar.NVIDIA_1.0.1_x64-setup.exe` (`414.3 MiB`, SHA-256: `A761765025F791E4E3826B33B48B969E150E9AA1E3E6F838678DF2E9A79D563F`)
+   - `LocAvatar-NVIDIA-Runtime-v1.0.1-cu128-cuda.zip` (`1,836.8 MiB`, SHA-256: `AEEF5057993C5FA37B8603DF4E790EC6A44765526BD0F3A695FC018CA7C10CE1`)
+   - `LocAvatar-NVIDIA-Runtime-v1.0.1-cu128-torch.zip` (`892.2 MiB`, SHA-256: `9A12CDB1765D2B2B2B866A393592009007F32D49FB5979E62B7E43EFC1F2B630`)
 3. **Install App + Companion Runtime** (unsigned direct build — if Windows SmartScreen prompts, verify SHA-256 and click **More info → Run anyway**):
    - **Option A — One-command verified install (PowerShell)** using [`scripts/Install-LocAvatar-NVIDIA.ps1`](scripts/Install-LocAvatar-NVIDIA.ps1) and [`scripts/Install-LocAvatar-NVIDIA-Runtime.ps1`](scripts/Install-LocAvatar-NVIDIA-Runtime.ps1) in the download folder:
      ```powershell
      .\Install-LocAvatar-NVIDIA.ps1 `
-       -InstallerSha256 '89E60508196FED4AD73BF8CFFA01C2C16A36E2F7F3C8E4F4C5BC297C4A547F22' `
-       -RuntimeSha256 '80C7EF8C2B6217CAFF1586ECB0961BF8033EF7E2898A9689423B6EEDC4B43814'
+       -InstallerSha256 'A761765025F791E4E3826B33B48B969E150E9AA1E3E6F838678DF2E9A79D563F' `
+       -CudaRuntimeSha256 'AEEF5057993C5FA37B8603DF4E790EC6A44765526BD0F3A695FC018CA7C10CE1' `
+       -TorchRuntimeSha256 '9A12CDB1765D2B2B2B866A393592009007F32D49FB5979E62B7E43EFC1F2B630'
      ```
-   - **Option B — GUI installer + runtime extraction**: Double-click `LocAvatar.NVIDIA_1.0.0_x64-setup.exe` (installs to `%LOCALAPPDATA%\LocAvatar NVIDIA` without touching system `PATH`), then extract the runtime pack into `%LOCALAPPDATA%\LocAvatar NVIDIA\resources\win-nvidia\` via `.\Install-LocAvatar-NVIDIA-Runtime.ps1`.
+   - **Option B — GUI installer + runtime extraction**: Double-click `LocAvatar.NVIDIA_1.0.1_x64-setup.exe` (installs to `%LOCALAPPDATA%\LocAvatar NVIDIA` without touching system `PATH`), then extract both `cu128` runtime packs into `%LOCALAPPDATA%\LocAvatar NVIDIA\resources\win-nvidia\` via `.\Install-LocAvatar-NVIDIA-Runtime.ps1`.
 4. **Launch & Provision Models**: Open **LocAvatar NVIDIA** from the Start Menu (uses local port `18894` and `%APPDATA%\LocAvatar NVIDIA`).
-   - Startup automatically checks your NVIDIA GPU, compute capability, VRAM, driver, and runtime pack.
+   - Startup automatically checks your NVIDIA GPU, compute capability, VRAM, driver, and `cu128` runtime pack.
    - First-time users can download weights directly from the startup dialog or **Settings → Models** (resumable SHA-256 verified downloads).
    - If you already downloaded weights locally, click **Later** and point **Settings → Models** to your existing `avatar-mini-int4`, `SenseNova-Realita-V1.0-Comfyui`, `wearact-480p-fp8`, and `Loxi-Edit-FP8` folders.
-5. **Run All 4 Workspaces**:
+5. **Run All 4 Workspaces + Live Camera Try-On**:
    - **Live Avatar**: Switch freely between **Vidu S3 Avatar Mini** and **SenseNova-Realita (H3)**, upload any vertical portrait, select resolution (`288`/`384`/`480`/`640` + optional `2× SR` NanoVSR), and chat in **Text** or **Voice** mode (with 10 built-in EN/ZH MOSS-TTS voices + zero-shot voice cloning).
-   - **Live Try-On (`WearAct-480p`)**: Click the built-in **Higgsfield · Lounge Black Graphic Tee** (or **Studio Dance**) preset — or upload your own MP4/MOV video and garment image — and click **Start Try-On** (~24–27 fps steady on RTX 4090 at `480×832`).
-   - **Live Swap (`Loxi-Edit`)**: Click the built-in **Higgsfield · Urban Style Walk** preset — or upload any driving video and target character portrait — and click **Start Swap** (~24–28 fps steady on RTX 4090 at `480×832`).
+   - **Live Try-On (`WearAct-480p`)**: Click the built-in **Higgsfield · Lounge Black Graphic Tee** (or **Studio Dance**) preset — or upload your own MP4/MOV video and garment image — and click **Start Try-On** (~27.6 fps steady on RTX 4090 at `480×832`). Or enable your webcam and click **Start Live Stream** to keep WearAct resident (`--live-worker` over `/api/tryon/live-ws`, ~23.4 fps steady), hot-swap garments live without reloading, and pop out **Clean Feed (OBS)** for virtual camera streaming.
+   - **Live Swap (`Loxi-Edit`)**: Click the built-in **Higgsfield · Urban Style Walk** preset — or upload any driving video and target character portrait — and click **Start Swap** (~28.6 fps steady on RTX 4090 at `480×832`).
 
 ### Prerequisites & Requirements
 
 | Category | Requirements & Notes |
 | --- | --- |
 | **Operating System** | Windows 10 / Windows 11 (64-bit x64). WebView2 Evergreen offline installer and VC++ x64 runtime DLLs are bundled in the NSIS setup. |
-| **GPU & Driver** | **NVIDIA RTX 4090 (24 GB, `sm_89`)** or **RTX 5090 (32 GB, `sm_120`)** recommended; **RTX 4070/4080 (12–16 GB)** and **RTX 3090 (`sm_86`)** are supported with startup advisories (WearAct/Loxi-Edit require hardware FP8 on `sm_89+`). Requires official NVIDIA driver **550+** (CUDA 12.4+; 570+ for RTX 50 series). |
+| **GPU & Driver** | **NVIDIA RTX 4090 (24 GB, `sm_89`)** or **RTX 5090 / 5090 Laptop (`sm_120`)** recommended; **RTX 4070/4080 (12–16 GB)** and **RTX 3090 (`sm_86`)** are supported with startup advisories (WearAct/Loxi-Edit require hardware FP8 on `sm_89+`). Requires official NVIDIA driver **570+** (CUDA 12.8+). |
 | **Disk Space** | Vidu S3 Avatar Mini INT4 + MOSS-TTS requires **~42.5 GB**; optional SenseVoice ASR + Silero VAD (~242 MB); optional **SenseNova-Realita H3** (~36 GB); **WearAct-480p FP8** (~6.2 GB); **Loxi-Edit FP8** (~2.8 GB). |
-| **Zero-Python Packaged App** | End users installing `v1.0.0` need **no Python, no CUDA Toolkit, no LibTorch, and no FFmpeg**. |
-| **Building from Source** | Building installers from source (`.\scripts\build-windows-nvidia-desktop.ps1 -BundleNsis`) requires **Node.js 20/22**, **Rust / Cargo 1.77+**, **VS 2022 C++ Build Tools**, **CUDA Toolkit 12.4+**, **LibTorch 2.5.1+cu124**, **cuDNN 9**, **CMake 3.25+**, **Ninja**, and static **FFmpeg/FFprobe**. |
+| **Zero-Python Packaged App** | End users installing `v1.0.1` need **no Python, no CUDA Toolkit, no LibTorch, and no FFmpeg**. |
+| **Building from Source** | Building installers from source (`.\scripts\build-windows-nvidia-desktop.ps1 -BundleNsis`) requires **Node.js 20/22**, **Rust / Cargo 1.77+**, **VS 2022 C++ Build Tools**, **CUDA Toolkit 12.8+**, **LibTorch 2.7.1+cu128**, **cuDNN 9.10+**, **CMake 3.25+**, **Ninja**, and static **FFmpeg/FFprobe**. |
 
 <details>
 <summary><strong>Build from Source — NVIDIA Windows Desktop App & Installer (PowerShell)</strong></summary>
 
 ```powershell
-# One-command multi-arch native CUDA build + Vite frontend + NSIS v1.0.0 installer + companion runtime ZIP
+# One-command multi-arch native CUDA 12.8 build + Vite frontend + NSIS v1.0.1 installer + 2-part runtime ZIPs
 .\scripts\build-windows-nvidia-desktop.ps1 -BundleNsis
 
 # Or run in dev mode against locally built engines in build-win\bin\
-$env:PATH = "D:\path\to\libtorch\lib;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4\bin;$env:PATH"
+$env:PATH = "D:\path\to\libtorch-cu128\lib;D:\path\to\cuda-12.8\bin;D:\path\to\cudnn-9.10\bin;$env:PATH"
 $env:LOCAVATAR_MODEL_ROOT = "D:\path\to\models\avatar-mini-int4"
 cd apps\desktop
 npm install
@@ -618,7 +621,7 @@ See [engines/nvidia/wearact/README.md](engines/nvidia/wearact/README.md) for FP8
 | Platform | Backend | Status |
 | --- | --- | --- |
 | **Linux** | NVIDIA CUDA (`sm_75` / `sm_89` / `sm_120`) | **Supported** (Vidu S3 + SenseNova-Realita H3 + WearAct-480p + Loxi-Edit, CLI, Web Demo & Multi-GPU) |
-| **Windows (NVIDIA)** | NVIDIA CUDA (`sm_80` / `sm_86` / `sm_89` / `sm_90` / `sm_120`) | **Supported (`v1.0.0` App)** — Zero-Python NSIS installer (`LocAvatar.NVIDIA_1.0.0_x64-setup.exe` + CUDA 12.4 runtime ZIP) running Vidu S3, Realita H3, WearAct-480p, Loxi-Edit, and NanoVSR locally; see [docs/windows-nvidia-installer.md](docs/windows-nvidia-installer.md) |
+| **Windows (NVIDIA)** | NVIDIA CUDA 12.8 (`sm_80` / `sm_86` / `sm_89` / `sm_90` / `sm_120a`) | **Supported (`v1.0.1` App)** — Zero-Python NSIS installer (`LocAvatar.NVIDIA_1.0.1_x64-setup.exe` + CUDA 12.8 / cuDNN 9.10.2 / LibTorch 2.7.1+cu128 runtime ZIPs) running Vidu S3, Realita H3, WearAct-480p (batch + persistent `--live-worker` streaming), Loxi-Edit, and NanoVSR locally; see [docs/windows-nvidia-installer.md](docs/windows-nvidia-installer.md) |
 | **Windows (AMD)** | AMD ROCm / HIP (`gfx1100` / `gfx1101` / `gfx1102` / `gfx1151`) | **Supported (`v1.0.0` App)** — All-in-one zero-Python NSIS installer (`LocAvatar.AMD_1.0.0_x64-setup.exe`) with bundled minimal ROCm 6.2 + RDNA 3/3.5 kernels running all 4 models locally; see [AGENTS.md](AGENTS.md) |
 | **macOS** | Apple Silicon (Pure Swift MLX · Zero Python & Zero Homebrew) | **Supported (`v1.0.0` App)** — Self-contained `LocAvatar_1.0.0_aarch64.dmg` with unified Swift MLX binary `locavatar-mlx` for Vidu S3, SenseNova-Realita H3, WearAct-480p, Loxi-Edit, and NanoVSR; see [docs/MACOS_MLX.md](docs/MACOS_MLX.md) |
 

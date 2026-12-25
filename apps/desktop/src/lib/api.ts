@@ -63,6 +63,15 @@ export function buildApiUrl(baseEndpoint: string, path: string): string {
   return `${clean}${path}`;
 }
 
+export function buildWsUrl(baseEndpoint: string, path: string): string {
+  const clean = baseEndpoint.trim().replace(/\/+$/, "");
+  if (!clean) {
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    return `${proto}//${window.location.host}${path}`;
+  }
+  return `${clean.replace(/^http/i, "ws")}${path}`;
+}
+
 export async function fetchStatus(baseEndpoint: string): Promise<ServerStatus> {
   const res = await fetch(buildApiUrl(baseEndpoint, "/api/avatar-live/status"));
   if (!res.ok) throw new Error(`Status HTTP ${res.status}`);
@@ -214,6 +223,7 @@ export interface TryOnStatus {
   resolutions?: string[];
   default_resolution?: string;
   vsr_available?: boolean;
+  live_stream_available?: boolean;
   repo_url?: string;
   hf_model_url?: string;
   presets: TryOnPreset[];
@@ -239,6 +249,7 @@ export interface SwapStatus {
   resolutions?: string[];
   default_resolution?: string;
   vsr_available?: boolean;
+  live_stream_available?: boolean;
   repo_url?: string;
   upstream_url?: string;
   presets: SwapPreset[];

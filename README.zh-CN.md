@@ -5,9 +5,9 @@
 **本地视频生成 · S3 与 H3 语音数字人、WearAct 虚拟换衣、Loxi-Edit 角色替换**
 
 [![Product](https://img.shields.io/badge/官网-locraft.app%2Fzh--cn%2Flocavatar-087db7.svg)](https://locraft.app/zh-cn/locavatar/)
-[![Release](https://img.shields.io/badge/Release-App%20v1.0.0%20(Win%20NV%2FAMD%20%26%20Mac)-e11d48.svg)](https://github.com/locraftapp/locavatar/releases/tag/v1.0.0)
-[![Platform](https://img.shields.io/badge/Platform-Linux%20%26%20Windows%20(CUDA%20%2F%20ROCm)%20%26%20macOS%20(MLX)-blue.svg)](#桌面应用v100)
-[![Windows](https://img.shields.io/badge/Windows-NVIDIA%20%26%20AMD%20v1.0.0-0078d4.svg)](#桌面应用v100)
+[![Release](https://img.shields.io/badge/Release-Win%20NV%20v1.0.1%20%7C%20AMD%20%26%20Mac%20v1.0.0-e11d48.svg)](https://github.com/locraftapp/locavatar/releases/tag/v1.0.1)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%26%20Windows%20(CUDA%2012.8%20%2F%20ROCm)%20%26%20macOS%20(MLX)-blue.svg)](#桌面应用v101--v100)
+[![Windows](https://img.shields.io/badge/Windows-NVIDIA%20v1.0.1%20%26%20AMD%20v1.0.0-0078d4.svg)](#桌面应用v101--v100)
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20v1.0.0-blue.svg)](#macos-apple-silicon-桌面应用v100--零-homebrew-swift-mlx-dmg)
 [![Vidu S3](https://img.shields.io/badge/HF-vidu--s3--avatar--mini--int4-yellow.svg)](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)
 [![H3 Realtime](https://img.shields.io/badge/HF-h3--realtime-purple.svg)](https://huggingface.co/locraftapp/h3-realtime)
@@ -171,23 +171,24 @@ LOCAVATAR_PYTHON="$PWD/.venv/bin/python" apps/web/run-loxi-demo.sh --host 127.0.
 
 ---
 
-## 桌面应用（`v1.0.0`）
+## 桌面应用（`v1.0.1` / `v1.0.0`）
 
-**LocAvatar App `v1.0.0`** 现已同步发布 **Windows NVIDIA（CUDA）**、**Windows AMD（ROCm/HIP）** 与 **macOS Apple Silicon（Swift MLX）** 三平台**零 Python 原生安装包**，统一归档在 [GitHub Release `v1.0.0`（`LocAvatar APP v1.0.0 for WINDOWS AMD/NVIDIA & MAC`）](https://github.com/locraftapp/locavatar/releases/tag/v1.0.0)：
+**LocAvatar 桌面应用**现已发布 **Windows NVIDIA（CUDA 12.8 · `v1.0.1`）**、**Windows AMD（ROCm/HIP · `v1.0.0`）** 与 **macOS Apple Silicon（Swift MLX · `v1.0.0`）** 三平台**零 Python 原生安装包**：
 
-| 版本 | 平台与硬件支持 | 安装包与体积 | 下载地址（`v1.0.0`） |
+| 版本 | 平台与硬件支持 | 安装包与体积 | 下载地址 |
 | --- | --- | --- | --- |
-| **Windows · NVIDIA CUDA** | Windows 10/11 x64 · RTX 30/40/50（`sm_80`–`sm_120`，驱动 550+） | 安装程序 `407.0 MB` + CUDA 12.4 运行库 `1,988.3 MB` | [`LocAvatar.NVIDIA_1.0.0_x64-setup.exe`](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar.NVIDIA_1.0.0_x64-setup.exe) · [`运行库 ZIP`](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar-NVIDIA-Runtime-v1.0.0-cu124.zip) · [`一键脚本 PS1`](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/Install-LocAvatar-NVIDIA.ps1) |
-| **Windows · AMD ROCm** | Windows 10/11 x64 · RDNA 3 / 3.5（`gfx1100`–`gfx1151`，Adrenalin 驱动） | 一体化安装程序 `168.1 MB` | [`LocAvatar.AMD_1.0.0_x64-setup.exe`](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar.AMD_1.0.0_x64-setup.exe) · [SHA-256](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar.AMD_1.0.0_x64-setup.exe.sha256) |
-| **macOS · Apple Silicon** | macOS 14+ `arm64` · M 系列芯片（推荐 24 GB+ 统一内存） | 零 Homebrew DMG `87.2 MB` | [`LocAvatar_1.0.0_aarch64.dmg`](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar_1.0.0_aarch64.dmg) · [SHA-256](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar_1.0.0_aarch64.dmg.sha256) |
+| **Windows · NVIDIA CUDA（`v1.0.1`）** | Windows 10/11 x64 · RTX 30/40/50（原生 `sm_80`–`sm_120a`，驱动 570+） | 安装程序 `414.3 MiB` + CUDA 12.8 运行库（`1,836.8 MiB` + `892.2 MiB`） | [`LocAvatar.NVIDIA_1.0.1_x64-setup.exe`](https://github.com/locraftapp/locavatar/releases/download/v1.0.1/LocAvatar.NVIDIA_1.0.1_x64-setup.exe) · [`CUDA 运行库`](https://github.com/locraftapp/locavatar/releases/download/v1.0.1/LocAvatar-NVIDIA-Runtime-v1.0.1-cu128-cuda.zip) · [`Torch 运行库`](https://github.com/locraftapp/locavatar/releases/download/v1.0.1/LocAvatar-NVIDIA-Runtime-v1.0.1-cu128-torch.zip) · [`一键脚本 PS1`](https://github.com/locraftapp/locavatar/releases/download/v1.0.1/Install-LocAvatar-NVIDIA.ps1) |
+| **Windows · AMD ROCm（`v1.0.0`）** | Windows 10/11 x64 · RDNA 3 / 3.5（`gfx1100`–`gfx1151`，Adrenalin 驱动） | 一体化安装程序 `168.1 MB` | [`LocAvatar.AMD_1.0.0_x64-setup.exe`](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar.AMD_1.0.0_x64-setup.exe) · [SHA-256](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar.AMD_1.0.0_x64-setup.exe.sha256) |
+| **macOS · Apple Silicon（`v1.0.0`）** | macOS 14+ `arm64` · M 系列芯片（推荐 24 GB+ 统一内存） | 零 Homebrew DMG `87.2 MB` | [`LocAvatar_1.0.0_aarch64.dmg`](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar_1.0.0_aarch64.dmg) · [SHA-256](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar_1.0.0_aarch64.dmg.sha256) |
 
-### NVIDIA CUDA Windows 桌面应用（`v1.0.0` · 零 Python 安装包）
+### NVIDIA CUDA Windows 桌面应用（`v1.0.1` · CUDA 12.8 · 原生 RTX 50 Blackwell 与常驻实时换衣流）
 
-面向 **NVIDIA RTX 30 / 40 / 50 系列显卡的 Windows 10/11（x64）电脑**，**LocAvatar NVIDIA（`v1.0.0`）** 现提供**零 Python NSIS 安装程序（[`LocAvatar.NVIDIA_1.0.0_x64-setup.exe`](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar.NVIDIA_1.0.0_x64-setup.exe)，407.0 MB）** 与配套 CUDA 12.4 / cuDNN 9 / LibTorch 校验运行库（[`LocAvatar-NVIDIA-Runtime-v1.0.0-cu124.zip`](https://github.com/locraftapp/locavatar/releases/download/v1.0.0/LocAvatar-NVIDIA-Runtime-v1.0.0-cu124.zip)，1,988.3 MB），无需在目标机安装 Python、CUDA Toolkit 或 FFmpeg，即可全本地跑通 4 大核心模型：
+面向 **NVIDIA RTX 30 / 40 / 50 系列显卡的 Windows 10/11（x64）电脑**，**LocAvatar NVIDIA（`v1.0.1`）** 现提供**零 Python NSIS 安装程序（[`LocAvatar.NVIDIA_1.0.1_x64-setup.exe`](https://github.com/locraftapp/locavatar/releases/download/v1.0.1/LocAvatar.NVIDIA_1.0.1_x64-setup.exe)，414.3 MiB）** 与配套 **CUDA 12.8.1 / cuDNN 9.10.2.21 / LibTorch 2.7.1+cu128** 双分卷校验运行库（`LocAvatar-NVIDIA-Runtime-v1.0.1-cu128-cuda.zip` + `LocAvatar-NVIDIA-Runtime-v1.0.1-cu128-torch.zip`），无需在目标机安装 Python、CUDA Toolkit 或 FFmpeg，即可全本地跑通 4 大核心模型：
 
-- **4 大模型全原生零 Python 运行**：**Vidu S3**（`vidu_generate.exe` + `vidu_worker.dll`）、**SenseNova-Realita H3**（纯 Rust 原生 `h3_native` + `h3_stream_daemon.exe`，**彻底消除 Python 依赖**）、**WearAct-480p**（`wearact_native.exe`）、**Loxi-Edit**（`loxi_native.exe`），以及 **NanoVSR 2×/4×** 实时超分与全离线本地语音链路（**MOSS-TTS**、**SenseVoice ASR**、**Silero VAD**）。
-- **多架构 CUDA Fat Binary（`sm_80;sm_86;sm_89` + `compute_89` PTX）**：单套二进制原生覆盖 **Ampere（`sm_80`/`sm_86`，RTX 3090/3080）** 与 **Ada Lovelace（`sm_89`，RTX 4090/4080/4070）**，并通过内置 PTX 前向 JIT 适配 **Hopper（`sm_90`）** 与 **Blackwell（`sm_120`，RTX 5090/5080）**；同时内置静态版 `ffmpeg`/`ffprobe`、WebView2 离线包与 VC++ x64 运行库。
-- **启动硬件与运行库分级检测（`nv_gpu_probe.exe`）**：启动时自动探测显卡型号、算力架构（`sm_XX`）、显存容量、驱动版本（CUDA 12.4+ / R550+）及配套运行库状态；对显存不足（< 16 GB）、Ampere 缺少硬件 FP8、未安装配套运行库、驱动过旧或非 NVIDIA / 旧架构显卡自动弹出清晰的中英文警示。
+- **4 大模型全原生 CUDA 12.8 零 Python 运行**：**Vidu S3**（`vidu_generate.exe` + `vidu_worker.dll`）、**SenseNova-Realita H3**（纯 Rust 原生 `h3_native` + `h3_stream_daemon.exe`，**彻底消除 Python 依赖**）、**WearAct-480p**（`wearact_native.exe`）、**Loxi-Edit**（`loxi_native.exe`），以及 **NanoVSR 2×/4×** 实时超分与全离线本地语音链路（**MOSS-TTS**、**SenseVoice ASR**、**Silero VAD**）。
+- **全架构原生 CUDA Fat Binary（`sm_80;sm_86;sm_89;sm_90;sm_120a` + `compute_120` PTX）**：单套二进制原生编译 SASS 覆盖 **Ampere（`sm_80`/`sm_86`，RTX 3090/3080）**、**Ada Lovelace（`sm_89`，RTX 4090/4080/4070）**、**Hopper（`sm_90`）** 与 **Blackwell（`sm_120a`，RTX 5090 / 5090 Laptop / 5080 / 5070）**，搭配 **LibTorch 2.7.1+cu128**（含 `sm_120`）与 **cuDNN 9.10.2.21**，彻底修复 `v1.0.0` 在 RTX 50 系列上的 `no kernel image` 与 cuDNN 9.1 兼容性问题。
+- **WearAct 常驻流式实时换衣（`--live-worker` + OBS 纯净流窗口）**：通过 `/api/tryon/live-ws` 将 WearAct-480p 权重常驻显存（首启加载一次约 7.5 秒，随后按 5+8 帧分块持续推流，RTX 4090 `480×832` 实测稳态 ~23.4 fps），支持**直播中即时热切换参考服装（免重载模型）**，并提供一键弹出 **纯净流窗口（OBS）** 以便 OBS 采集与虚拟摄像头低延迟推流。
+- **启动硬件与运行库分级检测（`nv_gpu_probe.exe`）**：启动时自动探测显卡型号、算力架构（`sm_XX`）、显存容量、驱动版本（CUDA 12.8+ / R570+）及配套运行库匹配状态；对 Blackwell `sm_120` 误配旧 `cu124` 运行库、显存不足（< 16 GB）、Ampere 缺少硬件 FP8、未安装配套运行库、驱动过旧或非 NVIDIA / 旧架构显卡自动弹出清晰的中英文警示。
 - **内置 Higgsfield 开箱示例**：预置 **实时换衣（Higgsfield `01_higgsfield_black_tee` + `dance_01`）** 与 **实时换人（Higgsfield `05_fashion_walk`）** 示例视频与参考图，下载或指定模型权重后即可一键体验实时生成效果。
 
 #### NVIDIA Windows 桌面应用实测截图（中文）
@@ -217,48 +218,50 @@ LOCAVATAR_PYTHON="$PWD/.venv/bin/python" apps/web/run-loxi-demo.sh --host 127.0.
 
 </details>
 
-#### 安装与使用说明（NVIDIA Windows `v1.0.0`）
+#### 安装与使用说明（NVIDIA Windows `v1.0.1`）
 
-1. **安装显卡驱动**：确认 Windows 10/11（x64）已安装官方 **NVIDIA Game Ready 或 Studio 驱动 550+**（CUDA 12.4+，RTX 50 系列推荐 **570+**）。无需安装 Python、CUDA Toolkit 或 FFmpeg。
-2. **下载发布文件**：前往 [GitHub Release `v1.0.0`](https://github.com/locraftapp/locavatar/releases/tag/v1.0.0) 将以下两个文件下载至同一目录：
-   - `LocAvatar.NVIDIA_1.0.0_x64-setup.exe`（`407.0 MB`，SHA-256：`89E60508196FED4AD73BF8CFFA01C2C16A36E2F7F3C8E4F4C5BC297C4A547F22`）
-   - `LocAvatar-NVIDIA-Runtime-v1.0.0-cu124.zip`（`1,988.3 MB`，SHA-256：`80C7EF8C2B6217CAFF1586ECB0961BF8033EF7E2898A9689423B6EEDC4B43814`）
+1. **安装显卡驱动**：确认 Windows 10/11（x64）已安装官方 **NVIDIA Game Ready 或 Studio 驱动 570+**（CUDA 12.8+）。无需安装 Python、CUDA Toolkit 或 FFmpeg。
+2. **下载发布文件**：前往 [GitHub Release `v1.0.1`](https://github.com/locraftapp/locavatar/releases/tag/v1.0.1) 将安装程序与两份 `cu128` 运行库压缩包下载至同一目录（拆分为 2 份以满足 GitHub 单文件 2 GiB 限制）：
+   - `LocAvatar.NVIDIA_1.0.1_x64-setup.exe`（`414.3 MiB`，SHA-256：`A761765025F791E4E3826B33B48B969E150E9AA1E3E6F838678DF2E9A79D563F`）
+   - `LocAvatar-NVIDIA-Runtime-v1.0.1-cu128-cuda.zip`（`1,836.8 MiB`，SHA-256：`AEEF5057993C5FA37B8603DF4E790EC6A44765526BD0F3A695FC018CA7C10CE1`）
+   - `LocAvatar-NVIDIA-Runtime-v1.0.1-cu128-torch.zip`（`892.2 MiB`，SHA-256：`9A12CDB1765D2B2B2B866A393592009007F32D49FB5979E62B7E43EFC1F2B630`）
 3. **安装应用与配套运行库**（未签名直发包，若弹出 Windows SmartScreen 提示，核对 SHA-256 后点击「更多信息 → 仍要运行」即可）：
    - **方式一（推荐 · 一键校验安装）**：将本仓库的 [`scripts/Install-LocAvatar-NVIDIA.ps1`](scripts/Install-LocAvatar-NVIDIA.ps1) 与 [`scripts/Install-LocAvatar-NVIDIA-Runtime.ps1`](scripts/Install-LocAvatar-NVIDIA-Runtime.ps1) 放入下载目录后在 PowerShell 运行：
      ```powershell
      .\Install-LocAvatar-NVIDIA.ps1 `
-       -InstallerSha256 '89E60508196FED4AD73BF8CFFA01C2C16A36E2F7F3C8E4F4C5BC297C4A547F22' `
-       -RuntimeSha256 '80C7EF8C2B6217CAFF1586ECB0961BF8033EF7E2898A9689423B6EEDC4B43814'
+       -InstallerSha256 'A761765025F791E4E3826B33B48B969E150E9AA1E3E6F838678DF2E9A79D563F' `
+       -CudaRuntimeSha256 'AEEF5057993C5FA37B8603DF4E790EC6A44765526BD0F3A695FC018CA7C10CE1' `
+       -TorchRuntimeSha256 '9A12CDB1765D2B2B2B866A393592009007F32D49FB5979E62B7E43EFC1F2B630'
      ```
-   - **方式二（双击安装 + 展开运行库）**：双击 `LocAvatar.NVIDIA_1.0.0_x64-setup.exe`（默认安装至 `%LOCALAPPDATA%\LocAvatar NVIDIA`，不修改系统 `PATH`），再执行 `.\Install-LocAvatar-NVIDIA-Runtime.ps1` 将配套运行库校验展开至 `%LOCALAPPDATA%\LocAvatar NVIDIA\resources\win-nvidia\`。
+   - **方式二（双击安装 + 展开运行库）**：双击 `LocAvatar.NVIDIA_1.0.1_x64-setup.exe`（默认安装至 `%LOCALAPPDATA%\LocAvatar NVIDIA`，不修改系统 `PATH`），再执行 `.\Install-LocAvatar-NVIDIA-Runtime.ps1` 自动校验展开两份 `cu128` 运行库至 `%LOCALAPPDATA%\LocAvatar NVIDIA\resources\win-nvidia\`。
 4. **启动与模型配置**：从「开始」菜单启动 **LocAvatar NVIDIA**（本地后端使用端口 `18894`，数据目录为 `%APPDATA%\LocAvatar NVIDIA`）。
-   - 启动时自动完成 NVIDIA 显卡架构、显存、驱动版本与运行库探测；
+   - 启动时自动完成 NVIDIA 显卡架构、显存、驱动版本与 `cu128` 运行库探测；
    - 首次使用可在首启引导或 **设置 → 模型管理** 在线下载核心权重（支持断点续传与 SHA-256 校验）；
    - 若本地已有权重目录，点「稍后」进入应用并在 **设置 → 模型管理** 分别指定 `avatar-mini-int4`、`SenseNova-Realita-V1.0-Comfyui`、`wearact-480p-fp8` 与 `Loxi-Edit-FP8` 目录即可秒扫复用。
-5. **体验全部 4 大功能**：
+5. **体验全部 4 大功能与实时摄像头换衣推流**：
    - **实时数字人**：支持 **Vidu S3 Avatar Mini** 与 **SenseNova-Realita (H3)** 一键切换，上传任意竖屏人像、选择分辨率档位（`288`/`384`/`480`/`640` + 可选 `2× 超分` NanoVSR），支持「文字」与「语音」双模式对话（内置 10 组中英文 MOSS-TTS 音色与零样本克隆）。
-   - **实时换衣（`WearAct-480p`）**：直接点击内置 **Higgsfield 复古沙发换装 · 黑色印花 T 恤**（或 **舞蹈室上装换衣**）预设，或自行上传 MP4/MOV 视频与服装图，点击「开始换衣」即可生成（RTX 4090 `480×832` 实测稳态 ~24–27 fps）。
-   - **实时换人（`Loxi-Edit`）**：直接点击内置 **Higgsfield 都市时尚走秀** 预设，或上传任意驱动视频与目标人物图，点击「开始换人」即可零提示词实时换人（RTX 4090 `480×832` 实测稳态 ~24–28 fps）。
+   - **实时换衣（`WearAct-480p`）**：直接点击内置 **Higgsfield 复古沙发换装 · 黑色印花 T 恤**（或 **舞蹈室上装换衣**）预设，或自行上传 MP4/MOV 视频与服装图，点击「开始换衣」即可生成（RTX 4090 `480×832` 实测稳态 ~27.6 fps）；开启摄像头后还可点击 **开启实时换衣流**（`--live-worker` 常驻推理，RTX 4090 稳态 ~23.4 fps），支持直播中免重载热切服装，并可一键弹出 **纯净流窗口（OBS）** 接入虚拟摄像头。
+   - **实时换人（`Loxi-Edit`）**：直接点击内置 **Higgsfield 都市时尚走秀** 预设，或上传任意驱动视频与目标人物图，点击「开始换人」即可零提示词实时换人（RTX 4090 `480×832` 实测稳态 ~28.6 fps）。
 
 ### 运行环境与硬件要求
 
 | 类别 | 要求与说明 |
 | --- | --- |
 | **操作系统** | Windows 10 / Windows 11（64 位 x64），NSIS 安装器内置 Microsoft WebView2 Evergreen 离线包与 Visual C++ x64 运行库。 |
-| **显卡与驱动** | 推荐 **NVIDIA RTX 4090（24 GB，`sm_89`）** 或 **RTX 5090（32 GB，`sm_120`）**；支持 **RTX 4070/4080（12–16 GB）** 与 **RTX 3090（`sm_86`）** 并会在启动时给出对应提示（WearAct 与 Loxi-Edit 需 `sm_89+` 硬件 FP8）。驱动需官方 **550+**（CUDA 12.4+，RTX 50 系列需 570+）。 |
+| **显卡与驱动** | 推荐 **NVIDIA RTX 4090（24 GB，`sm_89`）** 或 **RTX 5090 / 5090 Laptop（`sm_120`）**；支持 **RTX 4070/4080（12–16 GB）** 与 **RTX 3090（`sm_86`）** 并会在启动时给出对应提示（WearAct 与 Loxi-Edit 需 `sm_89+` 硬件 FP8）。驱动需官方 **570+**（CUDA 12.8+）。 |
 | **磁盘空间** | Vidu S3 Avatar Mini INT4 + MOSS-TTS 约需 **42.5 GB**；可选 SenseVoice ASR + Silero VAD 约 242 MB；可选 **SenseNova-Realita H3** 约 **36 GB**；**WearAct-480p FP8** 约 **6.2 GB**；**Loxi-Edit FP8** 约 **2.8 GB**。 |
-| **零 Python 发行版** | 最终用户安装 `v1.0.0` 安装包**无需安装 Python、CUDA Toolkit、LibTorch 或 FFmpeg**。 |
-| **源码构建依赖** | 如需自行从源码构建安装包（`.\scripts\build-windows-nvidia-desktop.ps1 -BundleNsis`），需 **Node.js 20/22**、**Rust / Cargo 1.77+**、**VS 2022 C++ Build Tools**、**CUDA Toolkit 12.4+**、**LibTorch 2.5.1+cu124**、**cuDNN 9**、**CMake 3.25+**、**Ninja** 与静态版 **FFmpeg/FFprobe**。 |
+| **零 Python 发行版** | 最终用户安装 `v1.0.1` 安装包**无需安装 Python、CUDA Toolkit、LibTorch 或 FFmpeg**。 |
+| **源码构建依赖** | 如需自行从源码构建安装包（`.\scripts\build-windows-nvidia-desktop.ps1 -BundleNsis`），需 **Node.js 20/22**、**Rust / Cargo 1.77+**、**VS 2022 C++ Build Tools**、**CUDA Toolkit 12.8+**、**LibTorch 2.7.1+cu128**、**cuDNN 9.10+**、**CMake 3.25+**、**Ninja** 与静态版 **FFmpeg/FFprobe**。 |
 
 <details>
 <summary><strong>从源码构建 — NVIDIA Windows 桌面应用与安装包（PowerShell）</strong></summary>
 
 ```powershell
-# 一键编译多架构原生 CUDA 引擎、Vite 前端并打包 v1.0.0 NSIS 安装器与配套运行库 ZIP
+# 一键编译多架构原生 CUDA 12.8 引擎、Vite 前端并打包 v1.0.1 NSIS 安装器与两份配套运行库 ZIP
 .\scripts\build-windows-nvidia-desktop.ps1 -BundleNsis
 
 # 或在源码开发模式下运行（需先将本地引擎编译至 build-win\bin\）
-$env:PATH = "D:\path\to\libtorch\lib;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4\bin;$env:PATH"
+$env:PATH = "D:\path\to\libtorch-cu128\lib;D:\path\to\cuda-12.8\bin;D:\path\to\cudnn-9.10\bin;$env:PATH"
 $env:LOCAVATAR_MODEL_ROOT = "D:\path\to\models\avatar-mini-int4"
 cd apps\desktop
 npm install
@@ -617,7 +620,7 @@ PORT=8894 apps/web/run-wearact-demo.sh
 | 平台 | 推理后端 | 当前状态 |
 | --- | --- | --- |
 | **Linux** | NVIDIA CUDA（`sm_75` / `sm_89` / `sm_120`） | **已支持**（Vidu S3 + SenseNova-Realita H3 + WearAct-480p + Loxi-Edit，CLI、Web Demo 与多卡） |
-| **Windows（NVIDIA）** | NVIDIA CUDA（`sm_80` / `sm_86` / `sm_89` / `sm_90` / `sm_120`） | **已支持（`v1.0.0` 安装包）** — 零 Python NSIS 安装程序（`LocAvatar.NVIDIA_1.0.0_x64-setup.exe` + CUDA 12.4 运行库 ZIP），原生本地运行 Vidu S3、Realita H3、WearAct-480p、Loxi-Edit 与 NanoVSR；详见 [docs/windows-nvidia-installer.md](docs/windows-nvidia-installer.md) |
+| **Windows（NVIDIA）** | NVIDIA CUDA 12.8（`sm_80` / `sm_86` / `sm_89` / `sm_90` / `sm_120a`） | **已支持（`v1.0.1` 安装包）** — 零 Python NSIS 安装程序（`LocAvatar.NVIDIA_1.0.1_x64-setup.exe` + CUDA 12.8 / cuDNN 9.10.2 / LibTorch 2.7.1+cu128 双分卷运行库），原生本地运行 Vidu S3、Realita H3、WearAct-480p（离线与常驻 `--live-worker` 实时流）、Loxi-Edit 与 NanoVSR；详见 [docs/windows-nvidia-installer.md](docs/windows-nvidia-installer.md) |
 | **Windows（AMD）** | AMD ROCm / HIP（`gfx1100` / `gfx1101` / `gfx1102` / `gfx1151`） | **已支持（`v1.0.0` 安装包）** — 零 Python 一体化 NSIS 安装程序（`LocAvatar.AMD_1.0.0_x64-setup.exe`），内置精简 ROCm 6.2 与 RDNA 3/3.5 内核本地运行全部 4 大模型；详见 [AGENTS.md](AGENTS.md) |
 | **macOS** | Apple Silicon（纯原生 Swift MLX · 零 Python / 零 Homebrew） | **已支持（`v1.0.0` 安装包）** — 自包含 `LocAvatar_1.0.0_aarch64.dmg`，内置统一 Swift MLX 引擎 `locavatar-mlx` 完整支持 Vidu S3、SenseNova-Realita H3、WearAct-480p、Loxi-Edit 与 NanoVSR；详见 [docs/MACOS_MLX.md](docs/MACOS_MLX.md) |
 

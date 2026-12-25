@@ -632,6 +632,7 @@ pub async fn start_http_server(state: Arc<NativeEngineState>, port: u16) -> Resu
         .route("/api/avatar-live/native-ws", get(handle_native_ws))
         .route("/api/tryon/status", get(handle_tryon_status))
         .route("/api/tryon/run", post(handle_tryon_run))
+        .route("/api/tryon/live-ws", get(handle_tryon_live_ws))
         .route("/api/tryon/job/:job_id/:filename", get(handle_tryon_job_file))
         .route("/api/tryon/asset/:preset_id/:filename", get(handle_tryon_preset_asset))
         .route("/api/swap/status", get(handle_swap_status))
@@ -1037,6 +1038,17 @@ async fn handle_llm_test(Json(cfg): Json<DialogueConfig>) -> Response {
     }
 }
 
+fn clean_win_path(p: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let s = p.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    p.to_path_buf()
+}
+
 fn resolve_ffmpeg_exe_for(st: &NativeEngineState) -> String {
     let exe_name = if cfg!(target_os = "windows") { "ffmpeg.exe" } else { "ffmpeg" };
     for bin in [
@@ -1049,7 +1061,7 @@ fn resolve_ffmpeg_exe_for(st: &NativeEngineState) -> String {
     .flatten()
     {
         if let Some(dir) = bin.parent() {
-            let bundled = dir.join(exe_name);
+            let bundled = clean_win_path(&dir.join(exe_name));
             if bundled.is_file() {
                 return bundled.to_string_lossy().to_string();
             }
@@ -1471,6 +1483,7 @@ async fn handle_tryon_status(State(st): State<Arc<NativeEngineState>>) -> Respon
         "resolutions": ["480x832", "384x672", "320x576"],
         "default_resolution": "480x832",
         "vsr_available": vsr_available,
+        "live_stream_available": available && !cfg!(target_os = "macos"),
         "repo_url": "https://github.com/locraftapp/locavatar",
         "hf_model_url": "https://huggingface.co/locraftapp/wearact-480p-fp8",
         "presets": list_tryon_presets(&st),
@@ -1722,6 +1735,520 @@ async fn handle_tryon_run(
         "metrics": metrics
     }))
     .into_response()
+}
+
+const WEARACT_LIVE_MAGIC: u32 = 0x5741_4354; // "WACT"
+const WEARACT_CMD_CHUNK: u32 = 1;
+const WEARACT_CMD_RESET: u32 = 2;
+const WEARACT_CMD_QUIT: u32 = 3;
+
+enum WearActLiveCmd {
+    Chunk { num_frames: u32, rgb: Vec<u8> },
+    Reset { ref_rgb: Option<Vec<u8>> },
+    Quit,
+}
+
+enum WearActLiveResp {
+    Chunk {
+        chunk_idx: u32,
+        num_frames: u32,
+        wall_ms_x10: u32,
+        vram_mib: u32,
+        rgb: Vec<u8>,
+    },
+    ResetAck { vram_mib: u32 },
+    Error(String),
+}
+
+fn letterbox_image_to_rgb24(bytes: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
+    let img = image::load_from_memory(bytes).map_err(|e| format!("Invalid garment image: {e}"))?;
+    let resized = img.resize(w, h, image::imageops::FilterType::Triangle).to_rgb8();
+    let (rw, rh) = resized.dimensions();
+    let mut canvas = vec![0u8; (w as usize) * (h as usize) * 3];
+    let ox = (w.saturating_sub(rw)) / 2;
+    let oy = (h.saturating_sub(rh)) / 2;
+    for y in 0..rh {
+        let src_row = (y as usize) * (rw as usize) * 3;
+        let dst_row = ((oy + y) as usize) * (w as usize) * 3 + (ox as usize) * 3;
+        let len = (rw as usize) * 3;
+        canvas[dst_row..dst_row + len].copy_from_slice(&resized.as_raw()[src_row..src_row + len]);
+    }
+    Ok(canvas)
+}
+
+async fn handle_tryon_live_ws(
+    ws: WebSocketUpgrade,
+    State(st): State<Arc<NativeEngineState>>,
+) -> Response {
+    if !st.wearact_ready() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "WearAct-480p native engine or weights are not installed.",
+        )
+            .into_response();
+    }
+    let Ok(lease) = st.video_lease.clone().try_lock_owned() else {
+        return (StatusCode::CONFLICT, "Another GPU job or avatar call is currently active").into_response();
+    };
+    ws.on_upgrade(move |socket| async move {
+        let _lease = lease;
+        st.tryon_busy.store(true, Ordering::Relaxed);
+        run_tryon_live_ws(socket, st.clone()).await;
+        st.tryon_busy.store(false, Ordering::Relaxed);
+    })
+}
+
+async fn run_tryon_live_ws(socket: WebSocket, st: Arc<NativeEngineState>) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (out_tx, mut out_rx) = mpsc::channel::<Message>(16);
+    let send_task = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            if ws_tx.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // Release resident Live Avatar worker so 16-24 GB GPUs stay well within VRAM budget.
+    if st.worker.lock().await.take().is_some() {
+        st.log("[tryon-live] Unloaded live avatar worker to free VRAM for WearAct streaming.").await;
+    }
+
+    let mut pending_garment: Option<Vec<u8>> = None;
+    let mut start_cfg: Option<(String, String)> = None; // (resolution, garment_preset_id)
+
+    // Phase 1: wait for optional binary garment (0x03) + JSON start message.
+    while let Some(Ok(msg)) = ws_rx.next().await {
+        match msg {
+            Message::Binary(b) if b.len() > 1 && b[0] == 0x03 => {
+                pending_garment = Some(b[1..].to_vec());
+            }
+            Message::Text(txt) => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                    if v.get("type").and_then(|t| t.as_str()) == Some("start") {
+                        let res = v
+                            .get("resolution")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("480x832")
+                            .to_string();
+                        let preset_id = v
+                            .get("garment_preset_id")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        start_cfg = Some((res, preset_id));
+                        break;
+                    } else if v.get("type").and_then(|t| t.as_str()) == Some("stop") {
+                        drop(out_tx);
+                        let _ = send_task.await;
+                        return;
+                    }
+                }
+            }
+            Message::Close(_) => {
+                drop(out_tx);
+                let _ = send_task.await;
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    let Some((resolution, garment_preset_id)) = start_cfg else {
+        drop(out_tx);
+        let _ = send_task.await;
+        return;
+    };
+
+    let (width, height): (u32, u32) = match resolution.as_str() {
+        "384x672" => (384, 672),
+        "320x576" => (320, 576),
+        _ => (480, 832),
+    };
+
+    let preset_dir_for = |pid: &str| -> Option<PathBuf> {
+        if is_valid_preset_id(pid) {
+            st.paths.presets_dir.as_ref().map(|b| b.join("tryon").join(pid))
+        } else {
+            None
+        }
+    };
+
+    let garment_bytes = if let Some(b) = pending_garment {
+        b
+    } else if let Some(dir) = preset_dir_for(&garment_preset_id) {
+        if let Some(ref_p) = preset_ref_file(&dir) {
+            match std::fs::read(&ref_p) {
+                Ok(b) if !b.is_empty() => b,
+                _ => {
+                    send_event(&out_tx, serde_json::json!({"type": "error", "message": "Failed to read preset garment image."})).await;
+                    drop(out_tx);
+                    let _ = send_task.await;
+                    return;
+                }
+            }
+        } else {
+            send_event(&out_tx, serde_json::json!({"type": "error", "message": "Preset garment image not found."})).await;
+            drop(out_tx);
+            let _ = send_task.await;
+            return;
+        }
+    } else {
+        send_event(&out_tx, serde_json::json!({"type": "error", "message": "Missing garment image for live try-on stream."})).await;
+        drop(out_tx);
+        let _ = send_task.await;
+        return;
+    };
+
+    let session_dir = st.paths.work_dir.join("tryon_live_session");
+    let _ = std::fs::create_dir_all(&session_dir);
+    let ref_path = session_dir.join("garment.png");
+    if let Err(e) = std::fs::write(&ref_path, &garment_bytes) {
+        send_event(&out_tx, serde_json::json!({"type": "error", "message": format!("Write garment failed: {e}")})).await;
+        drop(out_tx);
+        let _ = send_task.await;
+        return;
+    }
+
+    let wearact_bin = match st.paths.wearact_engine_path.clone() {
+        Some(p) => p,
+        None => {
+            send_event(&out_tx, serde_json::json!({"type": "error", "message": "WearAct binary not configured."})).await;
+            drop(out_tx);
+            let _ = send_task.await;
+            return;
+        }
+    };
+    let wearact_bin = clean_win_path(&wearact_bin);
+    let root = clean_win_path(&st.paths.wearact_model_root);
+    let dit_p = root.join("wearact-480p-fp8-e4m3.safetensors");
+    let enc_p = root.join("wan22_vae_encoder_bf16.safetensors");
+    let dec_p = root.join("lightvae_wan22_64ch_decoder.safetensors");
+    let ref_path = clean_win_path(&ref_path);
+    let cond_p = clean_win_path(
+        &preset_dir_for(&garment_preset_id)
+            .map(|d| d.join("cond.safetensors"))
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                st.paths
+                    .presets_dir
+                    .as_ref()
+                    .map(|b| b.join("tryon").join("01_higgsfield_black_tee").join("cond.safetensors"))
+                    .filter(|p| p.is_file())
+            })
+            .or_else(|| {
+                st.paths
+                    .presets_dir
+                    .as_ref()
+                    .map(|b| b.join("tryon").join("dance_01").join("cond.safetensors"))
+                    .filter(|p| p.is_file())
+            })
+            .unwrap_or_else(|| root.join("default_cond.safetensors")),
+    );
+
+    let mut std_cmd = std::process::Command::new(&wearact_bin);
+    if let Some(dir) = wearact_bin.parent() {
+        let clean_dir = clean_win_path(dir);
+        std_cmd.current_dir(&clean_dir);
+        let current_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![clean_dir];
+        paths.extend(std::env::split_paths(&current_path));
+        if let Ok(joined) = std::env::join_paths(paths) {
+            std_cmd.env("PATH", joined);
+        }
+    }
+    std_cmd
+        .arg("--live-worker")
+        .arg("--dit")
+        .arg(&dit_p)
+        .arg("--vae-enc")
+        .arg(&enc_p)
+        .arg("--vae-dec")
+        .arg(&dec_p)
+        .arg("--cond")
+        .arg(&cond_p)
+        .arg("--ref-image")
+        .arg(&ref_path)
+        .arg("--width")
+        .arg(width.to_string())
+        .arg("--height")
+        .arg(height.to_string())
+        .env("FFMPEG_PATH", resolve_ffmpeg_exe_for(&st))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        std_cmd.creation_flags(0x08000000);
+    }
+
+    st.log(format!(
+        "[tryon-live] Spawning persistent {} --live-worker ({width}x{height})",
+        wearact_bin.display()
+    ))
+    .await;
+    let mut child = match std_cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            send_event(&out_tx, serde_json::json!({"type": "error", "message": format!("Spawn wearact_native failed: {e}")})).await;
+            drop(out_tx);
+            let _ = send_task.await;
+            return;
+        }
+    };
+
+    let child_stdin = child.stdin.take().unwrap();
+    let child_stdout = child.stdout.take().unwrap();
+    let mut child_stderr = child.stderr.take().unwrap();
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<WearActLiveCmd>(4);
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<serde_json::Value, String>>();
+    let (resp_tx, mut resp_rx) = mpsc::channel::<WearActLiveResp>(4);
+    let frame_bytes = (width as usize) * (height as usize) * 3;
+
+    let worker_handle = tokio::task::spawn_blocking(move || {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let mut reader = BufReader::new(child_stdout);
+        let mut writer = child_stdin;
+
+        let mut ready_line = String::new();
+        match reader.read_line(&mut ready_line) {
+            Ok(0) | Err(_) => {
+                let mut err_buf = String::new();
+                let _ = child_stderr.read_to_string(&mut err_buf);
+                let status = child.wait().ok().and_then(|s| s.code());
+                let tail: String = err_buf.chars().rev().take(400).collect::<String>().chars().rev().collect();
+                let _ = ready_tx.send(Err(format!(
+                    "wearact_native --live-worker exited before ready (code={status:?}): {}",
+                    tail.trim()
+                )));
+                return;
+            }
+            Ok(_) => {
+                match serde_json::from_str::<serde_json::Value>(ready_line.trim()) {
+                    Ok(v) => {
+                        let _ = ready_tx.send(Ok(v));
+                    }
+                    Err(e) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = ready_tx.send(Err(format!("Invalid live-worker ready JSON: {e} ({})", ready_line.trim())));
+                        return;
+                    }
+                }
+            }
+        }
+
+        while let Some(cmd) = cmd_rx.blocking_recv() {
+            match cmd {
+                WearActLiveCmd::Quit => {
+                    let mut hdr = [0u8; 12];
+                    hdr[0..4].copy_from_slice(&WEARACT_LIVE_MAGIC.to_le_bytes());
+                    hdr[4..8].copy_from_slice(&WEARACT_CMD_QUIT.to_le_bytes());
+                    let _ = writer.write_all(&hdr);
+                    let _ = writer.flush();
+                    break;
+                }
+                WearActLiveCmd::Reset { ref_rgb } => {
+                    let param = ref_rgb.as_ref().map(|v| v.len() as u32).unwrap_or(0);
+                    let mut hdr = [0u8; 12];
+                    hdr[0..4].copy_from_slice(&WEARACT_LIVE_MAGIC.to_le_bytes());
+                    hdr[4..8].copy_from_slice(&WEARACT_CMD_RESET.to_le_bytes());
+                    hdr[8..12].copy_from_slice(&param.to_le_bytes());
+                    if writer.write_all(&hdr).is_err()
+                        || ref_rgb.as_ref().is_some_and(|b| writer.write_all(b).is_err())
+                        || writer.flush().is_err()
+                    {
+                        let _ = resp_tx.blocking_send(WearActLiveResp::Error("Failed writing reset to worker".into()));
+                        break;
+                    }
+                    let mut ack = [0u8; 24];
+                    if reader.read_exact(&mut ack).is_err() {
+                        let _ = resp_tx.blocking_send(WearActLiveResp::Error("Worker closed during reset".into()));
+                        break;
+                    }
+                    let vram_mib = u32::from_le_bytes(ack[20..24].try_into().unwrap());
+                    let _ = resp_tx.blocking_send(WearActLiveResp::ResetAck { vram_mib });
+                }
+                WearActLiveCmd::Chunk { num_frames, rgb } => {
+                    let mut hdr = [0u8; 12];
+                    hdr[0..4].copy_from_slice(&WEARACT_LIVE_MAGIC.to_le_bytes());
+                    hdr[4..8].copy_from_slice(&WEARACT_CMD_CHUNK.to_le_bytes());
+                    hdr[8..12].copy_from_slice(&num_frames.to_le_bytes());
+                    if writer.write_all(&hdr).is_err() || writer.write_all(&rgb).is_err() || writer.flush().is_err() {
+                        let _ = resp_tx.blocking_send(WearActLiveResp::Error("Failed writing frames to worker".into()));
+                        break;
+                    }
+                    let mut rhdr = [0u8; 24];
+                    if reader.read_exact(&mut rhdr).is_err() {
+                        let _ = resp_tx.blocking_send(WearActLiveResp::Error("Worker closed while rendering chunk".into()));
+                        break;
+                    }
+                    let magic = u32::from_le_bytes(rhdr[0..4].try_into().unwrap());
+                    let rcmd = u32::from_le_bytes(rhdr[4..8].try_into().unwrap());
+                    let chunk_idx = u32::from_le_bytes(rhdr[8..12].try_into().unwrap());
+                    let out_frames = u32::from_le_bytes(rhdr[12..16].try_into().unwrap());
+                    let wall_ms_x10 = u32::from_le_bytes(rhdr[16..20].try_into().unwrap());
+                    let vram_mib = u32::from_le_bytes(rhdr[20..24].try_into().unwrap());
+                    if magic != WEARACT_LIVE_MAGIC || rcmd != WEARACT_CMD_CHUNK {
+                        let _ = resp_tx.blocking_send(WearActLiveResp::Error(format!("Worker returned error cmd={rcmd}")));
+                        break;
+                    }
+                    let out_len = (out_frames as usize) * frame_bytes;
+                    let mut out_rgb = vec![0u8; out_len];
+                    if reader.read_exact(&mut out_rgb).is_err() {
+                        let _ = resp_tx.blocking_send(WearActLiveResp::Error("Truncated RGB chunk from worker".into()));
+                        break;
+                    }
+                    if resp_tx
+                        .blocking_send(WearActLiveResp::Chunk {
+                            chunk_idx,
+                            num_frames: out_frames,
+                            wall_ms_x10,
+                            vram_mib,
+                            rgb: out_rgb,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    });
+
+    match ready_rx.await {
+        Ok(Ok(ready_json)) => {
+            send_event(&out_tx, ready_json).await;
+        }
+        Ok(Err(e)) => {
+            send_event(&out_tx, serde_json::json!({"type": "error", "message": e})).await;
+            drop(cmd_tx);
+            let _ = worker_handle.await;
+            drop(out_tx);
+            let _ = send_task.await;
+            return;
+        }
+        Err(_) => {
+            send_event(&out_tx, serde_json::json!({"type": "error", "message": "Live worker failed to start."})).await;
+            drop(cmd_tx);
+            let _ = worker_handle.await;
+            drop(out_tx);
+            let _ = send_task.await;
+            return;
+        }
+    }
+
+    // Forward worker responses -> WS client
+    let out_tx_resp = out_tx.clone();
+    let resp_task = tokio::spawn(async move {
+        while let Some(resp) = resp_rx.recv().await {
+            match resp {
+                WearActLiveResp::Chunk {
+                    chunk_idx: _,
+                    num_frames,
+                    wall_ms_x10,
+                    vram_mib,
+                    rgb,
+                } => {
+                    let mut pkt = Vec::with_capacity(21 + rgb.len());
+                    pkt.push(0x02);
+                    pkt.extend_from_slice(&width.to_le_bytes());
+                    pkt.extend_from_slice(&height.to_le_bytes());
+                    pkt.extend_from_slice(&num_frames.to_le_bytes());
+                    pkt.extend_from_slice(&wall_ms_x10.to_le_bytes());
+                    pkt.extend_from_slice(&vram_mib.to_le_bytes());
+                    pkt.extend_from_slice(&rgb);
+                    if out_tx_resp.send(Message::Binary(pkt)).await.is_err() {
+                        break;
+                    }
+                }
+                WearActLiveResp::ResetAck { vram_mib } => {
+                    send_event(&out_tx_resp, serde_json::json!({"type": "reset_ok", "vram_mib": vram_mib})).await;
+                }
+                WearActLiveResp::Error(msg) => {
+                    send_event(&out_tx_resp, serde_json::json!({"type": "error", "message": msg})).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    // Phase 2: stream RGB24 chunks & live garment hot-swaps
+    while let Some(Ok(msg)) = ws_rx.next().await {
+        match msg {
+            Message::Binary(b) if b.len() >= 13 && b[0] == 0x02 => {
+                let num_frames = u32::from_le_bytes(b[1..5].try_into().unwrap());
+                let req_w = u32::from_le_bytes(b[5..9].try_into().unwrap());
+                let req_h = u32::from_le_bytes(b[9..13].try_into().unwrap());
+                let expected = (num_frames as usize) * frame_bytes;
+                if req_w != width || req_h != height || b.len() != 13 + expected {
+                    send_event(&out_tx, serde_json::json!({"type": "error", "message": "Invalid RGB chunk dimensions or length."})).await;
+                    break;
+                }
+                if cmd_tx
+                    .send(WearActLiveCmd::Chunk {
+                        num_frames,
+                        rgb: b[13..].to_vec(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Message::Binary(b) if b.len() > 1 && b[0] == 0x03 => {
+                match letterbox_image_to_rgb24(&b[1..], width, height) {
+                    Ok(rgb) => {
+                        if cmd_tx.send(WearActLiveCmd::Reset { ref_rgb: Some(rgb) }).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        send_event(&out_tx, serde_json::json!({"type": "error", "message": e})).await;
+                    }
+                }
+            }
+            Message::Text(txt) => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                    match v.get("type").and_then(|t| t.as_str()) {
+                        Some("stop") => break,
+                        Some("reset") => {
+                            if cmd_tx.send(WearActLiveCmd::Reset { ref_rgb: None }).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some("set_garment") => {
+                            if let Some(pid) = v.get("garment_preset_id").and_then(|s| s.as_str()) {
+                                if let Some(dir) = preset_dir_for(pid) {
+                                    if let Some(ref_p) = preset_ref_file(&dir) {
+                                        if let Ok(bytes) = std::fs::read(&ref_p) {
+                                            if let Ok(rgb) = letterbox_image_to_rgb24(&bytes, width, height) {
+                                                let _ = cmd_tx.send(WearActLiveCmd::Reset { ref_rgb: Some(rgb) }).await;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    let _ = cmd_tx.send(WearActLiveCmd::Quit).await;
+    drop(cmd_tx);
+    let _ = worker_handle.await;
+    let _ = resp_task.await;
+    drop(out_tx);
+    let _ = send_task.await;
 }
 
 async fn handle_swap_status(State(st): State<Arc<NativeEngineState>>) -> Response {

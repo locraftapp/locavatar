@@ -451,14 +451,6 @@ fn load_loxi_manifest(app: &tauri::AppHandle) -> Result<models::Manifest, String
     load_manifest_prefer_macos_mlx(app, models::MACOS_MLX_LOXI_MANIFEST_FILE, models::LOXI_MANIFEST_FILE)
 }
 
-fn load_wearact_manifest(app: &tauri::AppHandle) -> Result<models::Manifest, String> {
-    models::Manifest::load(&manifest_path_for(app, models::WEARACT_MANIFEST_FILE)?)
-}
-
-fn load_loxi_manifest(app: &tauri::AppHandle) -> Result<models::Manifest, String> {
-    models::Manifest::load(&manifest_path_for(app, models::LOXI_MANIFEST_FILE)?)
-}
-
 struct ModelsState {
     cancel: Arc<AtomicBool>,
     h3_cancel: Arc<AtomicBool>,
@@ -521,11 +513,20 @@ fn h3_engine_binary_path(app: &tauri::AppHandle, root: &Path) -> PathBuf {
             "h3_stream_daemon"
         };
         if let Ok(resources) = app.path().resource_dir() {
-            for candidate in [
-                resources.join("resources").join("win-amd").join(executable),
-                resources.join("resources").join("win-nvidia").join(executable),
-                resources.join("engine").join(executable),
-            ] {
+            let candidates = if is_amd_package(app) {
+                [
+                    resources.join("resources").join("win-amd").join(executable),
+                    resources.join("resources").join("win-nvidia").join(executable),
+                    resources.join("engine").join(executable),
+                ]
+            } else {
+                [
+                    resources.join("resources").join("win-nvidia").join(executable),
+                    resources.join("resources").join("win-amd").join(executable),
+                    resources.join("engine").join(executable),
+                ]
+            };
+            for candidate in candidates {
                 if candidate.is_file() {
                     return candidate;
                 }
@@ -739,64 +740,6 @@ fn resolve_wearact_model_root(
             return Ok(p);
         }
     }
-    let project_dir = find_project_root().join("models").join("wearact-480p-fp8");
-    if project_dir.is_dir() {
-        return Ok(project_dir);
-    }
-    let base = match model_root.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => {
-            let p = PathBuf::from(raw);
-            if p.is_absolute() { p } else { find_project_root().join(p) }
-        }
-        None => selected_model_root(app, None)?.path,
-    };
-    Ok(base.join("wearact-480p-fp8"))
-}
-
-fn resolve_loxi_model_root(
-    app: &tauri::AppHandle,
-    model_root: Option<&str>,
-    loxi_model_root: Option<&str>,
-) -> Result<PathBuf, String> {
-    if let Some(explicit) = loxi_model_root.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(explicit);
-        return Ok(if p.is_absolute() { p } else { find_project_root().join(p) });
-    }
-    if let Some(env_dir) = std::env::var_os("LOCAVATAR_LOXI_MODELS").filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(env_dir);
-        if p.is_absolute() {
-            return Ok(p);
-        }
-    }
-    let project_dir = find_project_root().join("models").join("Loxi-Edit-FP8");
-    if project_dir.is_dir() {
-        return Ok(project_dir);
-    }
-    let base = match model_root.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => {
-            let p = PathBuf::from(raw);
-            if p.is_absolute() { p } else { find_project_root().join(p) }
-        }
-        None => selected_model_root(app, None)?.path,
-    };
-    Ok(base.join("Loxi-Edit-FP8"))
-}
-
-fn resolve_wearact_model_root(
-    app: &tauri::AppHandle,
-    model_root: Option<&str>,
-    wearact_model_root: Option<&str>,
-) -> Result<PathBuf, String> {
-    if let Some(explicit) = wearact_model_root.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(explicit);
-        return Ok(if p.is_absolute() { p } else { find_project_root().join(p) });
-    }
-    if let Some(env_dir) = std::env::var_os("LOCAVATAR_WEARACT_MODELS").filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(env_dir);
-        if p.is_absolute() {
-            return Ok(p);
-        }
-    }
     #[cfg(target_os = "macos")]
     {
         for mac_wa in [
@@ -814,20 +757,6 @@ fn resolve_wearact_model_root(
     let project_dir = find_project_root().join("models").join("wearact-480p-fp8");
     if project_dir.is_dir() {
         return Ok(project_dir);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        for mac_h3 in [
-            PathBuf::from("/Volumes/BANQ/Workspace/locraft/models/H3-Realita"),
-            PathBuf::from("/Users/amadeuzou/Workspace/locraft/models/MiniMax-H3"),
-        ] {
-            if mac_h3.is_dir() && models::h3_core_ready(&mac_h3) {
-                return Ok(mac_h3);
-            }
-        }
-        if Path::new("/Volumes/BANQ/Workspace/locraft").is_dir() {
-            return Ok(PathBuf::from("/Volumes/BANQ/Workspace/locraft/models/H3-Realita"));
-        }
     }
     let base = match model_root.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
@@ -871,20 +800,6 @@ fn resolve_loxi_model_root(
     let project_dir = find_project_root().join("models").join("Loxi-Edit-FP8");
     if project_dir.is_dir() {
         return Ok(project_dir);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        for mac_h3 in [
-            PathBuf::from("/Volumes/BANQ/Workspace/locraft/models/H3-Realita"),
-            PathBuf::from("/Users/amadeuzou/Workspace/locraft/models/MiniMax-H3"),
-        ] {
-            if mac_h3.is_dir() && models::h3_core_ready(&mac_h3) {
-                return Ok(mac_h3);
-            }
-        }
-        if Path::new("/Volumes/BANQ/Workspace/locraft").is_dir() {
-            return Ok(PathBuf::from("/Volumes/BANQ/Workspace/locraft/models/H3-Realita"));
-        }
     }
     let base = match model_root.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
@@ -2102,57 +2017,53 @@ async fn start_backend(app: tauri::AppHandle, state: State<'_, SharedHost>, args
     }
 
     let project_root = find_project_root();
+    let prefer_bundled = is_nvidia_package(&app) || is_amd_package(&app);
+    let resolve_engine = |detected: PathBuf, requested: Option<&str>| -> Option<PathBuf> {
+        if prefer_bundled && detected.is_file() {
+            return Some(detected);
+        }
+        requested
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| detected.is_file().then_some(detected))
+    };
     let engine_path = {
-        let req = PathBuf::from(args.engine_path.trim());
-        if !args.engine_path.trim().is_empty() && req.is_file() {
-            req
+        let detected = engine_binary_path(&app, &project_root);
+        if prefer_bundled && detected.is_file() {
+            detected
         } else {
-            engine_binary_path(&app, &project_root)
+            let req = PathBuf::from(args.engine_path.trim());
+            if !args.engine_path.trim().is_empty() && req.is_file() {
+                req
+            } else {
+                detected
+            }
         }
     };
-    let h3_engine_path = args
-        .h3_engine_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .or_else(|| {
-            let detected = h3_engine_binary_path(&app, &project_root);
-            detected.is_file().then_some(detected)
-        });
+    let h3_engine_path = resolve_engine(
+        h3_engine_binary_path(&app, &project_root),
+        args.h3_engine_path.as_deref(),
+    );
     let h3_model_root = resolve_h3_model_root(
         &app,
         Some(&model_root.to_string_lossy()),
         args.h3_model_root.as_deref(),
     )?;
-    let wearact_engine_path = args
-        .wearact_engine_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .or_else(|| {
-            let detected = wearact_engine_binary_path(&app, &project_root);
-            detected.is_file().then_some(detected)
-        });
+    let wearact_engine_path = resolve_engine(
+        wearact_engine_binary_path(&app, &project_root),
+        args.wearact_engine_path.as_deref(),
+    );
     let wearact_model_root = resolve_wearact_model_root(
         &app,
         Some(&model_root.to_string_lossy()),
         args.wearact_model_root.as_deref(),
     )?;
-    let loxi_engine_path = args
-        .loxi_engine_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .or_else(|| {
-            let detected = loxi_engine_binary_path(&app, &project_root);
-            detected.is_file().then_some(detected)
-        });
+    let loxi_engine_path = resolve_engine(
+        loxi_engine_binary_path(&app, &project_root),
+        args.loxi_engine_path.as_deref(),
+    );
     let loxi_model_root = resolve_loxi_model_root(
         &app,
         Some(&model_root.to_string_lossy()),

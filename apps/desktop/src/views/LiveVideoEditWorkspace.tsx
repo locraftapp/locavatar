@@ -5,12 +5,14 @@ import {
   ChevronRight,
   Columns2,
   Cpu,
+  ExternalLink,
   Film,
   FlipHorizontal2,
   Gauge,
   Image as ImageIcon,
   Loader2,
   Play,
+  Radio,
   RefreshCw,
   Shirt,
   SlidersHorizontal,
@@ -23,6 +25,7 @@ import {
 } from "lucide-react";
 import type { SettingsTab } from "../components/SettingsModal";
 import {
+  buildWsUrl,
   fetchSwapStatus,
   fetchTryOnStatus,
   runSwapJob,
@@ -121,6 +124,12 @@ const COPY = {
       stopRecord: "停止录制",
       recording: "录制中",
       recordedClipReady: "已录制摄像头片段，可直接用于推理",
+      startLiveStream: "开启实时换衣流",
+      stopLiveStream: "停止实时流",
+      startingLiveStream: "正在加载常驻引擎…",
+      liveStreamBadge: (fps?: number) => (fps ? `实时流 LIVE · ${fps.toFixed(1)} fps` : "实时流 LIVE"),
+      popoutObs: "纯净流窗口 (OBS)",
+      liveStreamHint: "常驻流式模式：5+8 帧低延迟实时渲染（约 0.7–1.5s 延迟），支持直播中实时切换服装与 OBS 虚拟摄像头采集。",
       cameraDevice: "摄像头设备",
       inputPreviewLabel: "输入预览窗口",
       previewVideoBadge: "目标视频预览",
@@ -225,6 +234,12 @@ const COPY = {
       stopRecord: "Stop Recording",
       recording: "Recording",
       recordedClipReady: "Camera clip recorded and ready for inference",
+      startLiveStream: "Start Live Stream",
+      stopLiveStream: "Stop Live Stream",
+      startingLiveStream: "Loading live worker…",
+      liveStreamBadge: (fps?: number) => (fps ? `LIVE · ${fps.toFixed(1)} fps` : "LIVE"),
+      popoutObs: "Clean Feed (OBS)",
+      liveStreamHint: "Persistent 5+8f streaming (~0.7–1.5s latency) with in-flight garment hot-swap & clean feed window for OBS / Virtual Camera.",
       cameraDevice: "Camera Device",
       inputPreviewLabel: "Input Preview",
       previewVideoBadge: "Video Preview",
@@ -311,6 +326,8 @@ export function LiveVideoEditWorkspace({
 
   // Result stage & telemetry state
   const [running, setRunning] = useState(false);
+  const [liveStreaming, setLiveStreaming] = useState(false);
+  const [liveConnecting, setLiveConnecting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [compareMode, setCompareMode] = useState(false);
   const [activeOutputUrl, setActiveOutputUrl] = useState<string>("");
@@ -322,12 +339,57 @@ export function LiveVideoEditWorkspace({
   const previewVideoRef = useRef<HTMLVideoElement>(null);
   const compareSrcVideoRef = useRef<HTMLVideoElement>(null);
   const outputVideoRef = useRef<HTMLVideoElement>(null);
+  const liveCanvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const recordTimerRef = useRef<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const liveWsRef = useRef<WebSocket | null>(null);
+  const liveCaptureTimerRef = useRef<number | null>(null);
+  const livePlayTimerRef = useRef<number | null>(null);
+  const livePopoutRef = useRef<Window | null>(null);
+  const liveInFlightRef = useRef<boolean>(false);
+  const liveChunkIdxRef = useRef<number>(0);
+  const liveFrameBufRef = useRef<Uint8Array[]>([]);
+  const livePlayQueueRef = useRef<ImageData[]>([]);
+  const liveDimsRef = useRef<{ w: number; h: number }>({ w: 480, h: 832 });
+  const liveMirrorRef = useRef<boolean>(cameraMirror);
+  liveMirrorRef.current = cameraMirror;
+
+  const stopLiveStream = useCallback(() => {
+    if (liveCaptureTimerRef.current !== null) {
+      window.clearInterval(liveCaptureTimerRef.current);
+      liveCaptureTimerRef.current = null;
+    }
+    if (livePlayTimerRef.current !== null) {
+      window.clearInterval(livePlayTimerRef.current);
+      livePlayTimerRef.current = null;
+    }
+    if (liveWsRef.current) {
+      try {
+        if (liveWsRef.current.readyState === WebSocket.OPEN) {
+          liveWsRef.current.send(JSON.stringify({ type: "stop" }));
+        }
+        liveWsRef.current.close();
+      } catch {
+        // ignore
+      }
+      liveWsRef.current = null;
+    }
+    liveInFlightRef.current = false;
+    liveChunkIdxRef.current = 0;
+    liveFrameBufRef.current = [];
+    livePlayQueueRef.current = [];
+    if (livePopoutRef.current && !livePopoutRef.current.closed) {
+      livePopoutRef.current.close();
+    }
+    livePopoutRef.current = null;
+    setLiveConnecting(false);
+    setLiveStreaming(false);
+  }, []);
 
   const stopCamera = useCallback(() => {
+    stopLiveStream();
     if (recorderRef.current && recorderRef.current.state !== "inactive") {
       try {
         recorderRef.current.stop();
@@ -586,10 +648,246 @@ export function LiveVideoEditWorkspace({
       const url = URL.createObjectURL(file);
       setTargetImageObjectUrl(url);
       setActiveTargetImageUrl(url);
+      // Hot-swap garment while live streaming without restarting wearact_native.
+      if (liveWsRef.current && liveWsRef.current.readyState === WebSocket.OPEN) {
+        void file.arrayBuffer().then((ab) => {
+          const pkt = new Uint8Array(1 + ab.byteLength);
+          pkt[0] = 0x03;
+          pkt.set(new Uint8Array(ab), 1);
+          liveWsRef.current?.send(pkt);
+          liveChunkIdxRef.current = 0;
+          liveFrameBufRef.current = [];
+        });
+      }
     } else {
       setTargetImageObjectUrl("");
       setActiveTargetImageUrl("");
     }
+  }
+
+  async function startLiveTryOnStream() {
+    if (mode !== "tryon" || !cameraActive || liveStreaming || liveConnecting) return;
+    if (!targetImageFile && !targetPresetId) {
+      setErrorMsg(cc.needInputAndTarget);
+      return;
+    }
+    setErrorMsg(null);
+    setLiveConnecting(true);
+
+    const wsUrl = buildWsUrl(endpoint, "/api/tryon/live-ws");
+    const ws = new WebSocket(wsUrl);
+    ws.binaryType = "arraybuffer";
+    liveWsRef.current = ws;
+    liveInFlightRef.current = false;
+    liveChunkIdxRef.current = 0;
+    liveFrameBufRef.current = [];
+    livePlayQueueRef.current = [];
+
+    const offscreen = document.createElement("canvas");
+    const offCtx = offscreen.getContext("2d", { willReadFrequently: true });
+
+    ws.onopen = async () => {
+      try {
+        if (targetImageFile) {
+          const ab = await targetImageFile.arrayBuffer();
+          const pkt = new Uint8Array(1 + ab.byteLength);
+          pkt[0] = 0x03;
+          pkt.set(new Uint8Array(ab), 1);
+          ws.send(pkt);
+        }
+        ws.send(
+          JSON.stringify({
+            type: "start",
+            resolution: resolutionKey,
+            garment_preset_id: targetImageFile ? "" : targetPresetId,
+          }),
+        );
+      } catch (e) {
+        setErrorMsg(e instanceof Error ? e.message : String(e));
+        stopLiveStream();
+      }
+    };
+
+    ws.onerror = () => {
+      setErrorMsg(zh ? "实时换衣流 WebSocket 连接失败" : "Live try-on WebSocket connection failed");
+      stopLiveStream();
+    };
+
+    ws.onclose = () => {
+      if (liveWsRef.current === ws) {
+        stopLiveStream();
+      }
+    };
+
+    ws.onmessage = (ev) => {
+      if (typeof ev.data === "string") {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === "ready") {
+            const w = Number(msg.width) || 480;
+            const h = Number(msg.height) || 832;
+            liveDimsRef.current = { w, h };
+            offscreen.width = w;
+            offscreen.height = h;
+            if (liveCanvasRef.current) {
+              liveCanvasRef.current.width = w;
+              liveCanvasRef.current.height = h;
+            }
+            setLiveConnecting(false);
+            setLiveStreaming(true);
+            setMetrics((prev) => ({
+              ...(prev ?? {}),
+              gpu: msg.gpu || prev?.gpu,
+              vram_used_gib: typeof msg.vram_used_gib === "number" ? msg.vram_used_gib : prev?.vram_used_gib,
+              width: w,
+              height: h,
+            }));
+
+            // Capture webcam frames at ~20 fps, center-cropped to WxH, and submit 5+8 chunks
+            liveCaptureTimerRef.current = window.setInterval(() => {
+              const vid = previewVideoRef.current;
+              if (!vid || !offCtx || vid.readyState < 2 || ws.readyState !== WebSocket.OPEN) return;
+              const vw = vid.videoWidth;
+              const vh = vid.videoHeight;
+              if (!vw || !vh) return;
+              const targetAspect = w / h;
+              const srcAspect = vw / vh;
+              let sx = 0, sy = 0, sw = vw, sh = vh;
+              if (srcAspect > targetAspect) {
+                sw = vh * targetAspect;
+                sx = (vw - sw) / 2;
+              } else {
+                sh = vw / targetAspect;
+                sy = (vh - sh) / 2;
+              }
+              offCtx.save();
+              if (liveMirrorRef.current) {
+                offCtx.translate(w, 0);
+                offCtx.scale(-1, 1);
+              }
+              offCtx.drawImage(vid, sx, sy, sw, sh, 0, 0, w, h);
+              offCtx.restore();
+
+              const rgba = offCtx.getImageData(0, 0, w, h).data;
+              const rgb = new Uint8Array(w * h * 3);
+              for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) {
+                rgb[j] = rgba[i];
+                rgb[j + 1] = rgba[i + 1];
+                rgb[j + 2] = rgba[i + 2];
+              }
+              const needFrames = liveChunkIdxRef.current === 0 ? 5 : 8;
+              liveFrameBufRef.current.push(rgb);
+              // Drop oldest frames if GPU is busy so live latency never accumulates.
+              if (liveFrameBufRef.current.length > needFrames) {
+                liveFrameBufRef.current.splice(0, liveFrameBufRef.current.length - needFrames);
+              }
+              if (!liveInFlightRef.current && liveFrameBufRef.current.length >= needFrames) {
+                const batch = liveFrameBufRef.current.splice(0, needFrames);
+                const frameBytes = w * h * 3;
+                const pkt = new Uint8Array(13 + needFrames * frameBytes);
+                const dv = new DataView(pkt.buffer);
+                pkt[0] = 0x02;
+                dv.setUint32(1, needFrames, true);
+                dv.setUint32(5, w, true);
+                dv.setUint32(9, h, true);
+                for (let k = 0; k < needFrames; k++) {
+                  pkt.set(batch[k], 13 + k * frameBytes);
+                }
+                liveInFlightRef.current = true;
+                ws.send(pkt);
+              }
+            }, 48);
+
+            // Smooth ~21 fps canvas playback loop for decoded RGB chunks
+            livePlayTimerRef.current = window.setInterval(() => {
+              const canvas = liveCanvasRef.current;
+              if (!canvas || livePlayQueueRef.current.length === 0) return;
+              const ctx = canvas.getContext("2d");
+              if (!ctx) return;
+              const next = livePlayQueueRef.current.shift();
+              if (next) {
+                if (canvas.width !== next.width || canvas.height !== next.height) {
+                  canvas.width = next.width;
+                  canvas.height = next.height;
+                }
+                ctx.putImageData(next, 0, 0);
+              }
+            }, 46);
+          } else if (msg.type === "error") {
+            setErrorMsg(msg.message || "Live try-on worker error");
+            stopLiveStream();
+          }
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      const buf = new Uint8Array(ev.data as ArrayBuffer);
+      if (buf.length >= 21 && buf[0] === 0x02) {
+        const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+        const w = dv.getUint32(1, true);
+        const h = dv.getUint32(5, true);
+        const numFrames = dv.getUint32(9, true);
+        const wallMs = dv.getUint32(13, true) / 10.0;
+        const vramGib = dv.getUint32(17, true) / 1024.0;
+        const frameBytes = w * h * 3;
+        liveInFlightRef.current = false;
+        liveChunkIdxRef.current += 1;
+
+        for (let f = 0; f < numFrames; f++) {
+          const off = 21 + f * frameBytes;
+          if (off + frameBytes > buf.length) break;
+          const rgba = new Uint8ClampedArray(w * h * 4);
+          for (let i = 0, j = 0; i < frameBytes; i += 3, j += 4) {
+            rgba[j] = buf[off + i];
+            rgba[j + 1] = buf[off + i + 1];
+            rgba[j + 2] = buf[off + i + 2];
+            rgba[j + 3] = 255;
+          }
+          livePlayQueueRef.current.push(new ImageData(rgba, w, h));
+        }
+        // Keep queue tightly bounded to ~16 frames (< 0.8s buffer)
+        if (livePlayQueueRef.current.length > 16) {
+          livePlayQueueRef.current.splice(0, livePlayQueueRef.current.length - 16);
+        }
+        const chunkFps = numFrames * 1000.0 / Math.max(wallMs, 1.0);
+        setMetrics((prev) => ({
+          ...(prev ?? {}),
+          steady_fps: chunkFps,
+          e2e_fps: chunkFps,
+          mean_steady_ms: wallMs,
+          vram_used_gib: vramGib,
+          width: w,
+          height: h,
+        }));
+      }
+    };
+  }
+
+  function openObsCleanFeed() {
+    const canvas = liveCanvasRef.current;
+    if (!canvas) return;
+    const capture = (canvas as HTMLCanvasElement & { captureStream?: (fps?: number) => MediaStream }).captureStream;
+    if (!capture) return;
+    const pop = window.open("", "locavatar_tryon_obs_feed", "width=480,height=832,menubar=no,toolbar=no,location=no,status=no");
+    if (!pop) return;
+    livePopoutRef.current = pop;
+    pop.document.title = "LocAvatar Live Try-On Clean Feed (OBS)";
+    pop.document.body.style.margin = "0";
+    pop.document.body.style.background = "#000";
+    pop.document.body.style.overflow = "hidden";
+    const vid = pop.document.createElement("video");
+    vid.autoplay = true;
+    vid.playsInline = true;
+    vid.muted = true;
+    vid.style.width = "100vw";
+    vid.style.height = "100vh";
+    vid.style.objectFit = "contain";
+    vid.srcObject = capture.call(canvas, 24);
+    pop.document.body.innerHTML = "";
+    pop.document.body.appendChild(vid);
+    void vid.play().catch(() => {});
   }
 
   function selectTryOnPreset(preset: TryOnPreset) {
@@ -895,10 +1193,27 @@ export function LiveVideoEditWorkspace({
                         <CameraOff size={14} />
                         <span>{cc.closeCamera}</span>
                       </button>
+                      {mode === "tryon" && tryonStatus?.live_stream_available && (
+                        <button
+                          type="button"
+                          className={liveStreaming ? "demo-btn demo-btn-primary" : "demo-btn demo-btn-primary"}
+                          disabled={running || recording || liveConnecting}
+                          onClick={liveStreaming ? stopLiveStream : () => void startLiveTryOnStream()}
+                        >
+                          {liveConnecting ? <Loader2 size={14} className="spin" /> : liveStreaming ? <Square size={13} /> : <Radio size={14} />}
+                          <span>
+                            {liveConnecting
+                              ? cc.startingLiveStream
+                              : liveStreaming
+                                ? cc.stopLiveStream
+                                : cc.startLiveStream}
+                          </span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         className={recording ? "demo-btn demo-btn-primary" : "demo-btn demo-btn-quiet"}
-                        disabled={running}
+                        disabled={running || liveStreaming || liveConnecting}
                         onClick={recording ? stopRecordingCameraClip : startRecordingCameraClip}
                       >
                         {recording ? <Square size={13} /> : <Video size={14} />}
@@ -936,6 +1251,9 @@ export function LiveVideoEditWorkspace({
                       ))}
                     </select>
                   </label>
+                )}
+                {mode === "tryon" && cameraActive && tryonStatus?.live_stream_available && (
+                  <p className="demo-note">{cc.liveStreamHint}</p>
                 )}
                 {recordedClip && (
                   <p className="demo-note" style={{ color: "var(--lc-success)" }}>
@@ -1184,6 +1502,16 @@ export function LiveVideoEditWorkspace({
               <span className="lc-badge neutral">{outputSpecText}</span>
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              {liveStreaming && (
+                <button
+                  type="button"
+                  className="demo-btn demo-btn-quiet"
+                  onClick={openObsCleanFeed}
+                >
+                  <ExternalLink size={14} />
+                  <span>{cc.popoutObs}</span>
+                </button>
+              )}
               <button
                 type="button"
                 className="demo-btn demo-btn-quiet"
@@ -1236,7 +1564,12 @@ export function LiveVideoEditWorkspace({
             )}
 
             <div className="edit-stage-pane main" data-result-stage>
-              {activeOutputUrl ? (
+              {liveStreaming || liveConnecting ? (
+                <canvas
+                  ref={liveCanvasRef}
+                  style={{ width: "100%", height: "100%", objectFit: "contain", background: "#000" }}
+                />
+              ) : activeOutputUrl ? (
                 <video
                   ref={outputVideoRef}
                   src={activeOutputUrl}
@@ -1262,16 +1595,22 @@ export function LiveVideoEditWorkspace({
                 </div>
               )}
 
-              {running && activeOutputUrl && (
+              {(running && activeOutputUrl) || liveConnecting ? (
                 <div className="edit-running-overlay">
                   <Loader2 size={26} className="spin" />
-                  <span>{mc.runningAction}</span>
+                  <span>{liveConnecting ? cc.startingLiveStream : mc.runningAction}</span>
                 </div>
-              )}
+              ) : null}
 
               <div className="demo-badge top">
-                <span className={`dot ${activeOutputUrl || running ? "active" : ""}`} />
-                <span>{activeOutputUrl ? mc.liveBadge(fpsVal) : mc.readyBadge}</span>
+                <span className={`dot ${activeOutputUrl || running || liveStreaming ? "active" : ""}`} />
+                <span>
+                  {liveStreaming
+                    ? cc.liveStreamBadge(fpsVal)
+                    : activeOutputUrl
+                      ? mc.liveBadge(fpsVal)
+                      : mc.readyBadge}
+                </span>
               </div>
 
               <div className="demo-badge bottom">

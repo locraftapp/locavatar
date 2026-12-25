@@ -1180,7 +1180,7 @@ void h3_renoise_inplace_gpu(Tensor& x, const Tensor& velocity,
 namespace {
 
 __device__ __forceinline__ uint8_t pack_e2m1_pair_hw(float even, float odd) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL)
     uint32_t out = 0;
     asm("{ .reg .b8 pair; cvt.rn.satfinite.e2m1x2.f32 pair, %2, %1; cvt.u32.u8 %0, pair; }"
         : "=r"(out) : "f"(even), "f"(odd));

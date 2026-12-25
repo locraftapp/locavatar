@@ -213,23 +213,48 @@ pub fn classify_nvidia_windows_hardware_with_runtime(
             gpu_name.clone()
         };
 
-        if probe.driver_version > 0 && probe.driver_version < MIN_CUDA_DRIVER_VERSION {
+        let min_driver = std::cmp::max(MIN_CUDA_DRIVER_VERSION, probe.runtime_version);
+        if probe.driver_version > 0 && probe.driver_version < min_driver {
             let drv = format_cuda_version(probe.driver_version);
+            let req = format_cuda_version(min_driver);
+            let min_r_series = if min_driver >= 12080 { "570+" } else { "550+" };
             return HardwareProbeResult {
                 gpu_summary,
                 recommended_backend: format!("NVIDIA CUDA ({sm} · Driver Too Old)"),
                 gpu_vendor: "nvidia".to_string(),
-                gpu_arch: sm,
+                gpu_arch: sm.clone(),
                 vram_total_bytes: vram,
                 hip_runtime_ready: false,
                 hardware_status: "unsupported".to_string(),
                 hardware_warning_zh: Some(format!(
-                    "检测到 NVIDIA 显卡 {}，但当前驱动仅支持 CUDA {}（需要 CUDA 12.4+ / NVIDIA 驱动 550+）。请先更新至最新版 NVIDIA Game Ready 或 Studio 驱动。",
-                    gpu_name, drv
+                    "检测到 NVIDIA 显卡 {}，但当前驱动仅支持 CUDA {}（当前版本运行库需要 CUDA {}+ / NVIDIA 驱动 {}）。请先更新至最新版 NVIDIA Game Ready 或 Studio 驱动。",
+                    gpu_name, drv, req, min_r_series
                 )),
                 hardware_warning_en: Some(format!(
-                    "Detected NVIDIA GPU {}, but the installed driver only supports CUDA {} (CUDA 12.4+ / NVIDIA Driver 550+ required). Please update to the latest NVIDIA Game Ready or Studio Driver.",
-                    gpu_name, drv
+                    "Detected NVIDIA GPU {}, but the installed driver only supports CUDA {} (this runtime requires CUDA {}+ / NVIDIA Driver {}). Please update to the latest NVIDIA Game Ready or Studio Driver.",
+                    gpu_name, drv, req, min_r_series
+                )),
+                supported_arches,
+            };
+        }
+
+        if best.major >= 12 && probe.runtime_version > 0 && probe.runtime_version < 12080 {
+            let rt = format_cuda_version(probe.runtime_version);
+            return HardwareProbeResult {
+                gpu_summary,
+                recommended_backend: format!("NVIDIA CUDA ({sm} · Runtime Too Old)"),
+                gpu_vendor: "nvidia".to_string(),
+                gpu_arch: sm.clone(),
+                vram_total_bytes: vram,
+                hip_runtime_ready: false,
+                hardware_status: "unsupported".to_string(),
+                hardware_warning_zh: Some(format!(
+                    "检测到 Blackwell 架构显卡 {}（{}），但当前安装的运行库为 CUDA {}（缺少 sm_120 内核与 cuDNN 9.10+ 支持）。请升级至 LocAvatar NVIDIA CUDA 12.8（cu128）安装包与运行库。",
+                    gpu_name, sm, rt
+                )),
+                hardware_warning_en: Some(format!(
+                    "Detected Blackwell GPU {} ({}), but the installed runtime is CUDA {} (missing sm_120 kernels and cuDNN 9.10+ support). Please upgrade to the LocAvatar NVIDIA CUDA 12.8 (cu128) installer and runtime pack.",
+                    gpu_name, sm, rt
                 )),
                 supported_arches,
             };
@@ -287,7 +312,7 @@ pub fn classify_nvidia_windows_hardware_with_runtime(
                 gpu_summary,
                 recommended_backend: format!("NVIDIA CUDA ({sm} · Ampere)"),
                 gpu_vendor: "nvidia".to_string(),
-                gpu_arch: sm,
+                gpu_arch: sm.clone(),
                 vram_total_bytes: vram,
                 hip_runtime_ready: true,
                 hardware_status: "limited_vram".to_string(),
@@ -327,17 +352,17 @@ pub fn classify_nvidia_windows_hardware_with_runtime(
                 gpu_summary,
                 recommended_backend: format!("NVIDIA CUDA ({sm} · Runtime Pack Required)"),
                 gpu_vendor: "nvidia".to_string(),
-                gpu_arch: sm,
+                gpu_arch: sm.clone(),
                 vram_total_bytes: vram,
                 hip_runtime_ready: false,
                 hardware_status: "limited_vram".to_string(),
                 hardware_warning_zh: Some(format!(
-                    "检测到兼容的 NVIDIA 显卡 {}（显存 {}），但尚未安装配套的 CUDA 12.4 / cuDNN 9 / LibTorch 运行库（LocAvatar-NVIDIA-Runtime-v1.0.0-cu124.zip）。请运行 Install-LocAvatar-NVIDIA-Runtime.ps1 或将运行库解压至安装目录的 resources\\win-nvidia\\。",
+                    "检测到兼容的 NVIDIA 显卡 {}（显存 {}），但尚未安装配套的 CUDA 12.8 / cuDNN 9.10 / LibTorch 2.7.1 运行库（LocAvatar-NVIDIA-Runtime-v1.0.1-cu128-cuda.zip 与 -torch.zip）。请运行 Install-LocAvatar-NVIDIA-Runtime.ps1 或将运行库解压至安装目录的 resources\\win-nvidia\\。",
                     gpu_name,
                     format_gib(vram)
                 )),
                 hardware_warning_en: Some(format!(
-                    "Compatible NVIDIA GPU {} ({} VRAM) detected, but the companion CUDA 12.4 / cuDNN 9 / LibTorch runtime pack (LocAvatar-NVIDIA-Runtime-v1.0.0-cu124.zip) is not installed yet. Run Install-LocAvatar-NVIDIA-Runtime.ps1 or extract it into resources\\win-nvidia\\.",
+                    "Compatible NVIDIA GPU {} ({} VRAM) detected, but the companion CUDA 12.8 / cuDNN 9.10 / LibTorch 2.7.1 runtime packs (LocAvatar-NVIDIA-Runtime-v1.0.1-cu128-cuda.zip & -torch.zip) are not installed yet. Run Install-LocAvatar-NVIDIA-Runtime.ps1 or extract them into resources\\win-nvidia\\.",
                     gpu_name,
                     format_gib(vram)
                 )),
@@ -1101,7 +1126,7 @@ mod tests {
         CudaProbeOutput {
             ok: true,
             driver_version: driver_ver,
-            runtime_version: 12040,
+            runtime_version: 12080,
             device_count: 1,
             error_code: 0,
             error: None,
@@ -1132,17 +1157,24 @@ mod tests {
         assert_eq!(r5090.hardware_status, "supported");
         assert_eq!(r5090.gpu_arch, "sm_120");
         assert!(r5090.hardware_warning_zh.is_none());
+
+        let mut p5090_old_rt = make_cuda_probe("NVIDIA GeForce RTX 5090 Laptop GPU", 12, 0, 24, 13010);
+        p5090_old_rt.runtime_version = 12040;
+        let r5090_old = classify_nvidia_windows_hardware(Some(&p5090_old_rt), None, false);
+        assert_eq!(r5090_old.hardware_status, "unsupported");
+        assert!(r5090_old.hardware_warning_zh.as_deref().unwrap().contains("cu128"));
+        assert!(r5090_old.hardware_warning_en.as_deref().unwrap().contains("sm_120"));
     }
 
     #[test]
     fn nvidia_limited_vram_and_ampere_warn_clearly() {
-        let p4070 = make_cuda_probe("NVIDIA GeForce RTX 4070", 8, 9, 12, 12060);
+        let p4070 = make_cuda_probe("NVIDIA GeForce RTX 4070", 8, 9, 12, 12080);
         let r4070 = classify_nvidia_windows_hardware(Some(&p4070), None, false);
         assert_eq!(r4070.hardware_status, "limited_vram");
         assert_eq!(r4070.gpu_arch, "sm_89");
         assert!(r4070.hardware_warning_zh.as_deref().unwrap().contains("12 GB"));
 
-        let p3090 = make_cuda_probe("NVIDIA GeForce RTX 3090", 8, 6, 24, 12060);
+        let p3090 = make_cuda_probe("NVIDIA GeForce RTX 3090", 8, 6, 24, 12080);
         let r3090 = classify_nvidia_windows_hardware(Some(&p3090), None, false);
         assert_eq!(r3090.hardware_status, "limited_vram");
         assert_eq!(r3090.gpu_arch, "sm_86");
@@ -1152,21 +1184,21 @@ mod tests {
 
     #[test]
     fn nvidia_unsupported_turing_old_driver_and_non_nvidia() {
-        let p2080 = make_cuda_probe("NVIDIA GeForce RTX 2080 Ti", 7, 5, 11, 12060);
+        let p2080 = make_cuda_probe("NVIDIA GeForce RTX 2080 Ti", 7, 5, 11, 12080);
         let r2080 = classify_nvidia_windows_hardware(Some(&p2080), None, false);
         assert_eq!(r2080.hardware_status, "unsupported");
         assert_eq!(r2080.gpu_arch, "sm_75");
         assert!(r2080.hardware_warning_zh.as_deref().unwrap().contains("sm_80"));
 
-        let old_drv = make_cuda_probe("NVIDIA GeForce RTX 4090", 8, 9, 24, 12010);
+        let old_drv = make_cuda_probe("NVIDIA GeForce RTX 4090", 8, 9, 24, 12060);
         let rold = classify_nvidia_windows_hardware(Some(&old_drv), None, false);
         assert_eq!(rold.hardware_status, "unsupported");
-        assert!(rold.hardware_warning_zh.as_deref().unwrap().contains("12.4"));
+        assert!(rold.hardware_warning_zh.as_deref().unwrap().contains("12.8"));
 
         let failed = CudaProbeOutput {
             ok: false,
             driver_version: 0,
-            runtime_version: 12040,
+            runtime_version: 12080,
             device_count: 0,
             error_code: 100,
             error: Some("no CUDA-capable device is detected".to_string()),
@@ -1188,7 +1220,7 @@ mod tests {
         let res = classify_nvidia_windows_hardware_with_runtime(Some(&p4090), None, false, false);
         assert_eq!(res.hardware_status, "limited_vram");
         assert!(!res.hip_runtime_ready);
-        assert!(res.hardware_warning_zh.as_deref().unwrap().contains("LocAvatar-NVIDIA-Runtime-v1.0.0-cu124.zip"));
-        assert!(res.hardware_warning_en.as_deref().unwrap().contains("LocAvatar-NVIDIA-Runtime-v1.0.0-cu124.zip"));
+        assert!(res.hardware_warning_zh.as_deref().unwrap().contains("LocAvatar-NVIDIA-Runtime-v1.0.1-cu128-cuda.zip"));
+        assert!(res.hardware_warning_en.as_deref().unwrap().contains("LocAvatar-NVIDIA-Runtime-v1.0.1-cu128-cuda.zip"));
     }
 }
