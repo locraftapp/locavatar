@@ -13,7 +13,7 @@
 [![H3 Realtime](https://img.shields.io/badge/HF-h3--realtime-purple.svg)](https://huggingface.co/locraftapp/h3-realtime)
 [![WearAct-480p](https://img.shields.io/badge/HF-wearact--480p--fp8-10b981.svg)](https://huggingface.co/locraftapp/wearact-480p-fp8)
 [![Loxi-Edit](https://img.shields.io/badge/HF-loxi--edit--fp8-2563eb.svg)](https://huggingface.co/locraftapp/loxi-edit-fp8)
-[![License](https://img.shields.io/badge/License-Vidu%20S3%20%26%20MiniMax%20H3-green.svg)](THIRD_PARTY_NOTICES.md)
+[![License](https://img.shields.io/badge/License-BUSL--1.1%20(Engine)-green.svg)](#许可协议)
 
 [English](README.md) | **简体中文**
 
@@ -658,12 +658,29 @@ LocAvatar 基于并借鉴了以下优秀的开源模型、推理引擎与量化�
 
 ## 许可协议
 
-- **Vidu S3**：遵循 [Vidu S3 Community Model License Agreement](LICENSE)（*“This product is based on Vidu S3.”*）。
-- **SenseNova-Realita V1.0、MiniMax-H3、Pi-H3、Sol-H3-VAE 与 FastH3**：SenseNova-Realita 与 Sol-H3-VAE 上游代码遵循 Apache-2.0，相关模型权重均遵循 [MiniMax H3 Community License Agreement](licenses/MINIMAX-H3-LICENSE)。
-- **WearAct-480p、Wan2.2-TI2V-5B 与 LightVAE（64 通道）**：均遵循 Apache-2.0（详见 [engines/nvidia/wearact/THIRD_PARTY_NOTICES.md](engines/nvidia/wearact/THIRD_PARTY_NOTICES.md)）。
-- **其余组件**：Qwen3-VL-32B（Apache-2.0）、NanoVSR（MIT）、Silero VAD（MIT）、CUTLASS（BSD-3-Clause）、FlashAttention（BSD-3-Clause）、SageAttention（Apache-2.0）。
+LocAvatar 明确将**自研推理引擎与应用软件许可**与**第三方预训练模型权重许可**解耦分离：
 
-完整声明与逐组件条款请参阅 [NOTICE](NOTICE) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+### 1. LocAvatar 引擎与应用软件（`BUSL-1.1`）
+
+本仓库中所有由 LocAvatar 自研的软件代码——包括 NVIDIA CUDA（`engines/nvidia/*`）、AMD ROCm/HIP（`engines/amd/*`）、Apple Silicon Swift MLX（`engines/swift-mlx/*`）、桌面端应用（`apps/desktop`）、Web Demo（`apps/web`）及构建脚本——均由 **VatarStudio LLC** 以 **[Business Source License 1.1 (`BUSL-1.1`)](LICENSE)** 协议授权（每个版本发布满 4 年后自动转为 **Apache-2.0**；当前版本转换日期为 `2030-12-25`）。
+
+- **个人、学术、评估与小微产品免费商用（`Total Finances < USD $1,000,000`）**：个人非商用、学术科研、任意规模企业的非生产环境评估/基准测试均免费；过去 12 个月总营收、累计融资与年度预算三者最高值低于 **100 万美元** 的个人开发者或公司，可将引擎内嵌于自有终端产品中投入生产（含租用云服务器部署），并享有 60 天超阈缓冲期。
+- **需获取商业授权的场景**：财务规模 **≥ 100 万美元** 的企业生产使用、为 ≥ 100 万美元实体提供白标/托管服务，或面向第三方提供通用托管推理 API / 托管算力服务（不限规模），均须向 **VatarStudio LLC** 获取商业授权。
+- 商业与企业授权详情请参阅 **[COMMERCIAL.md](COMMERCIAL.md)**，或联系 **[business@locraft.app](mailto:business@locraft.app)**。
+
+### 2. 第三方预训练模型权重与内置开源库
+
+LocAvatar 的 `BUSL-1.1` 协议**仅适用于 LocAvatar 软件代码本身**，不授予任何第三方模型权重或开源库权利；各模型权重均独立遵循原发布方协议：
+
+| 组件 / 模型权重 | 适用协议 | 说明与地域适用范围 |
+| --- | --- | --- |
+| **Loxi-Edit**、Wan2.1 VAE、LightVAE（24 通道） | **Apache-2.0** | 全球可商用，与 Vidu S3 完全无关（详见 [说明](engines/nvidia/loxi-edit/THIRD_PARTY_NOTICES.md)） |
+| **WearAct-480p**、Wan2.2-TI2V-5B、LightVAE（64 通道） | **Apache-2.0** | 全球可商用，与 Vidu S3 完全无关（详见 [说明](engines/nvidia/wearact/THIRD_PARTY_NOTICES.md)） |
+| **SenseNova-Realita V1.0**、MiniMax-H3、Pi-H3、Sol-H3-VAE、FastH3 | [MiniMax H3 社区许可](licenses/MINIMAX-H3-LICENSE) | Realita / Sol-H3 上游代码为 Apache-2.0；权重排除 EU/UK/US/KR（除非另获 MiniMax 授权） |
+| **Vidu S3 Avatar Mini** 权重及上游衍生素材 | [Vidu S3 社区许可](licenses/VIDU-S3-LICENSE) | *“This product is based on Vidu S3.”* 权重与上游素材排除 EU/UK/US/KR（除非另获生数书面授权） |
+| **语音、超分与算子库**（`third_party/`） | MIT / BSD-3-Clause / Apache-2.0 / Gemma ToU | Qwen3-VL（Apache-2.0）、NanoVSR（MIT）、Silero VAD（MIT）、CUTLASS & FlashAttention（BSD-3-Clause）、SageAttention（Apache-2.0）、nlohmann/json（MIT） |
+
+完整法律声明与逐组件条款请参阅 [NOTICE](NOTICE) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ---
 

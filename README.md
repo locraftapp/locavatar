@@ -13,7 +13,7 @@
 [![H3 Realtime](https://img.shields.io/badge/HF-h3--realtime-purple.svg)](https://huggingface.co/locraftapp/h3-realtime)
 [![WearAct-480p](https://img.shields.io/badge/HF-wearact--480p--fp8-10b981.svg)](https://huggingface.co/locraftapp/wearact-480p-fp8)
 [![Loxi-Edit](https://img.shields.io/badge/HF-loxi--edit--fp8-2563eb.svg)](https://huggingface.co/locraftapp/loxi-edit-fp8)
-[![License](https://img.shields.io/badge/License-Vidu%20S3%20%26%20MiniMax%20H3-green.svg)](THIRD_PARTY_NOTICES.md)
+[![License](https://img.shields.io/badge/License-BUSL--1.1%20(Engine)-green.svg)](#license)
 
 **English** | [简体中文](README.zh-CN.md)
 
@@ -659,10 +659,27 @@ LocAvatar builds on and draws inspiration from the following open-source models,
 
 ## License
 
-- **Vidu S3**: Governed by the [Vidu S3 Community Model License Agreement](LICENSE) (*"This product is based on Vidu S3"*).
-- **SenseNova-Realita V1.0, MiniMax-H3, Pi-H3, Sol-H3-VAE & FastH3**: Upstream inference code for SenseNova-Realita and Sol-H3-VAE is Apache-2.0; model weights are governed by the [MiniMax H3 Community License Agreement](licenses/MINIMAX-H3-LICENSE).
-- **WearAct-480p, Wan2.2-TI2V-5B & LightVAE (64-ch)**: Apache-2.0 (see [engines/nvidia/wearact/THIRD_PARTY_NOTICES.md](engines/nvidia/wearact/THIRD_PARTY_NOTICES.md)).
-- **Other Components**: Qwen3-VL-32B (Apache-2.0), NanoVSR (MIT), Silero VAD (MIT), CUTLASS (BSD-3-Clause), FlashAttention (BSD-3-Clause), SageAttention (Apache-2.0).
+LocAvatar clearly separates **LocAvatar's engine & application software license** from **third-party pretrained model weight licenses**:
+
+### 1. LocAvatar Engine & Application Software (`BUSL-1.1`)
+
+All LocAvatar-authored code in this repository — including the native NVIDIA CUDA (`engines/nvidia/*`), AMD ROCm/HIP (`engines/amd/*`), Apple Silicon Swift MLX (`engines/swift-mlx/*`), desktop app (`apps/desktop`), web demo (`apps/web`), and build tooling — is licensed by **VatarStudio LLC** under the **[Business Source License 1.1 (`BUSL-1.1`)](LICENSE)** (converting to **Apache-2.0** 4 years after each release; `2030-12-25` for this release).
+
+- **Free for personal, academic, evaluation, and small commercial products (`Total Finances < USD $1,000,000`)**: Individuals and entities under USD $1,000,000 in trailing 12-month gross revenue, cumulative funding, and annual operating budget may embed LocAvatar engines inside their own end-user applications in production (including on rented cloud GPUs) at no charge, with a 60-day growth grace period.
+- **Commercial License Required**: Organizations with `Total Finances >= USD $1,000,000`, white-label/managed hosting for `>= $1M` entities, or any standalone general-purpose hosted model inference API / managed compute service require a commercial license from **VatarStudio LLC**.
+- See **[COMMERCIAL.md](COMMERCIAL.md)** or contact **[business@locraft.app](mailto:business@locraft.app)** for commercial and enterprise licensing.
+
+### 2. Third-Party Pretrained Model Weights & Vendored Libraries
+
+LocAvatar's `BUSL-1.1` license applies **solely to LocAvatar's software** and grants no rights to third-party model weights or vendored libraries, which remain governed by their respective upstream licenses:
+
+| Component / Model Weights | License | Notes & Territorial Scope |
+| --- | --- | --- |
+| **Loxi-Edit**, Wan2.1 VAE, LightVAE (24-ch) | **Apache-2.0** | Worldwide commercial use; completely independent of Vidu S3 ([notice](engines/nvidia/loxi-edit/THIRD_PARTY_NOTICES.md)) |
+| **WearAct-480p**, Wan2.2-TI2V-5B, LightVAE (64-ch) | **Apache-2.0** | Worldwide commercial use; completely independent of Vidu S3 ([notice](engines/nvidia/wearact/THIRD_PARTY_NOTICES.md)) |
+| **SenseNova-Realita V1.0**, MiniMax-H3, Pi-H3, Sol-H3-VAE, FastH3 | [MiniMax H3 Community License](licenses/MINIMAX-H3-LICENSE) | Upstream Realita / Sol-H3 code is Apache-2.0; weights exclude EU/UK/US/KR unless separately licensed by MiniMax |
+| **Vidu S3 Avatar Mini** weights & upstream materials | [Vidu S3 Community License](licenses/VIDU-S3-LICENSE) | *"This product is based on Vidu S3."* Weights & Vidu S3 upstream materials exclude EU/UK/US/KR unless separately licensed by Shengshu |
+| **Speech, Upscaling & Kernels** (`third_party/`) | MIT / BSD-3-Clause / Apache-2.0 / Gemma ToU | Qwen3-VL (Apache-2.0), NanoVSR (MIT), Silero VAD (MIT), CUTLASS & FlashAttention (BSD-3-Clause), SageAttention (Apache-2.0), nlohmann/json (MIT) |
 
 See [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for complete legal notices and per-component license terms.
 

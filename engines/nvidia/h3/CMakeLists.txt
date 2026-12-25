@@ -64,8 +64,8 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 option(H3_BUILD_CLI "Build H3 / SenseNova-Realita CLI executables" ON)
 option(H3_BUILD_TESTS "Build H3 native unit tests" ON)
 
-# Share vendored third_party headers/kernels with vidu-s3 (identical CUTLASS/FlashAttn/SageAttn/nlohmann).
-set(H3_THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../vidu-s3/third_party")
+# Use shared vendored third_party headers/kernels at repo root (CUTLASS/FlashAttn/SageAttn/nlohmann).
+set(H3_THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party")
 if(NOT EXISTS "${H3_THIRD_PARTY_DIR}/nlohmann/include/nlohmann/json.hpp")
     message(FATAL_ERROR "Missing shared third_party directory at ${H3_THIRD_PARTY_DIR}")
 endif()

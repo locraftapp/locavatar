@@ -77,6 +77,11 @@ if(NOT WIN32 AND EXISTS "${wheel_nvidia}/cuda_runtime/lib/libcudart.so.12" AND
         "${wheel_nvidia}/cublas/lib/libcublasLt.so.12")
 endif()
 
+set(VIDU_THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party")
+if(NOT EXISTS "${VIDU_THIRD_PARTY_DIR}/nlohmann/include/nlohmann/json.hpp")
+    message(FATAL_ERROR "Missing shared third_party directory at ${VIDU_THIRD_PARTY_DIR}")
+endif()
+
 set(vidu_sm75_only OFF)
 if(CMAKE_CUDA_ARCHITECTURES MATCHES "^75$")
     set(vidu_sm75_only ON)
@@ -88,10 +93,10 @@ set(vidu_cuda_sources
     src/cuda/attention.cu src/cuda/conv3d.cu src/cuda/flash_attention.cu src/cuda/h3_conv.cu)
 if(NOT vidu_sm75_only)
     list(APPEND vidu_cuda_sources
-        third_party/sage-attention/quant_qk_int8.cu third_party/sage-attention/quant_v_int8.cu
-        third_party/sage-attention/sage_attn_launcher.cu
-        third_party/flash-attn/flash_fwd_hdim64_bf16_sm80.cu
-        third_party/flash-attn/flash_fwd_hdim128_bf16_sm80.cu)
+        "${VIDU_THIRD_PARTY_DIR}/sage-attention/quant_qk_int8.cu" "${VIDU_THIRD_PARTY_DIR}/sage-attention/quant_v_int8.cu"
+        "${VIDU_THIRD_PARTY_DIR}/sage-attention/sage_attn_launcher.cu"
+        "${VIDU_THIRD_PARTY_DIR}/flash-attn/flash_fwd_hdim64_bf16_sm80.cu"
+        "${VIDU_THIRD_PARTY_DIR}/flash-attn/flash_fwd_hdim128_bf16_sm80.cu")
 endif()
 
 list(APPEND vidu_cuda_sources src/platform/sha256.cpp)
@@ -103,7 +108,7 @@ else()
     add_library(vidu_cuda SHARED ${vidu_cuda_sources})
 endif()
 target_include_directories(vidu_cuda PUBLIC src PRIVATE "${LOCAVATAR_CUDNN_INCLUDE}"
-    third_party/flash-attn third_party/cutlass/include third_party/sage-attention)
+    "${VIDU_THIRD_PARTY_DIR}/flash-attn" "${VIDU_THIRD_PARTY_DIR}/cutlass/include" "${VIDU_THIRD_PARTY_DIR}/sage-attention")
 target_include_directories(vidu_cuda SYSTEM PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
 target_link_libraries(vidu_cuda PUBLIC ${vidu_cuda_runtime}
     ${LOCAVATAR_CUDNN_LIBRARIES} Threads::Threads)
@@ -111,7 +116,7 @@ if(vidu_sm75_only)
     target_compile_definitions(vidu_cuda PRIVATE LOCAVATAR_NO_SM80_FLASH)
 else()
     set_source_files_properties(src/cuda/flash_attention.cu
-        third_party/flash-attn/flash_fwd_hdim64_bf16_sm80.cu third_party/flash-attn/flash_fwd_hdim128_bf16_sm80.cu
+        "${VIDU_THIRD_PARTY_DIR}/flash-attn/flash_fwd_hdim64_bf16_sm80.cu" "${VIDU_THIRD_PARTY_DIR}/flash-attn/flash_fwd_hdim128_bf16_sm80.cu"
         PROPERTIES COMPILE_OPTIONS "--expt-relaxed-constexpr;--expt-extended-lambda;--use_fast_math"
         COMPILE_DEFINITIONS "FLASHATTENTION_DISABLE_DROPOUT;FLASHATTENTION_DISABLE_ALIBI;FLASHATTENTION_DISABLE_SOFTCAP")
 endif()
@@ -122,7 +127,7 @@ add_library(vidu_avatar STATIC
     src/models/vidu_refiner.cpp src/cuda/vidu_refiner.cu src/models/vidu_backbone.cpp src/cuda/vidu_backbone.cu
     src/models/vidu_dac.cpp src/cuda/vidu_dac.cu src/models/vidu_backbone_aten.cpp)
 target_compile_definitions(vidu_avatar PRIVATE LOCRAFT_VIDU_USE_ATEN)
-target_include_directories(vidu_avatar SYSTEM PUBLIC third_party/nlohmann/include)
+target_include_directories(vidu_avatar SYSTEM PUBLIC "${VIDU_THIRD_PARTY_DIR}/nlohmann/include")
 target_link_libraries(vidu_avatar PUBLIC vidu_cuda PRIVATE vidu_torch)
 
 if(WIN32)

@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-This directory (`engines/nvidia/wearact/`) integrates and optimizes components from the following upstream open-source projects:
+This directory (`engines/nvidia/wearact/`) implements LocAvatar's pure C++20/CUDA inference engine for **WearAct-480p**. LocAvatar's engine code in this directory is licensed under the root [Business Source License 1.1 (`BUSL-1.1`)](../../../LICENSE) (see also [COMMERCIAL.md](../../../COMMERCIAL.md)); it does **not** use Vidu S3 weights or Vidu S3 code. It integrates and optimizes components from the following upstream open-source projects:
 
 1. **WearAct-480p** (`TaobaoTmall-AlgorithmProducts/WearAct`, `TaobaoTmall-AlgorithmProducts/WearAct-480p`)
    - Upstream repository: https://github.com/TaobaoTmall-AlgorithmProducts/WearAct

@@ -7,7 +7,7 @@ set(CMAKE_HIP_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
-set(LOXI_NLOHMANN_INCLUDE "${CMAKE_SOURCE_DIR}/engines/nvidia/vidu-s3/third_party/nlohmann/include")
+set(LOXI_NLOHMANN_INCLUDE "${CMAKE_SOURCE_DIR}/third_party/nlohmann/include")
 
 add_library(loxi_amd_lib STATIC
     src/safetensors.cpp

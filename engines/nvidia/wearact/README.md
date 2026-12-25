@@ -89,3 +89,8 @@ python engines/nvidia/wearact/wearact_fast.py \
   --prompt "Replace the person's top with the jacket in [image1], preserving identity, pose, and background." \
   --out-mp4 output.mp4
 ```
+
+## 3. License
+
+- **Engine code (`engines/nvidia/wearact/`)**: Licensed by **VatarStudio LLC** under the root [Business Source License 1.1 (`BUSL-1.1`)](../../../LICENSE) (see [COMMERCIAL.md](../../../COMMERCIAL.md); free for personal, academic, evaluation, and embedded production use under USD $1,000,000 Total Finances). This directory does **not** use Vidu S3 weights or Vidu S3 code.
+- **Model weights & shared kernels**: Upstream WearAct-480p, Wan2.2-TI2V-5B, and LightVAE 64-ch are **Apache-2.0**; FlashAttention-2 is **BSD-3-Clause** (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).

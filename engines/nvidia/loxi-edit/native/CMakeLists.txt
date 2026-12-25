@@ -52,7 +52,7 @@ if(NOT LOCAVATAR_CUDNN_INCLUDE OR NOT LOCAVATAR_CUDNN_LIBRARIES)
     endif()
 endif()
 
-set(LOXI_THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../vidu-s3/third_party")
+set(LOXI_THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../third_party")
 if(NOT EXISTS "${LOXI_THIRD_PARTY_DIR}/flash-attn/flash.h")
     message(FATAL_ERROR "Missing shared third_party at ${LOXI_THIRD_PARTY_DIR}")
 endif()

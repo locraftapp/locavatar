@@ -1,16 +1,23 @@
 LocAvatar
+Copyright © 2026 VatarStudio LLC (30 N Gould St Ste N, Sheridan, WY 82801, USA)
 
-This product is based on Vidu S3 and also supports SenseNova-Realita V1.0
-(powered by MiniMax H3).
+LocAvatar's inference engines, desktop/web applications, and tooling are
+licensed under the Business Source License 1.1 (see LICENSE and COMMERCIAL.md).
+Third-party pretrained model weights, upstream model code, and vendored
+libraries under third_party/ are governed separately by their respective
+upstream licenses as listed below and in THIRD_PARTY_NOTICES.md.
 
-1. Vidu S3 Engine
-Vidu S3 Avatar and the bundled Vidu S3 demo assets are based on work by
+1. Vidu S3 Engine & Model Materials
+This product includes an engine for and demo assets based on Vidu S3 by
 Beijing Shengshu Technology Co., Ltd. and the Shengshu Vidu S team.
+"This product is based on Vidu S3."
 Upstream project: https://github.com/shengshu-ai/Vidu-S3
 The original upstream notice is reproduced in licenses/VIDU-S3-NOTICE.
-See LICENSE for the Vidu S3 Community Model License Agreement.
+Vidu S3 model weights, Vidu S3 demo assets, and any Vidu S3 upstream-derived
+materials are governed by licenses/VIDU-S3-LICENSE (Vidu S3 Community Model
+License Agreement).
 
-2. SenseNova-Realita V1.0 (MiniMax H3) Engine
+2. SenseNova-Realita V1.0 (MiniMax H3) Engine & Model Weights
 SenseNova-Realita V1.0 integration is based on SenseNova-Realita by SenseTime
 (OpenSenseNova) and the MiniMax H3 architecture by MiniMax (Nanonoble Pte. Ltd.).
 Upstream projects:
@@ -22,11 +29,21 @@ See licenses/MINIMAX-H3-LICENSE for the MiniMax H3 Community License Agreement
 governing MiniMax H3 and derivative weights (including SenseNova-Realita V1.0,
 Sol-H3-VAE, and FastH3 decoders).
 
-LocAvatar adapts both Vidu S3 and SenseNova-Realita (H3) pipelines to native
-C++20/CUDA runtimes, including quantized inference (MXFP8, NVFP4, SVDQuant-r32,
-INT8/FP8 Tensor Cores), streaming causal KV-cache generation, 24L Sol-H3-VAE &
-8L FAST8 decoders, optional NanoVSR 2x/4x upscaling, and a local browser voice
-demo with VAD, ASR, LLM dialogue, and TTS.
+3. WearAct-480p Engine & Model Weights
+Virtual try-on support targets WearAct-480p (TaobaoTmall-AlgorithmProducts/WearAct),
+Wan2.2-TI2V-5B (Wan-AI), and 64-ch LightVAE — all Apache-2.0 upstream.
+See engines/nvidia/wearact/THIRD_PARTY_NOTICES.md.
+
+4. Loxi-Edit Engine & Model Weights
+Real-time video character swap support targets Loxi-Edit (Soul-AILab/Loxi-Edit),
+Wan2.1 Causal 3D VAE (Wan-AI), and 24-ch LightVAE (LightX2V) — all Apache-2.0
+upstream. Loxi-Edit engines do not use Vidu S3 weights or Vidu S3 code.
+See engines/nvidia/loxi-edit/THIRD_PARTY_NOTICES.md.
+
+5. Vendored Third-Party Libraries (third_party/)
+Shared native libraries under third_party/ (NVIDIA CUTLASS, FlashAttention-2,
+SageAttention kernels from ComfyKitchen, nlohmann/json) retain their original
+BSD-3-Clause, Apache-2.0, and MIT licenses.
 
 See THIRD_PARTY_NOTICES.md for the complete list of upstream components,
 attributions, and license terms.

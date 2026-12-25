@@ -9,7 +9,7 @@ Standalone pure **C++20 / CUDA 12.8** native streaming video character-replaceme
   - Auto-fallback `cuBLASLt` epilogue (`sm_120` RTX 5090 & `sm_89` RTX 4090 compatible).
   - Register-resident single-pass `uint4` (128-bit / 8-BF16) fused LayerNorm/RMSNorm/Modulation/RoPE/bias kernels.
 - **Zero-Transpose Pure C++ SageAttention INT8**:
-  - Reuses the shared NHD `[S, H, 128]` INT8 SageAttention CUDA kernels from `engines/nvidia/vidu-s3/third_party/sage-attention/` paired with a custom 100%-coalesced `uint4` shared-memory-tiled `quant_v_int8_nhd` kernel (with `--no-sage` BF16 FlashAttention-2 fallback).
+  - Reuses the shared NHD `[S, H, 128]` INT8 SageAttention CUDA kernels from `third_party/sage-attention/` paired with a custom 100%-coalesced `uint4` shared-memory-tiled `quant_v_int8_nhd` kernel (with `--no-sage` BF16 FlashAttention-2 fallback).
 - **Stage-Local Shared KV Cache + Fused Zero-Double-Copy Steady Shift & RoPE**:
   - Exploits Loxi-Edit's Stage-Local Forcing structure (steps 0↔1 and 2↔3 share tail frames while preserving separate 2-frame initial sinks), saving **~3.3 GiB VRAM** and fusing steady-state K/V shift + sink select + RoPE into a single concurrent 2-branch `uint4` kernel (captured into steady-state `cudaGraph` for `cid >= 5`).
 - **Native cuDNN 9 NDHWC Causal Wan2.1 3D VAE (`Wan21Vae`)**:
@@ -110,3 +110,8 @@ LOCAVATAR_PYTHON="$PWD/.venv/bin/python" apps/web/run-loxi-demo.sh --host 127.0.
 ```
 
 Open [Live Swap · Loxi-Edit](http://127.0.0.1:8894/?mode=swap) and upload a driving video and a target image. Set `LOXI_PRESETS_DIR` before launch if you have local presets. The optional person gate uses NumPy, PyTorch and torchvision.
+
+## 5. License
+
+- **Engine code (`engines/nvidia/loxi-edit/`)**: Licensed by **VatarStudio LLC** under the root [Business Source License 1.1 (`BUSL-1.1`)](../../../LICENSE) (see [COMMERCIAL.md](../../../COMMERCIAL.md); free for personal, academic, evaluation, and embedded production use under USD $1,000,000 Total Finances). This directory does **not** use Vidu S3 weights or Vidu S3 code.
+- **Model weights & shared kernels**: Upstream Loxi-Edit, Wan2.1 VAE, LightVAE 24-ch, and SageAttention are **Apache-2.0**; FlashAttention-2 is **BSD-3-Clause** (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
