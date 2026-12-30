@@ -451,14 +451,6 @@ fn load_loxi_manifest(app: &tauri::AppHandle) -> Result<models::Manifest, String
     load_manifest_prefer_macos_mlx(app, models::MACOS_MLX_LOXI_MANIFEST_FILE, models::LOXI_MANIFEST_FILE)
 }
 
-fn load_wearact_manifest(app: &tauri::AppHandle) -> Result<models::Manifest, String> {
-    models::Manifest::load(&manifest_path_for(app, models::WEARACT_MANIFEST_FILE)?)
-}
-
-fn load_loxi_manifest(app: &tauri::AppHandle) -> Result<models::Manifest, String> {
-    models::Manifest::load(&manifest_path_for(app, models::LOXI_MANIFEST_FILE)?)
-}
-
 struct ModelsState {
     cancel: Arc<AtomicBool>,
     h3_cancel: Arc<AtomicBool>,
@@ -739,64 +731,6 @@ fn resolve_wearact_model_root(
             return Ok(p);
         }
     }
-    let project_dir = find_project_root().join("models").join("wearact-480p-fp8");
-    if project_dir.is_dir() {
-        return Ok(project_dir);
-    }
-    let base = match model_root.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => {
-            let p = PathBuf::from(raw);
-            if p.is_absolute() { p } else { find_project_root().join(p) }
-        }
-        None => selected_model_root(app, None)?.path,
-    };
-    Ok(base.join("wearact-480p-fp8"))
-}
-
-fn resolve_loxi_model_root(
-    app: &tauri::AppHandle,
-    model_root: Option<&str>,
-    loxi_model_root: Option<&str>,
-) -> Result<PathBuf, String> {
-    if let Some(explicit) = loxi_model_root.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(explicit);
-        return Ok(if p.is_absolute() { p } else { find_project_root().join(p) });
-    }
-    if let Some(env_dir) = std::env::var_os("LOCAVATAR_LOXI_MODELS").filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(env_dir);
-        if p.is_absolute() {
-            return Ok(p);
-        }
-    }
-    let project_dir = find_project_root().join("models").join("Loxi-Edit-FP8");
-    if project_dir.is_dir() {
-        return Ok(project_dir);
-    }
-    let base = match model_root.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => {
-            let p = PathBuf::from(raw);
-            if p.is_absolute() { p } else { find_project_root().join(p) }
-        }
-        None => selected_model_root(app, None)?.path,
-    };
-    Ok(base.join("Loxi-Edit-FP8"))
-}
-
-fn resolve_wearact_model_root(
-    app: &tauri::AppHandle,
-    model_root: Option<&str>,
-    wearact_model_root: Option<&str>,
-) -> Result<PathBuf, String> {
-    if let Some(explicit) = wearact_model_root.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(explicit);
-        return Ok(if p.is_absolute() { p } else { find_project_root().join(p) });
-    }
-    if let Some(env_dir) = std::env::var_os("LOCAVATAR_WEARACT_MODELS").filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(env_dir);
-        if p.is_absolute() {
-            return Ok(p);
-        }
-    }
     #[cfg(target_os = "macos")]
     {
         for mac_wa in [
@@ -814,20 +748,6 @@ fn resolve_wearact_model_root(
     let project_dir = find_project_root().join("models").join("wearact-480p-fp8");
     if project_dir.is_dir() {
         return Ok(project_dir);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        for mac_h3 in [
-            PathBuf::from("/Volumes/BANQ/Workspace/locraft/models/H3-Realita"),
-            PathBuf::from("/Users/amadeuzou/Workspace/locraft/models/MiniMax-H3"),
-        ] {
-            if mac_h3.is_dir() && models::h3_core_ready(&mac_h3) {
-                return Ok(mac_h3);
-            }
-        }
-        if Path::new("/Volumes/BANQ/Workspace/locraft").is_dir() {
-            return Ok(PathBuf::from("/Volumes/BANQ/Workspace/locraft/models/H3-Realita"));
-        }
     }
     let base = match model_root.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
@@ -871,20 +791,6 @@ fn resolve_loxi_model_root(
     let project_dir = find_project_root().join("models").join("Loxi-Edit-FP8");
     if project_dir.is_dir() {
         return Ok(project_dir);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        for mac_h3 in [
-            PathBuf::from("/Volumes/BANQ/Workspace/locraft/models/H3-Realita"),
-            PathBuf::from("/Users/amadeuzou/Workspace/locraft/models/MiniMax-H3"),
-        ] {
-            if mac_h3.is_dir() && models::h3_core_ready(&mac_h3) {
-                return Ok(mac_h3);
-            }
-        }
-        if Path::new("/Volumes/BANQ/Workspace/locraft").is_dir() {
-            return Ok(PathBuf::from("/Volumes/BANQ/Workspace/locraft/models/H3-Realita"));
-        }
     }
     let base = match model_root.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
