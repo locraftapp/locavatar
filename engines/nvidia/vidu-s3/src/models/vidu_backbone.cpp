@@ -279,7 +279,7 @@ struct ProjectionBranch {
     }
 };
 
-struct Conditions { KV caption, audio, references, history, static_kv; int static_len = 0; };
+struct Conditions { KV caption, audio, references, context, history, static_kv; int static_len = 0; };
 struct LayerCache { KV video, audio; };
 using ChunkCache = std::vector<LayerCache>;
 
@@ -322,11 +322,11 @@ struct Layer {
         return qkv.kv;
     }
 
-    Conditions prepare(const KV& text, Tensor& sound, Tensor& refs, const std::vector<ChunkCache>& cache, int layer,
-                       const Rope& audio_rope, const Rope& audio_history, const Rope* video_history,
-                       const Rope& reference_rope, KV& saved_audio, int cur_tokens) const {
+    Conditions prepare(const KV& text, Tensor& sound, Tensor& refs, Tensor& ctx, const std::vector<ChunkCache>& cache,
+                       int layer, const Rope& audio_rope, const Rope& audio_history, const Rope* video_history,
+                       const Rope& reference_rope, const Rope& video_pos, KV& saved_audio, int cur_tokens) const {
         auto aqkv = audio.prepare(sound);
-        Conditions conditions{text, {backbone::rotate(aqkv.kv.key, audio_rope), aqkv.kv.value}, {}, {}, {}, 0};
+        Conditions conditions{text, {backbone::rotate(aqkv.kv.key, audio_rope), aqkv.kv.value}, {}, {}, {}, {}, 0};
         saved_audio = aqkv.kv;
 
         if (video_history && !cache.empty()) conditions.history = {
@@ -352,6 +352,14 @@ struct Layer {
             if (audio.project) refs = video.update(refs, attend(backbone::rotate(rqkv.query, reference_rope, identity),
                                                                {&conditions.references.key}, {&conditions.references.value}, split_kv, aligned_math));
         }
+        if (ctx.data()) {
+            auto cqkv = video.prepare(ctx);
+            auto cq = backbone::rotate_segment(backbone::rotate(cqkv.query, video_pos), 1, identity);
+            auto ck = backbone::rotate_segment(backbone::rotate(cqkv.kv.key, video_pos), 1, identity);
+            conditions.context = {std::move(ck), std::move(cqkv.kv.value)};
+            if (audio.project) ctx = video.update(ctx, attend(cq, {&conditions.context.key}, {&conditions.context.value},
+                                                              split_kv, aligned_math));
+        }
         // The packed static KV buffer is only consumed by the non-aligned fast path in
         // forward(); building it here also clears the individual condition KVs, so doing
         // it under aligned math would leave forward()'s fallback catting empty CPU tensors.
@@ -360,6 +368,10 @@ struct Layer {
             if (conditions.references.key.data()) {
                 sk.push_back(&conditions.references.key);
                 sv.push_back(&conditions.references.value);
+            }
+            if (conditions.context.key.data()) {
+                sk.push_back(&conditions.context.key);
+                sv.push_back(&conditions.context.value);
             }
             if (conditions.history.key.data()) {
                 sk.push_back(&conditions.history.key);
@@ -388,6 +400,7 @@ struct Layer {
             conditions.static_kv = {std::move(buf_k), std::move(buf_v)};
             conditions.static_len = static_cast<int>(static_len);
             conditions.references = {};
+            conditions.context = {};
             conditions.history = {};
             conditions.audio = {};
             conditions.caption = {};
@@ -434,6 +447,10 @@ struct Layer {
         if (conditions.references.key.data()) {
             keys.push_back(&conditions.references.key);
             values.push_back(&conditions.references.value);
+        }
+        if (conditions.context.key.data()) {
+            keys.push_back(&conditions.context.key);
+            values.push_back(&conditions.context.value);
         }
         auto history_kv = conditions.history;
         if (!cache.empty()) {
@@ -596,7 +613,8 @@ void AvatarBackbone::reset() {
 }
 
 Tensor AvatarBackbone::infer(const Tensor& video, const Tensor& caption, const Tensor& audio,
-                             const std::vector<Tensor>& references, int height, int width, bool prefill) {
+                             const std::vector<Tensor>& references, int height, int width, bool prefill,
+                             const Tensor& context) {
     auto& model = *impl_;
     const int frames = prefill ? 1 : 3;
     const int samples = prefill ? 8 : 25;
@@ -605,6 +623,8 @@ Tensor AvatarBackbone::infer(const Tensor& video, const Tensor& caption, const T
         !valid(video, {int64_t(frames) * height * width, video_channels}, DataType::FP32) ||
         !valid(audio, {samples, audio_width}) || references.size() > 3)
         throw std::invalid_argument("Invalid Vidu backbone chunk or prefill state");
+    if (context.data() && (prefill || !valid(context, {1, video_channels, frames, height, width}, DataType::FP32)))
+        throw std::invalid_argument("Invalid Vidu backbone context video latent");
     if (caption.data() && (caption.ndim() != 2 || caption.size(0) < 1 || caption.size(0) > 4096 ||
                            !valid(caption, {caption.size(0), caption_width})))
         throw std::invalid_argument("Invalid Vidu backbone caption");
@@ -649,6 +669,10 @@ Tensor AvatarBackbone::infer(const Tensor& video, const Tensor& caption, const T
         }
         refs = model.video.forward(input, model.aligned_math);
     }
+    Tensor ctx;
+    if (context.data()) {
+        ctx = model.video.forward(kernels::tokens(context), model.aligned_math);
+    }
     check(cudaSetDevice(home));
     if (caption.data() || model.caption_cache.empty()) {
         auto text = model.caption.forward(prompt, model.aligned_math);
@@ -679,10 +703,12 @@ Tensor AvatarBackbone::infer(const Tensor& video, const Tensor& caption, const T
         check(cudaSetDevice(dev));
         if (sound.device() != dev) sound = sound.to_device(dev);
         if (refs.data() && refs.device() != dev) refs = refs.to_device(dev);
+        if (ctx.data() && ctx.device() != dev) ctx = ctx.to_device(dev);
         const auto* cached_hist_dev = cached_history ? &history_dev.at(dev) : nullptr;
-        conditions.push_back(model.layers[index].prepare(model.caption_cache[index], sound, refs, model.cache, index,
-                                                         audio_pos_dev.at(dev), audio_hist_dev.at(dev), cached_hist_dev,
-                                                         ref_rope_dev.at(dev), current[index].audio, frames * height * width));
+        conditions.push_back(model.layers[index].prepare(model.caption_cache[index], sound, refs, ctx, model.cache,
+                                                         index, audio_pos_dev.at(dev), audio_hist_dev.at(dev),
+                                                         cached_hist_dev, ref_rope_dev.at(dev), positions_dev.at(dev),
+                                                         current[index].audio, frames * height * width));
     }
     check(cudaSetDevice(home));
     const auto forward = [&](const Tensor& state, int step, bool write) {

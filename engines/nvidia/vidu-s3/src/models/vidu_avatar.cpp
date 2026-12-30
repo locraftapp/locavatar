@@ -40,6 +40,8 @@ AvatarMiniBundle::AvatarMiniBundle(const std::filesystem::path& root) {
     const auto& components = document.at("components");
     if (!components.is_object() || components.size() != component_names().size())
         throw std::runtime_error("Invalid Avatar Mini component map");
+    const std::filesystem::path shared_root =
+        document.contains("shared_root") ? std::filesystem::path(document.at("shared_root").get<std::string>()) : std::filesystem::path{};
     for (const auto& name : component_names()) {
         const std::filesystem::path relative = components.at(name).get<std::string>();
         if (relative.empty() || relative.has_root_path())
@@ -47,9 +49,15 @@ AvatarMiniBundle::AvatarMiniBundle(const std::filesystem::path& root) {
         for (const auto& part : relative) {
             if (part == "..") throw std::runtime_error("Invalid Avatar Mini component path: " + name);
         }
-        const auto path = root / relative;
+        auto path = root / relative;
         const bool directory = name == "text_encoder" || name == "wav2vec";
-        if (directory ? !std::filesystem::is_directory(path) : !std::filesystem::is_regular_file(path))
+        auto exists_ok = [&](const std::filesystem::path& p) {
+            return directory ? std::filesystem::is_directory(p) : std::filesystem::is_regular_file(p);
+        };
+        if (!exists_ok(path) && !shared_root.empty() && exists_ok(shared_root / relative)) {
+            path = shared_root / relative;
+        }
+        if (!exists_ok(path))
             throw std::runtime_error("Missing Avatar Mini component: " + path.string());
         components_.emplace(name, path);
     }

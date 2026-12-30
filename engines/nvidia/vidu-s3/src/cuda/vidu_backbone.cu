@@ -161,6 +161,22 @@ __global__ void apply_rope(const BF16* input, const float2* phases, const unsign
     output[index] = value;
 }
 
+__global__ void apply_segment_rope(const BF16* input, const BF16* identity, BF16* output,
+                                   int64_t count, float segment_pos) {
+    const int64_t index = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= count) return;
+    const int channel = index % head_dim;
+    constexpr int half = head_dim / 2;
+    const bool first = channel < half;
+    const int pair = first ? channel : channel - half;
+    const float angle = segment_pos * exp2f((-16.f * pair) * (1.f / float(head_dim)));
+    const float own = __bfloat162float(input[index]);
+    const float other = __bfloat162float(input[index + (first ? half : -half)]);
+    auto value = __float2bfloat16_rn(own * cosf(angle) + other * (first ? -sinf(angle) : sinf(angle)));
+    if (identity) value = bf16_add(value, identity[channel]);
+    output[index] = value;
+}
+
 __global__ void unpack_rotate_into_kernel(const BF16* __restrict__ input, const BF16* __restrict__ qnorm,
                                           const BF16* __restrict__ knorm, const float2* __restrict__ phases,
                                           const unsigned char* __restrict__ ids, const BF16* __restrict__ identity,
@@ -311,6 +327,16 @@ Tensor rotate(const Tensor& input, const Rope& rope, const Tensor& identity) {
     apply_rope<<<blocks_for(input.numel()), threads>>>(static_cast<const BF16*>(input.data()),
         static_cast<const float2*>(rope.phases.data()), static_cast<const unsigned char*>(rope.identity_ids.data()),
         static_cast<const BF16*>(identity.data()), static_cast<BF16*>(output.data()), input.numel(), input.size(1), rope.video);
+    check(cudaGetLastError());
+    return output;
+}
+
+Tensor rotate_segment(const Tensor& input, int segment_index, const Tensor& identity) {
+    Tensor output(input.shape(), DataType::BF16, Backend::CUDA);
+    apply_segment_rope<<<blocks_for(input.numel()), threads>>>(
+        static_cast<const BF16*>(input.data()),
+        identity.data() ? static_cast<const BF16*>(identity.data()) : nullptr,
+        static_cast<BF16*>(output.data()), input.numel(), float(segment_index));
     check(cudaGetLastError());
     return output;
 }

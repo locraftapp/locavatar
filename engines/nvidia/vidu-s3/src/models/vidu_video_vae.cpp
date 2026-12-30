@@ -197,6 +197,90 @@ public:
             return ((conv3(hidden, "conv1").slice(1, 0, channels) - center_) * inverse_std_).to(at::kFloat);
     }
 
+    // Causal multi-frame video encode matching official Wan2.2_VAE._encode() for T = 1 + 4*N frames.
+    // Input:  [1, 3, T, H, W] FP32 in [-1, 1] on CUDA
+    // Output: [1, 48, 1 + (T - 1) / 4, H / 16, W / 16] FP32 on CUDA
+    Tensor encode_video(const Tensor& pixels) {
+        c10::cuda::CUDAGuard guard(device_);
+        VaeAutocast autocast(compute_dtype_);
+        const int64_t total_t = pixels.size(2);
+        const int64_t height = pixels.size(3) / 2;
+        const int64_t width = pixels.size(4) / 2;
+        if (total_t < 1 || (total_t - 1) % 4 != 0)
+            throw std::invalid_argument("Wan2.2 encode_video requires T = 1 + 4*N frames");
+
+        auto patched = pixels.reshape({1, 3, total_t, height, 2, width, 2})
+                           .permute({0, 1, 6, 4, 2, 3, 5})
+                           .reshape({1, 12, total_t, height, width})
+                           .to(compute_dtype_)
+                           .contiguous(at::MemoryFormat::ChannelsLast3d);
+
+        history_.clear();
+        std::unordered_map<std::string, Tensor> time_cache;
+        const int64_t iters = 1 + (total_t - 1) / 4;
+        std::vector<Tensor> chunks;
+        chunks.reserve(iters);
+
+        for (int64_t it = 0; it < iters; ++it) {
+            Tensor x = (it == 0) ? patched.slice(2, 0, 1) : patched.slice(2, 1 + 4 * (it - 1), 1 + 4 * it);
+            auto hidden = conv3(x, "encoder.conv1", true);
+
+            for (int level = 0; level < 4; ++level) {
+                const auto group = "encoder.downsamples." + std::to_string(level) + ".downsamples.";
+                const auto input = hidden;
+                for (int block = 0; block < 2; ++block)
+                    hidden = residual_cached(hidden, group + std::to_string(block), true);
+
+                const int spatial = level < 3 ? 2 : 1;
+                const int temporal = (level == 1 || level == 2) ? 2 : 1;
+                if (spatial == 2) {
+                    const int64_t cur_t = hidden.size(2);
+                    auto frames = hidden.transpose(1, 2).reshape({cur_t, hidden.size(1), hidden.size(3), hidden.size(4)});
+                    frames = at::constant_pad_nd(frames, {0, 1, 0, 1}).contiguous(at::MemoryFormat::ChannelsLast);
+                    hidden = conv2(frames, group + "2.resample.1", 2, 0)
+                                 .reshape({1, cur_t, hidden.size(1), hidden.size(3) / 2, hidden.size(4) / 2})
+                                 .transpose(1, 2)
+                                 .contiguous(at::MemoryFormat::ChannelsLast3d);
+                }
+                if (temporal == 2) {
+                    const std::string tkey = group + "2.time_conv";
+                    auto found = time_cache.find(tkey);
+                    if (found == time_cache.end()) {
+                        time_cache[tkey] = hidden.clone();
+                    } else {
+                        auto next_cache = hidden.slice(2, hidden.size(2) - 1, hidden.size(2)).clone();
+                        auto cat = at::cat({found->second.slice(2, found->second.size(2) - 1, found->second.size(2)), hidden}, 2)
+                                       .contiguous(at::MemoryFormat::ChannelsLast3d);
+                        const auto& tk = weight(tkey + ".weight");
+                        const auto& tb = weight(tkey + ".bias");
+                        hidden = at::conv3d(cat, tk, tb, {2, 1, 1}, {0, 0, 0}, {1, 1, 1}, 1);
+                        found->second = std::move(next_cache);
+                    }
+                }
+                // AvgDown3D shortcut (wan2_2.py:325-357)
+                const int64_t in_t = input.size(2);
+                const int64_t pad_t = (temporal - in_t % temporal) % temporal;
+                auto sc = pad_t > 0 ? at::constant_pad_nd(input, {0, 0, 0, 0, pad_t, 0}) : input;
+                const int64_t out_t = sc.size(2) / temporal;
+                const int64_t out_h = hidden.size(3), out_w = hidden.size(4), out_channels = hidden.size(1);
+                sc = sc.contiguous()
+                       .reshape({1, input.size(1), out_t, temporal, out_h, spatial, out_w, spatial})
+                       .permute({0, 1, 3, 5, 7, 2, 4, 6})
+                       .contiguous()
+                       .reshape({1, out_channels, -1, out_t, out_h, out_w})
+                       .mean(2)
+                       .contiguous(at::MemoryFormat::ChannelsLast3d);
+                hidden = hidden + sc;
+            }
+            hidden = middle_cached(hidden, "encoder.middle.", true);
+            hidden = conv3(norm_silu(hidden, "encoder.head.0"), "encoder.head.2", true);
+            chunks.push_back(std::move(hidden));
+        }
+        history_.clear();
+        auto out = at::cat(chunks, 2).contiguous(at::MemoryFormat::ChannelsLast3d);
+        return ((conv3(out, "conv1", false).slice(1, 0, channels) - center_) * inverse_std_).to(at::kFloat);
+    }
+
     Tensor decode(const Tensor& latent) {
         c10::cuda::CUDAGuard guard(device_);
         VaeAutocast autocast(compute_dtype_);
@@ -468,18 +552,22 @@ private:
     Tensor norm(const Tensor& input, const std::string& name) const { return norm_impl(input, name, false); }
     Tensor norm_silu(const Tensor& input, const std::string& name) const { return norm_impl(input, name, true); }
 
-    Tensor residual(const Tensor& input, const std::string& group) {
+    Tensor residual_cached(const Tensor& input, const std::string& group, bool use_cache) {
         const auto name = group + ".residual.";
         const auto projection = group + ".shortcut";
         auto shortcut = weights_.contains(checkpoint_key(projection + ".weight")) ? conv3(input, projection) : input;
-        auto hidden = conv3(norm_silu(input, name + "0"), name + "2", decoder_);
-        auto output = conv3(norm_silu(hidden, name + "3"), name + "6", decoder_);
+        auto hidden = conv3(norm_silu(input, name + "0"), name + "2", use_cache);
+        auto output = conv3(norm_silu(hidden, name + "3"), name + "6", use_cache);
         vae_dbg("residual", output, shortcut);
         return output + shortcut;
     }
 
-    Tensor middle(const Tensor& input, const std::string& name) {
-        auto identity = residual(input, name + "0");
+    Tensor residual(const Tensor& input, const std::string& group) {
+        return residual_cached(input, group, decoder_);
+    }
+
+    Tensor middle_cached(const Tensor& input, const std::string& name, bool use_cache) {
+        auto identity = residual_cached(input, name + "0", use_cache);
         const auto group = name + "1";
         const auto depth = identity.size(1), frames = identity.size(2);
         const auto height = identity.size(3), width = identity.size(4);
@@ -492,7 +580,11 @@ private:
         auto projected = conv2(hidden, group + ".proj", 1, 0).unsqueeze(0).transpose(1, 2);
         vae_dbg("middle", projected, identity);
         hidden = projected + identity;
-        return residual(hidden, name + "2");
+        return residual_cached(hidden, name + "2", use_cache);
+    }
+
+    Tensor middle(const Tensor& input, const std::string& name) {
+        return middle_cached(input, name, decoder_);
     }
 
     int device_ = 0;
@@ -540,6 +632,19 @@ int vidu_video_vae_encode(void* handle, void* input, void* output, int height, i
         c10::cuda::CUDAGuard guard(model->device());
         auto dst = device_view(output, {1, channels, 1, height / scale, width / scale}, at::kFloat, model->device());
         dst.copy_(model->encode(device_view(input, {1, 3, 1, height, width}, at::kFloat, model->device())));
+    });
+}
+
+int vidu_video_vae_encode_video(void* handle, void* input, void* output, int frames, int height, int width) {
+    return invoke([&] {
+        auto* model = static_cast<VideoVae*>(handle);
+        if (!model || model->decoder() || !input || !output || frames < 1 || (frames - 1) % 4 != 0 ||
+            height < scale || width < scale || height % scale || width % scale)
+            throw std::invalid_argument("Invalid Vidu Wan video encode request");
+        c10::cuda::CUDAGuard guard(model->device());
+        const int64_t lat_t = 1 + (frames - 1) / 4;
+        auto dst = device_view(output, {1, channels, lat_t, height / scale, width / scale}, at::kFloat, model->device());
+        dst.copy_(model->encode_video(device_view(input, {1, 3, frames, height, width}, at::kFloat, model->device())));
     });
 }
 

@@ -93,7 +93,8 @@ public:
                             bool aligned_math = false, ProjectionCache cache = ProjectionCache::packed);
     ~AvatarBackbone();
     Tensor infer(const Tensor& video, const Tensor& caption, const Tensor& audio,
-                 const std::vector<Tensor>& references, int height, int width, bool prefill);
+                 const std::vector<Tensor>& references, int height, int width, bool prefill,
+                 const Tensor& context = {});
     void reset();
 
 private:
@@ -114,6 +115,7 @@ Tensor unpack_rotate_qkv_into(const Tensor& packed, const Tensor& qnorm, const T
 Rope video_rope(const std::vector<Grid>& grids, int start, bool pinned = false);
 Rope audio_rope(int tokens, int start, float inverse_interpolation);
 Tensor rotate(const Tensor& input, const Rope& rope, const Tensor& identity = {});
+Tensor rotate_segment(const Tensor& input, int segment_index, const Tensor& identity = {});
 Tensor join_heads(const std::vector<const Tensor*>& parts);
 void euler(Tensor& state, const Tensor& velocity, float delta);
 }

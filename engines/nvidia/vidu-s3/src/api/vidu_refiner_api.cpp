@@ -212,9 +212,10 @@ void* vidu_backbone_open(const char* model_root) {
     return vidu_backbone_open_with_attention(model_root, 0);
 }
 
-int vidu_backbone_infer(void* model, const void* video, const void* caption, const void* audio, void* output,
-                        int height, int width, int caption_tokens, int prefill,
-                        const void* const* references, const int* reference_grids, int reference_count) {
+int vidu_backbone_infer_with_context(void* model, const void* video, const void* caption, const void* audio,
+                                     const void* context, void* output, int height, int width, int caption_tokens,
+                                     int prefill, const void* const* references, const int* reference_grids,
+                                     int reference_count) {
     try {
         if (!model || !video || !audio || !output || height < 1 || width < 1 || int64_t(height) * width > 4096 ||
             caption_tokens < 0 || caption_tokens > 4096 || (caption_tokens && !caption) || prefill < 0 || prefill > 1 ||
@@ -224,6 +225,7 @@ int vidu_backbone_infer(void* model, const void* video, const void* caption, con
         auto input = from_device(video, {int64_t(frames) * height * width, 48});
         auto text = caption_tokens ? from_device(caption, {caption_tokens, 3584}, h3::DataType::BF16) : vidu::Tensor{};
         auto sound = from_device(audio, {samples, 832}, h3::DataType::BF16);
+        auto ctx = (context && !prefill) ? from_device(context, {1, 48, frames, height, width}) : vidu::Tensor{};
         std::vector<vidu::Tensor> refs;
         for (int index = 0; index < reference_count; ++index) {
             const int ref_height = reference_grids[index * 2], ref_width = reference_grids[index * 2 + 1];
@@ -231,7 +233,7 @@ int vidu_backbone_infer(void* model, const void* video, const void* caption, con
                 throw std::invalid_argument("Invalid Vidu backbone reference geometry");
             refs.push_back(from_device(references[index], {1, 48, 1, ref_height, ref_width}));
         }
-        const auto result = static_cast<vidu::AvatarBackbone*>(model)->infer(input, text, sound, refs, height, width, prefill);
+        const auto result = static_cast<vidu::AvatarBackbone*>(model)->infer(input, text, sound, refs, height, width, prefill, ctx);
         check(cudaMemcpyAsync(output, result.data(), result.size_bytes(), cudaMemcpyDeviceToDevice));
         check(cudaStreamSynchronize(nullptr));
         return 0;
@@ -239,6 +241,13 @@ int vidu_backbone_infer(void* model, const void* video, const void* caption, con
         last_error = error.what();
         return 1;
     }
+}
+
+int vidu_backbone_infer(void* model, const void* video, const void* caption, const void* audio, void* output,
+                        int height, int width, int caption_tokens, int prefill,
+                        const void* const* references, const int* reference_grids, int reference_count) {
+    return vidu_backbone_infer_with_context(model, video, caption, audio, nullptr, output, height, width,
+                                            caption_tokens, prefill, references, reference_grids, reference_count);
 }
 
 void vidu_backbone_reset(void* model) {

@@ -19,6 +19,7 @@ void* vidu_video_vae_open(const char* path, bool decoder);
 void vidu_video_vae_close(void* model);
 void vidu_video_vae_reset(void* model);
 int vidu_video_vae_encode(void* model, void* input, void* output, int height, int width);
+int vidu_video_vae_encode_video(void* model, void* input, void* output, int frames, int height, int width);
 int vidu_video_vae_decode(void* model, void* input, void* output, int frames, int height, int width, bool bf16);
 void* vidu_noise_open(uint64_t seed);
 void vidu_noise_close(void* generator);
@@ -29,6 +30,10 @@ void vidu_backbone_reset(void* model);
 int vidu_backbone_infer(void* model, const void* video, const void* caption, const void* audio, void* output,
                        int height, int width, int caption_tokens, int prefill, const void* const* references,
                        const int* reference_grids, int reference_count);
+int vidu_backbone_infer_with_context(void* model, const void* video, const void* caption, const void* audio,
+                                     const void* context, void* output, int height, int width, int caption_tokens,
+                                     int prefill, const void* const* references, const int* reference_grids,
+                                     int reference_count);
 typedef int (*vidu_refiner_busy_fn)(void* busy_ctx);
 typedef int (*vidu_refiner_prefetch_fn)(void* ctx, vidu_refiner_busy_fn is_busy, void* busy_ctx,
                                         int next_frames, int height, int width, void* dst_fp32_device);
