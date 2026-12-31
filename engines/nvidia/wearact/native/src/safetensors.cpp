@@ -28,6 +28,8 @@ DType parse_dtype(const std::string& s) {
     if (s == "F8_E4M3") return DType::FP8_E4M3;
     if (s == "I64") return DType::I64;
     if (s == "U8") return DType::U8;
+    if (s == "I8") return DType::I8;
+    if (s == "I32") return DType::I32;
     throw std::runtime_error("Unsupported safetensors dtype: " + s);
 }
 
@@ -203,6 +205,15 @@ void* SafetensorsFile::upload_cuda(const std::string& name, DType target_dtype) 
         for (int64_t i = 0; i < n; ++i) tmp[i] = __float2bfloat16(sf[i]);
         void* dev = nullptr;
         cuda_check(cudaMalloc(&dev, tmp.size() * sizeof(__nv_bfloat16)), "cudaMalloc bf16");
+        cuda_check(cudaMemcpy(dev, tmp.data(), tmp.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "H2D bf16");
+        return dev;
+    }
+    if (target_dtype == DType::BF16 && m.dtype == DType::FP16) {
+        std::vector<__nv_bfloat16> tmp(static_cast<size_t>(n));
+        const __half* sh = reinterpret_cast<const __half*>(src);
+        for (int64_t i = 0; i < n; ++i) tmp[i] = __float2bfloat16(__half2float(sh[i]));
+        void* dev = nullptr;
+        cuda_check(cudaMalloc(&dev, tmp.size() * sizeof(__nv_bfloat16)), "cudaMalloc bf16 from fp16");
         cuda_check(cudaMemcpy(dev, tmp.data(), tmp.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "H2D bf16");
         return dev;
     }

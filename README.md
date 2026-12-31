@@ -2,13 +2,14 @@
 
 # LocAvatar
 
-**Local video generation · S3 and H3 voice avatars, WearAct virtual try-on and Loxi-Edit character swap**
+**Local video generation · S3, H3 & Joi C1 voice avatars, WearAct virtual try-on and Loxi-Edit character swap**
 
 [![Product](https://img.shields.io/badge/Website-locraft.app%2Flocavatar-087db7.svg)](https://locraft.app/locavatar/)
 [![Release](https://img.shields.io/badge/Release-Win%20NV%20v1.0.1%20(cu128)%20%C2%B7%20AMD%2FMac%20v1.0.0-e11d48.svg)](https://github.com/locraftapp/locavatar/releases/tag/v1.0.1)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%26%20Windows%20(CUDA%20%2F%20ROCm)%20%26%20macOS%20(MLX)-blue.svg)](#desktop-app)
 [![Windows](https://img.shields.io/badge/Windows-NVIDIA%20v1.0.1%20(cu128)%20%26%20AMD%20v1.0.0-0078d4.svg)](#desktop-app)
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20v1.0.0-blue.svg)](#macos-apple-silicon-desktop-app-v100--zero-homebrew-swift-mlx-dmg)
+[![Joi C1-Avatar](https://img.shields.io/badge/HF-joi--c1--avatar--turbo-f43f5e.svg)](https://huggingface.co/locraftapp/joi-c1-avatar-turbo)
 [![Vidu S3](https://img.shields.io/badge/HF-vidu--s3--avatar--mini--int4-yellow.svg)](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)
 [![H3 Realtime](https://img.shields.io/badge/HF-h3--realtime-purple.svg)](https://huggingface.co/locraftapp/h3-realtime)
 [![WearAct-480p](https://img.shields.io/badge/HF-wearact--480p--fp8-10b981.svg)](https://huggingface.co/locraftapp/wearact-480p-fp8)
@@ -24,6 +25,20 @@
   <br />
   <a href="docs/videos/overview-en.mp4"><strong>▶ Watch the four demo interfaces side by side · 22 s</strong></a>
 </p>
+
+---
+
+## What's New · Release Timeline
+
+| Date | Update | Quick Jump |
+| --- | --- | --- |
+| **2026-12-31** | **NEW · Joi C1-Avatar Turbo** — Single-GPU RTX 4090 **540p real-time (`26.9–43.8 fps`, `11.6–13.6 GiB`)** + pure C++20/CUDA **720p quality-first (`Full-44L + Full-36L VAE + ReCaVSR-5B FP8`)**, Web Demo (`12` official presets), & HF weight pack | [Demos & Benchmarks](#joi-c1-avatar-turbo) · [Deploy & Build](#joi-c1-avatar-deploy) · [HF Pack](https://huggingface.co/locraftapp/joi-c1-avatar-turbo) |
+| **2026-12-27** | **Windows NVIDIA Desktop App `v1.0.1` (CUDA 12.8)** — Native RTX 50 Blackwell support & Live Try-On streaming | [Desktop App](#desktop-app) · [Release v1.0.1](https://github.com/locraftapp/locavatar/releases/tag/v1.0.1) |
+| **2026-12-24** | **Cross-Platform Desktop App `v1.0.0`** — Zero-Python installers for Windows NVIDIA, Windows AMD RDNA 3/3.5, and macOS Apple Silicon (Swift MLX) | [Desktop App](#desktop-app) · [macOS MLX](#macos-apple-silicon-desktop-app-v100--zero-homebrew-swift-mlx-dmg) |
+| **2026-12-19** | **Loxi-Edit Character Swap** — Pure C++20/CUDA FP8 dual-stage video editing (`20.8 fps`, `11.8 GiB`) | [Showcase & Deploy](#video-character-swap--loxi-edit) |
+| **2026-12-17** | **WearAct-480p Real-Time Virtual Try-On** — Pure C++20/CUDA FP8 (`35.5 fps` RTX 5090 / `24.5–40.3 fps` RTX 4090, `10.6 GiB`) | [Showcase & Benchmarks](#real-time-virtual-try-on-wearact-480p) · [Quick Start](#quick-start) |
+| **2026-12-14** | **SenseNova-Realita H3 + Sol-24L VAE + RTX 4090 3-Tier DMA** — 24L non-causal VAE (`27.6 fps` 5090) & 3-engine side-by-side comparison | [3-Engine Comparison](#three-engine-side-by-side-comparison-rtx-5090--rtx-4090) · [Performance](#performance) |
+| **2026-12-08** | **Vidu S3 Avatar Mini** — Pure C++20/CUDA voice-to-video avatar (`40.66 fps` RTX 5090 / `24.6–26.7 fps` RTX 4090) | [Voice Avatars](#voice-avatars) · [Quick Start](#quick-start) |
 
 ---
 
@@ -43,8 +58,68 @@
 
 | Model | Showcase |
 | --- | --- |
+| **Joi C1-Avatar Turbo (NEW)** | [▶ 540p Real-Time UI Showcase · EN (27 s, RTX 4090)](https://huggingface.co/locraftapp/joi-c1-avatar-turbo/resolve/main/demos/joi_demo_540p_en.mp4) · [ZH](https://huggingface.co/locraftapp/joi-c1-avatar-turbo/resolve/main/demos/joi_demo_540p_zh.mp4) · [Jump to section](#joi-c1-avatar-turbo) |
 | Vidu S3 Avatar Mini | [▶ Voice Avatar UI showcase · 26 s](docs/videos/demo-en.mp4) |
 | SenseNova-Realita H3 | [▶ Voice Avatar UI showcase · 6 cases](docs/videos/h3-avatar-showcase-en.mp4) · [Web dialogue · 36 s](https://huggingface.co/locraftapp/h3-realtime/resolve/main/demos/char01_realita_h3_en_480x2_ui.mp4) |
+
+---
+
+<a id="joi-c1-avatar-turbo"></a>
+## Joi C1-Avatar Turbo (540p Real-Time & Pure C++ 720p)
+
+LocAvatar now supports Tencent's [**Joi C1-Avatar Turbo**](https://huggingface.co/tencent/Joi-C1-Avatar) (44-layer pruned MiniMax-H3 W4A8 ConvRot) with both **540p real-time streaming on a single RTX 4090** (`sr528`: `26.9–43.8 fps`, `11.6–13.6 GiB`) and our **pure C++20/CUDA end-to-end 720p quality-first engine** (`joi_native`: lossless unpacked `joi_44l_w4a8.safetensors` + `Full-36L VAE (tile=16)` + our FP8 E4M3 re-quantized `ReCaVSR-5B 720p` + `FlashDecoder-S`, weights published at [**`locraftapp/joi-c1-avatar-turbo`**](https://huggingface.co/locraftapp/joi-c1-avatar-turbo)).
+
+<!-- GITHUB_INLINE_VIDEO: Drag joi_demo_540p_en.mp4 into GitHub editor and paste the user-attachments URL here for native inline playback -->
+<p align="center">
+  <a href="https://huggingface.co/locraftapp/joi-c1-avatar-turbo/resolve/main/demos/joi_demo_540p_en.mp4">
+    <img src="docs/images/joi-demo-en.jpg" alt="Play the LocAvatar Joi C1-Avatar Turbo 540p Real-Time UI Showcase (EN, RTX 4090)" width="900" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://huggingface.co/locraftapp/joi-c1-avatar-turbo/resolve/main/demos/joi_demo_540p_en.mp4"><strong>▶ Watch Joi C1-Avatar Turbo 540p Real-Time UI Showcase — EN (RTX 4090, 4 Official Cases, 1600×960)</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://huggingface.co/locraftapp/joi-c1-avatar-turbo/resolve/main/demos/joi_demo_540p_zh.mp4"><strong>▶ Watch ZH UI Showcase</strong></a>
+</p>
+
+### RTX 4090 (`sm_89`, 24 GB) Verified Benchmarks (`joi.qq.com/#tiers` & Official Demos)
+
+Measured on a single **RTX 4090** with identical 1080p frame-0 portraits, original 32 kHz audio, and official prompts (`sr528` = real-time 540p matching official 4090 540p; `hq720` = pure C++20/CUDA `Full-44L + Full-36L VAE + ReCaVSR-5B FP8` matching official 5090 720p):
+
+| Official Case (`joi.qq.com`) | Aspect / Duration | 540p Real-Time (`sr528` · FPS / TTFF / VRAM) | 720p Quality-First (`joi_native` · S1 / SR / E2E FPS) | 720p VRAM (`S1 / SR`) |
+| --- | :---: | :---: | :---: | :---: |
+| `hanfu_02_star_eyes` (Star Eyes Hanfu) | `1:1` · 5.17 s | `528×528` · **43.48 fps** / `0.71 s` / `11.63 GiB` | `720×720` · `18.52` / **42.00** / `12.85 fps` | `15.09 / 7.83 GiB` |
+| `catgirl_01_devil` (Imp Horns Catgirl) | `1:1` · 5.17 s | `528×528` · **43.80 fps** / `0.71 s` / `11.64 GiB` | `720×720` · `18.51` / **53.19** / `13.73 fps` | `15.09 / 7.83 GiB` |
+| `puppy_05_hearts_wink` (Wink & Paw Wave) | `1:1` · 5.17 s | `528×528` · **43.40 fps** / `0.71 s` / `11.64 GiB` | `720×720` · `18.49` / **53.42** / `13.74 fps` | `15.09 / 7.83 GiB` |
+| `G_singing_06` (Live Stage Singing) | `16:9` · 10.12 s | `960×528` · **26.97 fps** / `0.91 s` / `13.62 GiB` | `1280×720` · `11.82` / **34.07** / `8.78 fps` | `18.31 / 9.18 GiB` |
+| `G_emotion_01` (Expressive Close-Up) | `16:9` · 10.12 s | `960×528` · **26.91 fps** / `0.87 s` / `13.62 GiB` | `1280×720` · `11.82` / **34.32** / `8.79 fps` | `18.31 / 9.18 GiB` |
+| `G_open_film_06` (Cinematic Dialogue) | `16:9` · 10.12 s | `960×528` · **26.88 fps** / `0.88 s` / `13.62 GiB` | `1280×720` · `11.61` / **34.29** / `8.67 fps` | `18.31 / 9.18 GiB` |
+| `joi_shenlubai_room0` (Vertical Long Shot) | `9:16` · 8.00 s | `528×960` · **26.97 fps** / `0.87 s` / `13.58 GiB` | `720×1280` · `27.0` / **45.16** / `17.04 fps` (`TAEH3`) | `13.6 / 8.56 GiB` |
+
+- Also includes pure C++ **`Full-36L + Overlapped NanoVSR 2×`** (`704×704` co-resident on 24 GB RTX 4090 at `18.86 GiB`, `SR 41–43 fps`).
+
+<a id="joi-c1-avatar-deploy"></a>
+### Deploy & Build Joi C1-Avatar Turbo (CLI & Web Demo)
+
+```bash
+# 1. Download our pre-packaged pure C++/FP8 weights from Hugging Face
+hf download locraftapp/joi-c1-avatar-turbo --local-dir models/joi-c1-avatar-turbo --exclude "demos/*"
+
+# 2. Build the pure C++20/CUDA engine (arch=89 for RTX 4090, arch=120 for RTX 5090)
+arch=89
+cmake -S engines/nvidia/joi/native -B build-joi-sm$arch -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=$arch
+cmake --build build-joi-sm$arch --target joi_native recavsr720_native -j$(nproc)
+
+# 3. Launch Web Demo (12 built-in official presets + 540p/720p synchronized split-slider reports)
+PORT=8894 apps/web/run-joi-demo.sh
+# Open http://127.0.0.1:8894/?mode=joi
+# 540p RT & 720p HQ multi-tier report: http://127.0.0.1:8894/api/joi/report/tiers/index.html
+```
+
+Full build, 540p real-time CLI, and 720p pure C++ commands are documented in [**docs/JOI_AVATAR.md**](docs/JOI_AVATAR.md).
+
+---
 
 ## Three-Engine Side-by-Side Comparison (RTX 5090 & RTX 4090)
 
@@ -634,6 +709,7 @@ See [engines/nvidia/wearact/README.md](engines/nvidia/wearact/README.md) for FP8
 
 ## Documentation
 
+- [docs/JOI_AVATAR.md](docs/JOI_AVATAR.md) — Joi C1-Avatar Turbo 540p real-time & pure C++20/CUDA 720p ReCaVSR-5B FP8 build, CLI, and Web Demo guide
 - [docs/VIDU_S3.md](docs/VIDU_S3.md) — Vidu S3 download, build, CLI, multi-GPU, and Web Demo guide
 - [docs/H3_REALITA.md](docs/H3_REALITA.md) — SenseNova-Realita V1.0 (H3) build, Sol-24L/FAST8 VAE, CLI, and Web Demo guide
 - [docs/RTX4090_SYNC_AND_BENCHMARK.md](docs/RTX4090_SYNC_AND_BENCHMARK.md) — RTX 4090 (`sm_89`, 24 GB) sync, 3-tier DMA, and 18-case benchmark suite
@@ -649,7 +725,8 @@ LocAvatar builds on and draws inspiration from the following open-source models,
 
 | Category | Project / Model | Role in LocAvatar |
 | --- | --- | --- |
-| **Video Avatar Models** | [Vidu S3](https://github.com/shengshu-ai/Vidu-S3) ([HF](https://huggingface.co/GensPI/Vidu-S3)) | 2-stage Avatar Mini backbone + Refiner + LightVAE (`locraftapp/vidu-s3-avatar-mini-int4`) |
+| **Video Avatar Models** | [Joi C1-Avatar Turbo](https://github.com/Tencent/Joi-C1-Avatar) ([HF](https://huggingface.co/tencent/Joi-C1-Avatar)) | 44L pruned H3 W4A8 ConvRot + TAEH3 + ReCaVSR-5B 720p (`locraftapp/joi-c1-avatar-turbo`, pure C++/CUDA FP8) |
+| | [Vidu S3](https://github.com/shengshu-ai/Vidu-S3) ([HF](https://huggingface.co/GensPI/Vidu-S3)) | 2-stage Avatar Mini backbone + Refiner + LightVAE (`locraftapp/vidu-s3-avatar-mini-int4`) |
 | | [SenseNova-Realita V1.0](https://github.com/OpenSenseNova/SenseNova-Realita) ([HF](https://huggingface.co/sensenova/SenseNova-Realita-V1.0)) | 4-step causal streaming H3 avatar DiT (`locraftapp/h3-realtime`) |
 | | [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) & [Pi-H3 1.5](https://huggingface.co/Lakonik/pi-H3) | Base H3 architecture, 36L Video/Audio VAEs, and 2-step DWD adapter |
 | **Character swap** | [Loxi-Edit](https://github.com/Soul-AILab/Loxi-Edit) · [HF](https://huggingface.co/Soul-AILab/Loxi-Edit) · [LightVAE](https://huggingface.co/lightx2v/Autoencoders) | Dual-stage FP8 video editing and 24-channel VAE (`locraftapp/loxi-edit-fp8`) |

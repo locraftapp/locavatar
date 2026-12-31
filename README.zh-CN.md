@@ -2,13 +2,14 @@
 
 # LocAvatar
 
-**本地视频生成 · S3 与 H3 语音数字人、WearAct 虚拟换衣、Loxi-Edit 角色替换**
+**本地视频生成 · S3 / H3 / Joi C1 语音数字人、WearAct 虚拟换衣、Loxi-Edit 角色替换**
 
 [![Product](https://img.shields.io/badge/官网-locraft.app%2Fzh--cn%2Flocavatar-087db7.svg)](https://locraft.app/zh-cn/locavatar/)
 [![Release](https://img.shields.io/badge/Release-Win%20NV%20v1.0.1%20(cu128)%20%C2%B7%20AMD%2FMac%20v1.0.0-e11d48.svg)](https://github.com/locraftapp/locavatar/releases/tag/v1.0.1)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%26%20Windows%20(CUDA%20%2F%20ROCm)%20%26%20macOS%20(MLX)-blue.svg)](#桌面应用)
 [![Windows](https://img.shields.io/badge/Windows-NVIDIA%20v1.0.1%20(cu128)%20%26%20AMD%20v1.0.0-0078d4.svg)](#桌面应用)
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20v1.0.0-blue.svg)](#macos-apple-silicon-桌面应用v100--零-homebrew-swift-mlx-dmg)
+[![Joi C1-Avatar](https://img.shields.io/badge/HF-joi--c1--avatar--turbo-f43f5e.svg)](https://huggingface.co/locraftapp/joi-c1-avatar-turbo)
 [![Vidu S3](https://img.shields.io/badge/HF-vidu--s3--avatar--mini--int4-yellow.svg)](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)
 [![H3 Realtime](https://img.shields.io/badge/HF-h3--realtime-purple.svg)](https://huggingface.co/locraftapp/h3-realtime)
 [![WearAct-480p](https://img.shields.io/badge/HF-wearact--480p--fp8-10b981.svg)](https://huggingface.co/locraftapp/wearact-480p-fp8)
@@ -24,6 +25,20 @@
   <br />
   <a href="docs/videos/overview-zh.mp4"><strong>▶ 播放四模型界面同屏合集 · 22 秒</strong></a>
 </p>
+
+---
+
+## 更新时间线 · What's New
+
+| 日期 | 更新亮点 | 快速跳转 |
+| --- | --- | --- |
+| **2026-12-31** | **NEW · Joi C1-Avatar Turbo** — 单卡 RTX 4090 **540p 实时流式（`26.9–43.8 fps`、`11.6–13.6 GiB`）** + 纯 C++20/CUDA **720p 画质优先（`Full-44L + Full-36L VAE + ReCaVSR-5B FP8`）**、12 组官方预设 Web Demo 与 HF 权重包上线 | [效果与性能](#joi-c1-avatar-turbo) · [编译与部署](#joi-c1-avatar-deploy) · [HF 权重](https://huggingface.co/locraftapp/joi-c1-avatar-turbo) |
+| **2026-12-27** | **Windows NVIDIA 桌面应用 `v1.0.1`（CUDA 12.8）** — 原生支持 RTX 50 Blackwell 显卡与实时流式换衣 | [桌面应用](#桌面应用) · [Release v1.0.1](https://github.com/locraftapp/locavatar/releases/tag/v1.0.1) |
+| **2026-12-24** | **全平台桌面应用 `v1.0.0`** — Windows NVIDIA / AMD RDNA 3/3.5 与 macOS Apple Silicon（纯 Swift MLX）零 Python 一键安装包 | [桌面应用](#桌面应用) · [macOS MLX](#macos-apple-silicon-桌面应用v100--零-homebrew-swift-mlx-dmg) |
+| **2026-12-19** | **Loxi-Edit 实时视频换人** — 纯 C++20/CUDA FP8 双阶段视频编辑（`20.8 fps`、`11.8 GiB`） | [效果与部署](#视频换人--loxi-edit) |
+| **2026-12-17** | **WearAct-480p 实时视频换衣** — 纯 C++20/CUDA FP8 原生引擎（RTX 5090 `35.5 fps` / RTX 4090 `24.5–40.3 fps`、`10.6 GiB`） | [效果与性能](#实时视频换衣wearact-480p) · [快速开始](#快速开始) |
+| **2026-12-14** | **SenseNova-Realita H3 + Sol-24L VAE + RTX 4090 三级异步 DMA** — 24L 非因果 VAE 与三引擎同屏对比 | [三引擎对比](#三引擎同屏对比rtx-5090--rtx-4090) · [性能数据](#性能实测) |
+| **2026-12-08** | **Vidu S3 Avatar Mini** — 纯 C++20/CUDA 语音数字人（RTX 5090 `40.66 fps` / RTX 4090 `24.6–26.7 fps`） | [语音数字人](#实时语音数字人) · [快速开始](#快速开始) |
 
 ---
 
@@ -43,8 +58,68 @@
 
 | 模型 | 演示视频 |
 | --- | --- |
+| **Joi C1-Avatar Turbo（最新）** | [▶ 540p 实时界面演示合集 · 中文（27 秒，RTX 4090）](https://huggingface.co/locraftapp/joi-c1-avatar-turbo/resolve/main/demos/joi_demo_540p_zh.mp4) · [英文版](https://huggingface.co/locraftapp/joi-c1-avatar-turbo/resolve/main/demos/joi_demo_540p_en.mp4) · [直达详情](#joi-c1-avatar-turbo) |
 | Vidu S3 Avatar Mini | [▶ 带界面数字人合集 · 22 秒](docs/videos/demo-zh.mp4) |
 | SenseNova-Realita H3 | [▶ 带界面数字人合集 · 6 例](docs/videos/h3-avatar-showcase-zh.mp4) · [网页对话演示 · 30 秒](https://huggingface.co/locraftapp/h3-realtime/resolve/main/demos/char01_realita_h3_zh_480x2_ui.mp4) |
+
+---
+
+<a id="joi-c1-avatar-turbo"></a>
+## Joi C1-Avatar Turbo（540p 实时 & 纯 C++ 720p）
+
+LocAvatar 现已完整支持腾讯开源的 [**Joi C1-Avatar Turbo**](https://huggingface.co/tencent/Joi-C1-Avatar)（44 层剪枝 MiniMax-H3 W4A8 ConvRot），同时提供 **单卡 RTX 4090 540p 实时流式档**（`sr528`：`26.9–43.8 fps`、`11.6–13.6 GiB`）与 **纯 C++20/CUDA 端到端 720p 画质优先引擎**（`joi_native`：无损解包 `joi_44l_w4a8.safetensors` + `Full-36L VAE (tile=16)` + 自研 FP8 E4M3 量化版 `ReCaVSR-5B 720p` + `FlashDecoder-S`，权重已发布至 [**`locraftapp/joi-c1-avatar-turbo`**](https://huggingface.co/locraftapp/joi-c1-avatar-turbo)）。
+
+<!-- GITHUB_INLINE_VIDEO: 将 joi_demo_540p_zh.mp4 拖入 GitHub 网页编辑框并替换下方链接即可直接内嵌播放 -->
+<p align="center">
+  <a href="https://huggingface.co/locraftapp/joi-c1-avatar-turbo/resolve/main/demos/joi_demo_540p_zh.mp4">
+    <img src="docs/images/joi-demo-zh.jpg" alt="播放 LocAvatar Joi C1-Avatar Turbo 540p 实时界面合集演示（中文，RTX 4090）" width="900" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://huggingface.co/locraftapp/joi-c1-avatar-turbo/resolve/main/demos/joi_demo_540p_zh.mp4"><strong>▶ 播放 Joi C1-Avatar Turbo 540p 实时带界面合集演示 — 中文（RTX 4090，4 组官方案例，1600×960）</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://huggingface.co/locraftapp/joi-c1-avatar-turbo/resolve/main/demos/joi_demo_540p_en.mp4"><strong>▶ 观看英文界面演示</strong></a>
+</p>
+
+### 单卡 RTX 4090（`sm_89`，24 GB）全量实测（`joi.qq.com/#tiers` 与官方旗舰示例）
+
+相同 1080p 首帧图、原始 32 kHz 驱动语音与官方提示词实测（`sr528` 540p 实时档对齐官方 4090 540p；`hq720` 纯 C++ `Full-44L + Full-36L VAE + ReCaVSR-5B FP8` 画质对齐官方 5090 720p）：
+
+| 官方多档用例 (`joi.qq.com`) | 比例 / 时长 | 540p 实时档 (`sr528` · FPS / TTFF / 显存) | 720p 画质优先 (`joi_native` · S1 / SR / E2E FPS) | 720p 显存 (`S1 / SR`) |
+| --- | :---: | :---: | :---: | :---: |
+| `hanfu_02_star_eyes`（汉服星星眼） | `1:1` · 5.17 s | `528×528` · **43.48 fps** / `0.71 s` / `11.63 GiB` | `720×720` · `18.52` / **42.00** / `12.85 fps` | `15.09 / 7.83 GiB` |
+| `catgirl_01_devil`（猫娘小恶魔角） | `1:1` · 5.17 s | `528×528` · **43.80 fps** / `0.71 s` / `11.64 GiB` | `720×720` · `18.51` / **53.19** / `13.73 fps` | `15.09 / 7.83 GiB` |
+| `puppy_05_hearts_wink`（卡通小狗挥爪） | `1:1` · 5.17 s | `528×528` · **43.40 fps** / `0.71 s` / `11.64 GiB` | `720×720` · `18.49` / **53.42** / `13.74 fps` | `15.09 / 7.83 GiB` |
+| `G_singing_06`（歌唱舞台节拍口型） | `16:9` · 10.12 s | `960×528` · **26.97 fps** / `0.91 s` / `13.62 GiB` | `1280×720` · `11.82` / **34.07** / `8.78 fps` | `18.31 / 9.18 GiB` |
+| `G_emotion_01`（情绪表达微表情） | `16:9` · 10.12 s | `960×528` · **26.91 fps** / `0.87 s` / `13.62 GiB` | `1280×720` · `11.82` / **34.32** / `8.79 fps` | `18.31 / 9.18 GiB` |
+| `G_open_film_06`（电影对白特写） | `16:9` · 10.12 s | `960×528` · **26.88 fps** / `0.88 s` / `13.62 GiB` | `1280×720` · `11.61` / **34.29** / `8.67 fps` | `18.31 / 9.18 GiB` |
+| `joi_shenlubai_room0`（竖屏客厅日常） | `9:16` · 8.00 s | `528×960` · **26.97 fps** / `0.87 s` / `13.58 GiB` | `720×1280` · `27.0` / **45.16** / `17.04 fps`（`TAEH3`） | `13.6 / 8.56 GiB` |
+
+- 同时提供纯 C++ **`Full-36L + 重叠窗 NanoVSR 2×`** 档位（`704×704` 方屏单卡 24 GB 全链路常驻 `18.86 GiB`，超分 `41–43 fps`）。
+
+<a id="joi-c1-avatar-deploy"></a>
+### Joi C1-Avatar Turbo 编译与部署（CLI & Web Demo）
+
+```bash
+# 1. 从 Hugging Face 下载我们预打包的纯 C++/FP8 权重包
+hf download locraftapp/joi-c1-avatar-turbo --local-dir models/joi-c1-avatar-turbo --exclude "demos/*"
+
+# 2. 编译纯 C++20/CUDA 引擎（RTX 4090 用 arch=89，RTX 5090 用 arch=120）
+arch=89
+cmake -S engines/nvidia/joi/native -B build-joi-sm$arch -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=$arch
+cmake --build build-joi-sm$arch --target joi_native recavsr720_native -j$(nproc)
+
+# 3. 启动 Web Demo（内置 12 组官方预设 + 540p 实时 / 720p 画质同步滑块对照报告）
+PORT=8894 apps/web/run-joi-demo.sh
+# 浏览器打开 http://127.0.0.1:8894/?mode=joi
+# 540p 实时 & 720p 官方四档对照页：http://127.0.0.1:8894/api/joi/report/tiers/index.html
+```
+
+完整编译参数、540p 实时 CLI 与纯 C++ 720p 推理说明见 [**docs/JOI_AVATAR.md**](docs/JOI_AVATAR.md)。
+
+---
 
 ## 三引擎同屏对比（RTX 5090 & RTX 4090）
 
@@ -633,6 +708,7 @@ PORT=8894 apps/web/run-wearact-demo.sh
 
 ## 文档索引
 
+- [docs/JOI_AVATAR.md](docs/JOI_AVATAR.md) — Joi C1-Avatar Turbo 540p 实时与纯 C++20/CUDA 720p ReCaVSR-5B FP8 编译、CLI 与 Web Demo 完整说明
 - [docs/VIDU_S3.md](docs/VIDU_S3.md) — Vidu S3 模型下载、编译、CLI、多卡与 Web Demo 完整说明
 - [docs/H3_REALITA.md](docs/H3_REALITA.md) — SenseNova-Realita V1.0（H3）编译、Sol-24L/FAST8 VAE、CLI 与 Web Demo 完整说明
 - [docs/RTX4090_SYNC_AND_BENCHMARK.md](docs/RTX4090_SYNC_AND_BENCHMARK.md) — RTX 4090（`sm_89`，24 GB）同步部署、三级异步 DMA 与 18 用例评测套件
@@ -648,7 +724,8 @@ LocAvatar 基于并借鉴了以下优秀的开源模型、推理引擎与量化�
 
 | 类别 | 项目 / 模型 | 在 LocAvatar 中的作用 |
 | --- | --- | --- |
-| **视频数字人底模** | [Vidu S3](https://github.com/shengshu-ai/Vidu-S3)（[HF](https://huggingface.co/GensPI/Vidu-S3)） | 两阶段 Avatar Mini Backbone + Refiner + LightVAE（`locraftapp/vidu-s3-avatar-mini-int4`） |
+| **视频数字人底模** | [Joi C1-Avatar Turbo](https://github.com/Tencent/Joi-C1-Avatar)（[HF](https://huggingface.co/tencent/Joi-C1-Avatar)） | 44 层剪枝 H3 W4A8 ConvRot + TAEH3 + ReCaVSR-5B 720p（`locraftapp/joi-c1-avatar-turbo`，纯 C++/CUDA FP8） |
+| | [Vidu S3](https://github.com/shengshu-ai/Vidu-S3)（[HF](https://huggingface.co/GensPI/Vidu-S3)） | 两阶段 Avatar Mini Backbone + Refiner + LightVAE（`locraftapp/vidu-s3-avatar-mini-int4`） |
 | | [SenseNova-Realita V1.0](https://github.com/OpenSenseNova/SenseNova-Realita)（[HF](https://huggingface.co/sensenova/SenseNova-Realita-V1.0)） | 4 步因果流式 H3 实时数字人 DiT（`locraftapp/h3-realtime`） |
 | | [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) 与 [Pi-H3 1.5](https://huggingface.co/Lakonik/pi-H3) | H3 基础架构、36L 视频/音频 VAE 及 2 步 DWD 加速适配器 |
 | **视频换人** | [Loxi-Edit](https://github.com/Soul-AILab/Loxi-Edit) · [HF](https://huggingface.co/Soul-AILab/Loxi-Edit) · [LightVAE](https://huggingface.co/lightx2v/Autoencoders) | 双阶段 FP8 视频编辑与 24 通道 VAE（`locraftapp/loxi-edit-fp8`） |

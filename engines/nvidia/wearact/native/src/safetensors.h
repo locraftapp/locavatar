@@ -15,15 +15,19 @@ enum class DType : uint8_t {
     FP8_E4M3 = 3,
     I64 = 4,
     U8 = 5,
+    I8 = 6,
+    I32 = 7,
 };
 
 inline size_t dtype_bytes(DType dt) {
     switch (dt) {
         case DType::BF16:
         case DType::FP16: return 2;
-        case DType::FP32: return 4;
+        case DType::FP32:
+        case DType::I32: return 4;
         case DType::FP8_E4M3:
-        case DType::U8: return 1;
+        case DType::U8:
+        case DType::I8: return 1;
         case DType::I64: return 8;
     }
     return 0;

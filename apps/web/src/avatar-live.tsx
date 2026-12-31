@@ -5,6 +5,7 @@ import { LogoMark } from './design/LogoMark';
 import { openProxyStream, type DialogueConfig } from './avatar-live-proxy';
 import { TryOnPanel } from './tryon-panel';
 import { SwapPanel } from './swap-panel';
+import { JoiPanel } from './joi-panel';
 import './styles/avatar-live.css';
 
 const endpoint = '/api/avatar-live';
@@ -331,10 +332,10 @@ function AvatarLive() {
   const adopted = useRef(false);
 
   const [uiLang, setUiLang] = useState<Language>(loadUiLang);
-  const [appMode, setAppMode] = useState<'avatar' | 'tryon' | 'swap'>(() => {
+  const [appMode, setAppMode] = useState<'avatar' | 'tryon' | 'swap' | 'joi'>(() => {
     try {
       const m = new URLSearchParams(window.location.search).get('mode');
-      return m === 'tryon' ? 'tryon' : m === 'swap' ? 'swap' : 'avatar';
+      return m === 'tryon' ? 'tryon' : m === 'swap' ? 'swap' : m === 'joi' ? 'joi' : 'avatar';
     } catch { return 'avatar'; }
   });
   const t = copy[uiLang];
@@ -951,6 +952,9 @@ function AvatarLive() {
         <button type="button" aria-pressed={appMode === 'swap'} onClick={() => setAppMode('swap')}>
           {uiLang === 'zh' ? '实时换人 · Loxi-Edit' : 'Live Swap · Loxi-Edit'}
         </button>
+        <button type="button" aria-pressed={appMode === 'joi'} onClick={() => setAppMode('joi')}>
+          {uiLang === 'zh' ? '数字人 · Joi C1-Avatar' : 'Joi C1-Avatar · Turbo'}
+        </button>
       </div>
       <span className="spacer" />
       <a className="repo-pill" href="https://github.com/locraftapp/locavatar" target="_blank" rel="noreferrer">
@@ -964,12 +968,14 @@ function AvatarLive() {
         <span className="chip" data-state={chipState}>{label}</span>
       ) : appMode === 'tryon' ? (
         <span className="chip" data-state="live">WearAct C++/CUDA</span>
-      ) : (
+      ) : appMode === 'swap' ? (
         <span className="chip" data-state="live">Loxi-Edit C++/CUDA</span>
+      ) : (
+        <span className="chip" data-state="live">Joi C1-Avatar Turbo</span>
       )}
     </header>
 
-    {appMode === 'tryon' ? <TryOnPanel uiLang={uiLang} /> : appMode === 'swap' ? <SwapPanel uiLang={uiLang} /> : <div className="live-layout">
+    {appMode === 'tryon' ? <TryOnPanel uiLang={uiLang} /> : appMode === 'swap' ? <SwapPanel uiLang={uiLang} /> : appMode === 'joi' ? <JoiPanel uiLang={uiLang} /> : <div className="live-layout">
       <div className="live-column">
         <section className="card">
           <h2><UserRound size={15} />{t.portraitTitle}<span className="hint">{status?.avatar_width ? `${status.avatar_width} × ${status.avatar_height}` : ''}</span></h2>

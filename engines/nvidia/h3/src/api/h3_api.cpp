@@ -1,9 +1,14 @@
 #include "h3_api.h"
 #include "core/context.h"
 #include "core/tensor.h"
+#include "cuda/flash_attention.h"
+#include "cuda/kernels.h"
+#include "models/h3_video_vae.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
 #include <memory>
 #include <string>
-#include <cstring>
 #include <cuda_runtime.h>
 
 using namespace h3;
@@ -81,3 +86,70 @@ bool h3_get_device_info(
     *vram_free_mb = static_cast<int32_t>(free_bytes / (1024 * 1024));
     return true;
 }
+
+// ---------------- C Bridge for H3VideoVAE (FAST8 8L / Sol-24L / Full-36L) ----------------
+extern "C" {
+
+void* h3_vae_bridge_create(const char* weights_path, int tile_size, int warmup_h, int warmup_w) {
+    if (!weights_path || !*weights_path) return nullptr;
+    try {
+        h3::cuda::set_linear_math_mode("bf16");
+        h3::cuda::set_attention_backend("sage-int8");
+        auto* vae = new h3::H3VideoVAE(weights_path);
+        if (tile_size >= 16) vae->set_decode_tile_size(tile_size);
+        vae->warmup_decoder_weights(7, warmup_h, warmup_w);
+        return vae;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[h3_vae_bridge] create failed: %s\n", e.what());
+        return nullptr;
+    }
+}
+
+// Decode [T_lat, H_lat, W_lat, 24] FP32 latents -> [out_frames, 16*H_lat, 16*W_lat, 3] UINT8 RGB24 on GPU.
+// Returns total emitted frames, or -1 on error.
+int h3_vae_bridge_decode_all_rgb24(
+    void* handle,
+    const float* latents_thwc,
+    int T_lat, int H_lat, int W_lat,
+    int max_frames,
+    uint8_t* out_rgb24) {
+    if (!handle || !latents_thwc || !out_rgb24 || T_lat < 2 || H_lat <= 0 || W_lat <= 0) return -1;
+    try {
+        auto* vae = static_cast<h3::H3VideoVAE*>(handle);
+        const int total_frames = ((T_lat - 2) / 5) * 17 + 5;
+        const int num_frames = (max_frames > 0) ? std::min(max_frames, total_frames) : total_frames;
+        const int chunks = std::max(1, (total_frames - 5) / 17);
+        const size_t lat_frame_elems = static_cast<size_t>(H_lat) * W_lat * 24;
+        const size_t pix_frame_bytes = static_cast<size_t>(H_lat * 16) * (W_lat * 16) * 3;
+        h3::Tensor overlap;
+        int written = 0;
+        for (int c = 0; c < chunks && written < num_frames; ++c) {
+            h3::Tensor win({7, H_lat, W_lat, 24}, h3::DataType::FP32, h3::Backend::CPU);
+            auto* wp = static_cast<float*>(win.data());
+            for (int j = 0; j < 7; ++j) {
+                int idx = std::min(c * 5 + j, T_lat - 1);
+                std::memcpy(wp + static_cast<size_t>(j) * lat_frame_elems,
+                            latents_thwc + static_cast<size_t>(idx) * lat_frame_elems,
+                            lat_frame_elems * sizeof(float));
+            }
+            const bool is_last = (c == chunks - 1);
+            const int rem = num_frames - written;
+            h3::Tensor rgb = vae->decode_streaming_window_rgb24(win, overlap, is_last, rem);
+            const int emitted = static_cast<int>(rgb.size(0));
+            const int take = std::min(emitted, rem);
+            std::memcpy(out_rgb24 + static_cast<size_t>(written) * pix_frame_bytes,
+                        rgb.data(), static_cast<size_t>(take) * pix_frame_bytes);
+            written += take;
+        }
+        return written;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[h3_vae_bridge] decode failed: %s\n", e.what());
+        return -1;
+    }
+}
+
+void h3_vae_bridge_destroy(void* handle) {
+    delete static_cast<h3::H3VideoVAE*>(handle);
+}
+
+}  // extern "C"
