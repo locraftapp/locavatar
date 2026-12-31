@@ -1,6 +1,8 @@
 use prost::Message;
 use std::collections::HashMap;
 use std::path::Path;
+use tokenizers::normalizers::unicode::NFKC;
+use tokenizers::{NormalizedString, Normalizer};
 
 #[derive(Clone, PartialEq, Message)]
 struct ModelProto {
@@ -80,7 +82,13 @@ impl SentencePieceTokenizer {
     }
 
     pub fn encode(&self, text: &str) -> Vec<i32> {
-        let trimmed = text.trim();
+        // Match SentencePiece's built-in NFKC normalizer (converts full-width CJK punctuation
+        // such as `，！？；：（）…` and full-width ASCII/spaces to their NFKC canonical forms
+        // present in the MOSS-TTS-Nano vocab; preserves `。`, `、`, `“”`, `【】`, `《》`).
+        let mut ns = NormalizedString::from(text);
+        let _ = NFKC.normalize(&mut ns);
+        let collapsed = ns.get().split_whitespace().collect::<Vec<_>>().join(" ");
+        let trimmed = collapsed.trim();
         if trimmed.is_empty() {
             return Vec::new();
         }
@@ -164,6 +172,33 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn test_nfkc_fullwidth_cjk_punctuation() {
+        let mut vocab = HashMap::new();
+        vocab.insert("\u{2581}你".to_string(), (3985, -1.0));
+        vocab.insert("好".to_string(), (10445, -1.0));
+        vocab.insert(",".to_string(), (10364, -1.0));
+        vocab.insert("今天".to_string(), (1054, -1.0));
+        vocab.insert("晚上".to_string(), (2372, -1.0));
+        vocab.insert("吃".to_string(), (10761, -1.0));
+        vocab.insert("什么呢".to_string(), (3185, -1.0));
+        vocab.insert("?".to_string(), (10402, -1.0));
+        vocab.insert("!".to_string(), (11449, -1.0));
+        vocab.insert("。".to_string(), (10382, -1.0));
+        let tok = SentencePieceTokenizer {
+            vocab,
+            byte_tokens: HashMap::new(),
+            unk_id: 0,
+            byte_fallback: true,
+        };
+        let zh_full = tok.encode("你好，今天晚上吃什么呢？");
+        let zh_ascii = tok.encode("你好,今天晚上吃什么呢?");
+        assert_eq!(zh_full, vec![3985, 10445, 10364, 1054, 2372, 10761, 3185, 10402]);
+        assert_eq!(zh_full, zh_ascii);
+        assert_eq!(tok.encode("你好！"), vec![3985, 10445, 11449]);
+        assert_eq!(tok.encode("你好。"), vec![3985, 10445, 10382]);
+    }
+
+    #[test]
     #[ignore]
     fn test_tokenizer_vs_manifest() {
         let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -179,16 +214,8 @@ mod tests {
         if !p.exists() {
             return;
         }
-        let bytes = std::fs::read(&p).unwrap();
-        let proto = ModelProto::decode(bytes.as_slice()).unwrap();
-        println!("pieces={} trainer_spec={:?}", proto.pieces.len(), proto.trainer_spec);
-        for i in 0..10 {
-            println!("  piece[{}] = {:?}", i, proto.pieces[i]);
-        }
         let tok = SentencePieceTokenizer::load(&p).unwrap();
-        let zh = tok.encode("欢迎关注模思智能、上海创智学院与复旦大学自然语言处理实验室。");
-        let en = tok.encode("OpenMOSS Team is jointly established by Shanghai Innovation Institution");
-        println!("RUST ZH: {:?}", zh);
-        println!("RUST EN: {:?}", en);
+        let zh = tok.encode("你好，今天晚上吃什么呢？");
+        assert_eq!(zh, vec![3985, 10445, 10364, 1054, 2372, 10761, 3185, 10402]);
     }
 }

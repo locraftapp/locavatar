@@ -2,6 +2,7 @@ use futures_util::StreamExt;
 use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const RESPONSE_LIMIT: usize = 65536;
@@ -31,9 +32,23 @@ pub fn normalize_completions_url(endpoint: &str) -> String {
 }
 
 pub fn clean_spoken_text(raw: &str) -> Option<String> {
-    let re_think = Regex::new(r"(?is)<(think|thinking|reasoning)>.*?</\1>").unwrap();
-    let re_unclosed = Regex::new(r"(?is)<(think|thinking|reasoning)>").unwrap();
-    let re_aside = Regex::new(r"^\s*(?:（[^（）]*）|\([^()]*\)|【[^【】]*】|\[[^\[\]]*\]|《[^《》]*》)").unwrap();
+    static RE_THINK: OnceLock<Regex> = OnceLock::new();
+    static RE_UNCLOSED: OnceLock<Regex> = OnceLock::new();
+    static RE_ASIDE: OnceLock<Regex> = OnceLock::new();
+
+    // Note: Rust's `regex` crate intentionally does not support backreferences (`\1`),
+    // so each tag pair must be enumerated explicitly.
+    let re_think = RE_THINK.get_or_init(|| {
+        Regex::new(r"(?is)<think>.*?</think>|<thinking>.*?</thinking>|<reasoning>.*?</reasoning>")
+            .expect("valid think-block regex")
+    });
+    let re_unclosed = RE_UNCLOSED.get_or_init(|| {
+        Regex::new(r"(?is)<(think|thinking|reasoning)>").expect("valid unclosed-think regex")
+    });
+    let re_aside = RE_ASIDE.get_or_init(|| {
+        Regex::new(r"^\s*(?:（[^（）]*）|\([^()]*\)|【[^【】]*】|\[[^\[\]]*\]|《[^《》]*》)")
+            .expect("valid aside regex")
+    });
 
     let stripped = re_think.replace_all(raw, "");
     if re_unclosed.is_match(&stripped) {
@@ -58,7 +73,10 @@ pub fn clean_spoken_text(raw: &str) -> Option<String> {
 }
 
 fn first_sentence_match(text: &str) -> Option<String> {
-    let re = Regex::new(r"\S.{3,}?(?:[。！？!?]|\.(?:\s|$))").unwrap();
+    static RE_SENTENCE: OnceLock<Regex> = OnceLock::new();
+    let re = RE_SENTENCE.get_or_init(|| {
+        Regex::new(r"\S.{3,}?(?:[。！？!?]|\.(?:\s|$))").expect("valid sentence regex")
+    });
     re.find(text).map(|m| m.as_str().trim().to_string())
 }
 
@@ -189,4 +207,34 @@ pub async fn test_llm_connection(cfg: &DialogueConfig) -> Result<(String, u128),
     let t0 = Instant::now();
     let reply = compose_reply(cfg, "Reply with a short greeting.", "en").await?;
     Ok((reply, t0.elapsed().as_millis()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_clean_spoken_text_no_regex_panic() {
+        assert_eq!(
+            clean_spoken_text("<think>internal chain of thought</think>你好，很高兴认识你！").as_deref(),
+            Some("你好，很高兴认识你！")
+        );
+        assert_eq!(
+            clean_spoken_text("<THINKING>step 1\nstep 2</THINKING>Hello there!").as_deref(),
+            Some("Hello there!")
+        );
+        assert_eq!(
+            clean_spoken_text("<reasoning>plan</reasoning>Ready.").as_deref(),
+            Some("Ready.")
+        );
+        assert_eq!(clean_spoken_text("<think>still streaming"), None);
+        assert_eq!(
+            clean_spoken_text("（微笑）今天天气真不错。").as_deref(),
+            Some("今天天气真不错。")
+        );
+        assert_eq!(
+            clean_spoken_text("Hello, world!").as_deref(),
+            Some("Hello, world!")
+        );
+    }
 }
